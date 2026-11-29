@@ -84,8 +84,8 @@ def test_the_skill_covers_the_whole_loop(root) -> None:
     # 2026-11-01 (0.3.9) to 260: the batch rule of §3.1 (one changeset curates several items).
     # 2026-11-04 (0.3.14) to 270: the pre-validate self-check of the auditor's top four refusals.
     # 2026-11-21 (0.3.41) to 280: capped-target sibling triage, pre-skip check, no backlog skip loosening, title bounds.
-    # 2026-11-30 (0.3.46) to 290: repo implementation boundaries are durable; narrow attention items instead of parking.
-    assert len(text.splitlines()) <= 290
+    # 2026-11-30 (0.3.46) to 300: repo behavior boundaries are durable; narrow attention items instead of parking.
+    assert len(text.splitlines()) <= 300
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert {"doctor", "maint begin", "maint next", "maint skip", "maint split", "maint add-evidence",
             "concept new", "validate", "propose", "workspace pull", "maint park", "maint end"} <= verbs
@@ -232,21 +232,28 @@ def test_installed_maintainer_skill_writes_repo_boundaries_and_narrows_instead_o
     for kind in ("a check or refusal", "limit or allowed range", "a timeout, retry or fallback", "a header",
                  "a status, exit or error code", "a precedence or routing rule"):
         assert kind in boundary
-    assert "is durable knowledge too, even when it reads as an implementation detail" in boundary
+    assert "its reader would act on (not a test, mock, CI or tooling-only value)" in boundary
+    assert "is durable even when it reads as an implementation detail" in boundary
     assert "what that file at that commit does" in boundary and "dated sibling at the cap" in boundary
-    assert "never `duplicate_of` and never `no_durable_knowledge` because the feature is already covered" in boundary
+    assert "never `duplicate_of` or `no_durable_knowledge` because the feature is already covered" in boundary
+    assert "tooling noise" not in skip_bullet and "implementation details are not durable" not in skip_bullet.lower()
 
     attention = _section(maint, "- An `attention:<path>` item holds only `notice.md`", "\n  - `audit_unverified`")
+    assert 'its "Else skip" only when the narrowing below cannot' in attention
+    assert "Nothing decides it: skip" not in maint
     narrow = _section(attention, "Nothing new decides it but the concept cites frozen sources", "(a new version queues")
-    assert "do not park the page as it is" in narrow
+    assert "do not leave the page unverified as it is" in narrow
     assert "Narrow, remove, or restate as an attributed report" in narrow
-    assert "each claim the note names as unsupported or overstated" in narrow
-    assert "in your own words from what those cited sources show" in narrow
-    assert "re-freeze one of them (`source:sources/<file>`) as this item's evidence" in narrow
+    assert "each claim the note names that those sources do not support as written (one they support stays)" in narrow
+    assert "in your own words from them" in narrow
+    assert "keep every hedge or caveat with the claims it bounds" in narrow
+    assert "add no number, date, identifier or link they lack" in narrow
+    assert "Re-freeze the cited source(s) those claims rest on" in narrow
+    assert "(`source:sources/<file>`) as this item's evidence" in narrow
     assert "Skip `insufficient_evidence` only when the concept cites nothing usable" in narrow
     refused = _section(maint, '- "the gate refused the requested', "\n  - `stale`")
-    assert "never apply it without new evidence proving it" in refused
-    assert "never apply it without new evidence proving it; the narrowing above still applies" in refused
+    assert "never apply it without new evidence proving it." in refused
+    assert "still applies to claims the sources do not support, never to what it changed" in refused
 
 
 def test_installed_auditor_skill_converges_correction_rereviews_and_narrows_in_one_pass(tmp_path: Path) -> None:
