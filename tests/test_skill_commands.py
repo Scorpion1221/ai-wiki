@@ -232,11 +232,11 @@ def test_installed_maintainer_skill_writes_repo_boundaries_and_narrows_instead_o
     for kind in ("a check or refusal", "limit or allowed range", "a timeout, retry or fallback", "a header",
                  "a status, exit or error code", "a precedence or routing rule"):
         assert kind in boundary
-    assert "its reader would act on (not a test, mock, CI or tooling-only value)" in boundary
+    assert "its reader would act on (not a value only tests, mocks or CI use)" in boundary
     assert "is durable even when it reads as an implementation detail" in boundary
     assert "what that file at that commit does" in boundary and "dated sibling at the cap" in boundary
     assert "never `duplicate_of` or `no_durable_knowledge` because the feature is already covered" in boundary
-    assert "tooling noise" not in skip_bullet and "implementation details are not durable" not in skip_bullet.lower()
+    assert not re.search(r"(?:noise|not durable)[^.]*\b(?:skip|drop)\b|\bskip them\b", skip_bullet, re.I)
 
     attention = _section(maint, "- An `attention:<path>` item holds only `notice.md`", "\n  - `audit_unverified`")
     assert 'its "Else skip" only when the narrowing below cannot' in attention
@@ -253,7 +253,14 @@ def test_installed_maintainer_skill_writes_repo_boundaries_and_narrows_instead_o
     assert "Skip `insufficient_evidence` only when the concept cites nothing usable" in narrow
     refused = _section(maint, '- "the gate refused the requested', "\n  - `stale`")
     assert "never apply it without new evidence proving it." in refused
-    assert "still applies to claims the sources do not support, never to what it changed" in refused
+    assert "still applies to the claims that edit targeted, under its guards" in refused
+    assert "never re-make the change the gate refused" in refused
+    assert "(its new words, link or growth, or the caveat it removed)" in refused
+    # Every "apply" in the refused bullet forbids the rejected edit or keeps the narrowing; no hedge is dropped.
+    for m in re.finditer(r"\bappl(?:y|ies)\b", refused):
+        assert refused[max(0, m.start() - 6):m.start()] in ("never ", "still "), refused[m.start() - 30:m.end() + 30]
+    assert not re.search(r"\b(?:drop|remove|delete)\b[^.;]*\b(?:hedge|caveat)", narrow, re.I)
+    assert not re.search(r"skip `insufficient_evidence` anyway", attention)
 
 
 def test_installed_auditor_skill_converges_correction_rereviews_and_narrows_in_one_pass(tmp_path: Path) -> None:

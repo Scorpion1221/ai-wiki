@@ -100,8 +100,8 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   value (image, flag, route, model, status) of something a concept states is a dated update, not
   `out_of_scope`. A behavior boundary a frozen repository file shows (a check or refusal, a guard,
   limit or allowed range, a timeout, retry or fallback, a header, a status, exit or error code, a
-  precedence or routing rule) that the concept lacks and its reader would act on (not a test, mock,
-  CI or tooling-only value) is durable even when it reads as an implementation detail: write it
+  precedence or routing rule) that the concept lacks and its reader would act on (not a value only
+  tests, mocks or CI use) is durable even when it reads as an implementation detail: write it
   into the concept as what that file at that commit does (or the dated sibling at the cap), never
   `duplicate_of` or `no_durable_knowledge` because the feature is already covered. Before
   `no_durable_knowledge` or `out_of_scope`, check every frozen file against
@@ -140,7 +140,8 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     `stale_after` earlier by the date rule, restate the `description`.
   - "the gate refused the requested …: D_…": after D_NOVEL_TOKEN, D_NEW_LINK, D_GROWTH or
     D_CAVEAT_REMOVED the note is a rejected edit: never apply it without new evidence proving it.
-    The narrowing above still applies to claims the sources do not support, never to what it changed.
+    The narrowing above still applies to the claims that edit targeted, under its guards; never
+    re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
   - `stale` (basis `declared`, or `default`: 90 days after generation): check the claims against
     evidence newer than the generation (a Git file or an issue, not a copy of a source it cites).
