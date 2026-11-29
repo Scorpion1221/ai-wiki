@@ -84,7 +84,8 @@ def test_the_skill_covers_the_whole_loop(root) -> None:
     # 2026-11-01 (0.3.9) to 260: the batch rule of §3.1 (one changeset curates several items).
     # 2026-11-04 (0.3.14) to 270: the pre-validate self-check of the auditor's top four refusals.
     # 2026-11-21 (0.3.41) to 280: capped-target sibling triage, pre-skip check, no backlog skip loosening, title bounds.
-    assert len(text.splitlines()) <= 280
+    # 2026-11-30 (0.3.46) to 290: repo implementation boundaries are durable; narrow attention items instead of parking.
+    assert len(text.splitlines()) <= 290
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert {"doctor", "maint begin", "maint next", "maint skip", "maint split", "maint add-evidence",
             "concept new", "validate", "propose", "workspace pull", "maint park", "maint end"} <= verbs
@@ -214,6 +215,38 @@ def test_installed_maintainer_and_curator_skills_guard_capped_triage_and_title_b
     assert "dev/test mocks, code-only reads and reported claims" in provenance
     assert "prefer a neutral topic title for reported claims" in provenance
     assert "bare or unqualified production facts" in provenance
+
+
+def test_installed_maintainer_skill_writes_repo_boundaries_and_narrows_instead_of_parking(tmp_path: Path) -> None:
+    """2026-11-30 (0.3.46, owner's decision): after 0.3.44 the auditor overturned 206/463 = 44% of the
+    maintainer's duplicates (repo origin 48%), mostly implementation boundaries the target lacked; and
+    attention items with nothing new were skipped and parked (59 since 11-15, 57 citing frozen sources)
+    while re-freeze-only narrowings already pass the next audit 75% of the time."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    skip_bullet = _section(maint, "### 3.2 Triage", "\n- Too large for one pass")
+    boundary = _section(skip_bullet, "A behavior boundary a frozen repository file shows",
+                        "Before `no_durable_knowledge`")
+    for kind in ("a check or refusal", "limit or allowed range", "a timeout, retry or fallback", "a header",
+                 "a status, exit or error code", "a precedence or routing rule"):
+        assert kind in boundary
+    assert "is durable knowledge too, even when it reads as an implementation detail" in boundary
+    assert "what that file at that commit does" in boundary and "dated sibling at the cap" in boundary
+    assert "never `duplicate_of` and never `no_durable_knowledge` because the feature is already covered" in boundary
+
+    attention = _section(maint, "- An `attention:<path>` item holds only `notice.md`", "\n  - `audit_unverified`")
+    narrow = _section(attention, "Nothing new decides it but the concept cites frozen sources", "(a new version queues")
+    assert "do not park the page as it is" in narrow
+    assert "Narrow, remove, or restate as an attributed report" in narrow
+    assert "each claim the note names as unsupported or overstated" in narrow
+    assert "in your own words from what those cited sources show" in narrow
+    assert "re-freeze one of them (`source:sources/<file>`) as this item's evidence" in narrow
+    assert "Skip `insufficient_evidence` only when the concept cites nothing usable" in narrow
+    refused = _section(maint, '- "the gate refused the requested', "\n  - `stale`")
+    assert "never apply it without new evidence proving it" in refused
+    assert "never apply it without new evidence proving it; the narrowing above still applies" in refused
 
 
 def test_installed_auditor_skill_converges_correction_rereviews_and_narrows_in_one_pass(tmp_path: Path) -> None:
