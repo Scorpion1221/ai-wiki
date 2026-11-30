@@ -319,3 +319,21 @@ def test_installed_curator_and_auditor_skills_align_alias_rules_without_alias_on
         "never mark a concept `corrected` solely to trim a harmless search alias when every material claim is "
         "already supported" in signals_bullet
     )
+
+
+def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_path: Path) -> None:
+    """2026-11-30 (0.3.47, owner's decision): Gemini's run_command keeps ~9.9 KB of a long output (start and end,
+    middle dropped). 11-28..30: 153/277 Gemini ai-wiki commands were cut (chained cats 54/56, single default cats
+    54/81) and the agents opened the saved full output 9/225 times, so they cited pages whose middle they never saw."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    read = _section(reader, "### 3. Read the concept, then trace one hop", "\n## Evidence gate")
+    assert "Never pipe `cat` through `head`, `grep` or `tail`" in read and "rerun with `--full`" in read
+    capped = _section(read, "Some runtimes keep only part of a long command output", "For identity, payment")
+    assert "Gemini's `run_command`" in capped and "drops the middle" in capped
+    assert "run one `ai-wiki` command per tool call" in capped
+    assert "one page per `cat`, never chained with `&&`, `;` or `echo` separators" in capped
+    assert "read that file before you use or cite the page" in capped
+    assert "the preview alone is not the page" in capped
