@@ -789,3 +789,211 @@ def test_cat_preview_leaves_other_shapes_alone(server, capsys, content, metadata
     code, out, _err = run(capsys, "cat", "x.md", "--max-chars", "120")
 
     assert code == 0 and out.startswith(content[:120]) and "entries; run" not in out
+
+
+# --- Multi-path cat -----------------------------------------------------------------------------
+
+
+def test_cat_multiple_paths_prints_headers_in_order_and_previews_independently(server, capsys) -> None:
+    short = "Short body without trailing newline"
+    long_concept = FRONTMATTER + "# Long Concept\n\n" + "z" * 400
+    server.script["/cat"] = [
+        {"path": "a.md", "content": short},
+        {"path": "empty.md", "content": ""},
+        {"path": "features/long.md", "content": long_concept, "metadata": {"status": "stable"}},
+    ]
+
+    code, out, _err = run(capsys, "cat", "/a.md", "./empty.md", "features/long.md", "--max-chars", "220")
+
+    assert code == 0
+    assert [q["path"] for _m, p, q in server.requests if p == "/cat"] == ["a.md", "empty.md", "features/long.md"]
+    assert out.startswith(
+        "==> a.md <==\n"
+        "Short body without trailing newline\n"
+        "\n"
+        "==> empty.md <==\n"
+        "\n"
+        "==> features/long.md <==\n"
+        + FRONTMATTER.split("sources:")[0]
+        + "sources: <2 entries; run `ai-wiki cat features/long.md --full` to see them>\n"
+    )
+    assert f"truncated at 220 of {len(long_concept)} chars; run `ai-wiki cat features/long.md --full`" in out
+    assert "ai-wiki cat a.md --full" not in out
+
+    # --full before paths prints every page complete with headers and single blank-line separation
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "alpha\n"},
+        {"path": "b.md", "content": "beta\n"},
+    ]
+    code, out, _err = run(capsys, "cat", "--full", "a.md", "b.md")
+    assert code == 0 and out == "==> a.md <==\nalpha\n\n==> b.md <==\nbeta\n"
+
+    # Single path stays byte-identical (no header)
+    server.script["/cat"] = [{"path": "a.md", "content": "alpha\n"}]
+    code, out, _err = run(capsys, "cat", "a.md")
+    assert code == 0 and out == "alpha\n"
+
+
+@pytest.mark.parametrize("alias", ["show", "get", "read", "view"])
+def test_cat_aliases_accept_multiple_paths(server, capsys, alias) -> None:
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "one\n"},
+        {"path": "b.md", "content": "two\n"},
+    ]
+
+    code, out, _err = run(capsys, alias, "a.md", "b.md")
+
+    assert code == 0 and out == "==> a.md <==\none\n\n==> b.md <==\ntwo\n"
+
+
+def test_cat_multiple_paths_json_returns_array_and_preserves_single_object(server, capsys) -> None:
+    doc_a = {"path": "a.md", "content": "A\n", "metadata": {"status": "stable"}}
+    doc_b = {"path": "b.md", "content": "B\n"}
+    server.script["/cat"] = [doc_a, doc_b]
+
+    code, out, _err = run(capsys, "cat", "a.md", "b.md", "--json")
+    assert code == 0 and json.loads(out) == [doc_a, doc_b]
+
+    server.script["/cat"] = [doc_a]
+    code, out, _err = run(capsys, "cat", "a.md", "--json")
+    assert code == 0 and json.loads(out) == doc_a
+
+
+def test_cat_multiple_paths_partial_404_prints_found_pages_and_lists_missing(server, capsys) -> None:
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "Alpha without nl"},
+        (404, {"detail": "not found: features/ai-detector"}),
+        {"path": "c.md", "content": "Gamma\n"},
+    ]
+    server.script["/ls"] = [{"items": [
+        {"path": "features/ai-detector.md", "kind": "concept"},
+        {"path": "risks/other.md", "kind": "concept"},
+    ]}]
+
+    code, out, _err = run(capsys, "cat", "a.md", "features/ai-detector", "c.md")
+
+    assert code == 1
+    assert out.startswith("==> a.md <==\nAlpha without nl\n\n==> c.md <==\nGamma\n\nerror:\n")
+    assert "not found: features/ai-detector; did you mean features/ai-detector.md?" in out
+    assert '"ai-wiki cat features/ai-detector.md"' in out
+    assert len(server.routes("/ls")) == 1
+
+    # Single missing path with bare 404 (empty detail) still names the missing path
+    server.requests.clear()
+    server.script["/cat"] = [{"path": "a.md", "content": "Alpha\n"}, (404, {})]
+    code, out, _err = run(capsys, "cat", "a.md", "missing/only.md")
+    assert code == 1 and out.startswith("==> a.md <==\nAlpha\n\nerror:\n")
+    assert "missing/only.md" in out and len(server.routes("/ls")) == 1
+
+    # Multiple missing paths: single /ls lookup, every missing path named, deduplicated help
+    server.requests.clear()
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "Alpha"},
+        (404, {"detail": "not found: features/ai-detector"}),
+        (404, {}),  # bare 404 with no detail must still name the path
+    ]
+    code, out, _err = run(capsys, "cat", "a.md", "features/ai-detector", "missing/bare.md")
+
+    assert code == 1
+    assert out.startswith("==> a.md <==\nAlpha\n\nerror:\n")
+    assert "2 of 3 paths not found (status 404)" in out
+    assert "features/ai-detector" in out and "did you mean features/ai-detector.md?" in out
+    assert "missing/bare.md" in out
+    assert '"ai-wiki cat features/ai-detector.md"' in out
+    assert '"ai-wiki search \\"bare\\""' in out
+    assert len(server.routes("/ls")) == 1
+
+    # All missing in text mode: no leading blank line before error block
+    server.requests.clear()
+    server.script["/cat"] = [
+        (404, {"detail": "not found: m1.md"}),
+        (404, {"detail": "not found: m2.md"}),
+    ]
+    code, out, _err = run(capsys, "cat", "m1.md", "m2.md")
+    assert code == 1 and out.startswith("error:\n") and "m1.md" in out and "m2.md" in out
+    assert len(server.routes("/ls")) == 1
+
+
+def test_cat_multiple_paths_partial_and_total_404_json_stays_valid_array(server, capsys) -> None:
+    doc_a = {"path": "a.md", "content": "A\n"}
+    doc_c = {"path": "c.md", "content": "C\n"}
+    server.script["/cat"] = [
+        doc_a,
+        (404, {"detail": "not found: features/ai-detector"}),
+        doc_c,
+    ]
+    server.script["/ls"] = [{"items": [{"path": "features/ai-detector.md", "kind": "concept"}]}]
+
+    code, out, _err = run(capsys, "cat", "--json", "a.md", "features/ai-detector", "c.md")
+
+    assert code == 1
+    rows = json.loads(out)
+    assert len(rows) == 3 and rows[0] == doc_a and rows[2] == doc_c
+    assert rows[1] == {
+        "path": "features/ai-detector",
+        "error": "server rejected the request (status 404): not found: features/ai-detector; "
+                 "did you mean features/ai-detector.md?",
+        "kind": "error",
+        "help": "ai-wiki cat features/ai-detector.md",
+    }
+    assert len(server.routes("/ls")) == 1
+
+    # All 404 under --json: valid array of error entries, single /ls lookup
+    server.requests.clear()
+    server.script["/cat"] = [
+        (404, {"detail": "not found: x.md"}),
+        (404, {"detail": "not found: y.md"}),
+    ]
+    code, out, _err = run(capsys, "cat", "x.md", "y.md", "--json")
+    assert code == 1
+    rows = json.loads(out)
+    assert [r["path"] for r in rows] == ["x.md", "y.md"]
+    assert all(r["kind"] == "error" and "help" in r for r in rows)
+    assert len(server.routes("/ls")) == 1
+
+
+def test_cat_multiple_paths_aborts_immediately_on_missing_bundle_or_non_404(server, capsys) -> None:
+    server.script["/cat"] = [(404, {"detail": "no such bundle: 'ghost'"})]
+
+    code, out, _err = run(capsys, "cat", "a.md", "b.md", "--json")
+    assert code == 1
+    assert json.loads(out) == {
+        "error": "server rejected the request (status 404): no such bundle: 'ghost'",
+        "kind": "error",
+        "help": "ai-wiki bundle list",
+    }
+    assert [p for _m, p, _q in server.requests] == ["/cat"]
+
+    # Non-404 error on second path emits no partial output before the error
+    server.requests.clear()
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "Alpha\n"},
+        (400, {"detail": "path escapes bundle"}),
+    ]
+    code, out, _err = run(capsys, "cat", "a.md", "../secret", "--json")
+    assert code == 1
+    assert json.loads(out) == {
+        "error": "server rejected the request (status 400): path escapes bundle",
+        "kind": "error",
+    }
+
+    server.requests.clear()
+    server.script["/cat"] = [
+        {"path": "a.md", "content": "Alpha\n"},
+        (400, {"detail": "path escapes bundle"}),
+    ]
+    code, out, _err = run(capsys, "cat", "a.md", "../secret")
+    assert code == 1 and "==> a.md <==" not in out and "path escapes bundle" in out
+
+
+def test_cat_multiple_paths_still_refuses_bad_flags_and_missing_paths(server, capsys) -> None:
+    for argv in (
+        ("cat",),
+        ("cat", "a.md", "b.md", "--bogus"),
+        ("cat", "a.md", "--fu"),
+        ("cat", "a.md", "b.md", "--full", "--max-chars", "100"),
+    ):
+        code, out, _err = run(capsys, *argv)
+        assert code == 2, argv
+        assert 'valid_flags[3]: "--full","--json","--max-chars"' in out
+    assert server.requests == []

@@ -650,6 +650,31 @@ def _require_dir(path: str, bundle: str | None) -> None:
               help_command=f"ai-wiki ls {parent}" if parent and items else "ai-wiki ls")
 
 
+def _list_bundle_paths(verb: str, bundle: str | None) -> list[str]:
+    try:
+        status, _headers, body = _http("GET", "/ls", bundle=bundle, params={"recursive": "true"},
+                                       timeout=_seconds("AIWIKI_TIMEOUT", 30, positive=True), retry_s=0)
+        items = json.loads(body).get("items") if status == 200 else None
+    except (OSError, ValueError, AttributeError):
+        items = None
+    return [str(item.get("path")) for item in items or () if isinstance(item, dict)
+            and item.get("kind") in (("concept",) if verb == "links" else ("concept", "doc"))]
+
+
+def _not_found_detail(refused: _Refused, verb: str, path: str, paths: Sequence[str]) -> tuple[str, list[str]]:
+    name = posixpath.basename(path.rstrip("/"))
+    name += "" if name.endswith(".md") else ".md"
+    found = [candidate for candidate in paths
+             if posixpath.basename(candidate).lower() == name.lower() and candidate != path]
+    found = sorted(found, key=lambda candidate: candidate != f"{path}.md")[:5]  # the path plus .md first
+    commands = [f"ai-wiki {verb} {candidate}" for candidate in found]
+    if not found and any(candidate.startswith(path.rstrip("/") + "/") for candidate in paths):
+        commands = [f"ai-wiki ls {path.rstrip('/')}"]  # a directory
+    stem = name.removesuffix(".md").replace("-", " ").replace("_", " ")
+    message = str(refused) + (f"; did you mean {', '.join(found)}?" if found else "")
+    return message, commands or [f"ai-wiki search {json.dumps(stem, ensure_ascii=False)}"]
+
+
 def _not_found(refused: _Refused, verb: str, path: str, bundle: str | None) -> None:
     """A 404 from cat/links: the error, naming the concepts the path probably meant.
 
@@ -658,26 +683,107 @@ def _not_found(refused: _Refused, verb: str, path: str, bundle: str | None) -> N
     """
     if "no such bundle" in str(refused):
         _fail(str(refused), help_command="ai-wiki bundle list")
-    name = posixpath.basename(path.rstrip("/"))
-    name += "" if name.endswith(".md") else ".md"
-    try:
-        status, _headers, body = _http("GET", "/ls", bundle=bundle, params={"recursive": "true"},
-                                       timeout=_seconds("AIWIKI_TIMEOUT", 30, positive=True), retry_s=0)
-        items = json.loads(body).get("items") if status == 200 else None
-    except (OSError, ValueError, AttributeError):
-        items = None
-    paths = [str(item.get("path")) for item in items or () if isinstance(item, dict)
-             and item.get("kind") in (("concept",) if verb == "links" else ("concept", "doc"))]
-    found = [candidate for candidate in paths
-             if posixpath.basename(candidate).lower() == name.lower() and candidate != path]
-    found = sorted(found, key=lambda candidate: candidate != f"{path}.md")[:5]  # the path plus .md first
-    commands = [f"ai-wiki {verb} {candidate}" for candidate in found]
-    if not found and any(candidate.startswith(path.rstrip("/") + "/") for candidate in paths):
-        commands = [f"ai-wiki ls {path.rstrip('/')}"]  # a directory
-    stem = name.removesuffix(".md").replace("-", " ").replace("_", " ")
-    _error(str(refused) + (f"; did you mean {', '.join(found)}?" if found else ""), kind="error",
-           commands=commands or [f"ai-wiki search {json.dumps(stem, ensure_ascii=False)}"])
+    message, commands = _not_found_detail(refused, verb, path, _list_bundle_paths(verb, bundle))
+    _error(message, kind="error", commands=commands)
     raise SystemExit(1)
+
+
+def _cat_body(document: dict, path: str, *, full: bool, max_chars: int) -> str:
+    content = document["content"]
+    if full or len(content) <= max_chars:
+        return content
+    # A concept's sources list would eat the budget; the preview counts it instead.
+    shown = _fold_sources(content, path) if document.get("metadata") is not None else content
+    preview = shown[:max_chars]
+    sep = "" if preview.endswith("\n") else "\n"
+    return (f"{preview}{sep}\n<!-- ai-wiki: truncated at {max_chars} of {len(content)} chars; "
+            f"run `ai-wiki cat {path} --full` -->\n")
+
+
+def _cmd_cat(a, bsel: str | None) -> int:
+    paths = [_bundle_path(raw) or raw for raw in a.paths]
+    if len(paths) == 1:
+        path = paths[0]
+        try:
+            document = _api("/cat", bundle=bsel, path=path, raise_on=(404,))
+        except _Refused as refused:
+            _not_found(refused, "cat", path, bsel)
+        if a.json:
+            print(json.dumps(document, ensure_ascii=False, indent=2))
+            return 0
+        print(_cat_body(document, path, full=a.full, max_chars=a.max_chars), end="")
+        return 0
+
+    results: list[tuple[str, dict | None, _Refused | None]] = []
+    missing: list[tuple[str, _Refused]] = []
+    for path in paths:
+        try:
+            document = _api("/cat", bundle=bsel, path=path, raise_on=(404,))
+            results.append((path, document, None))
+        except _Refused as refused:
+            if "no such bundle" in str(refused):
+                _fail(str(refused), help_command="ai-wiki bundle list")
+            results.append((path, None, refused))
+            missing.append((path, refused))
+
+    bundle_paths = _list_bundle_paths("cat", bsel) if missing else []
+
+    if a.json:
+        payload = []
+        for path, document, refused in results:
+            if document is not None:
+                payload.append(document)
+            else:
+                assert refused is not None
+                msg, commands = _not_found_detail(refused, "cat", path, bundle_paths)
+                payload.append({
+                    "path": path,
+                    "error": msg,
+                    "kind": "error",
+                    **({"help": commands[0]} if commands else {}),
+                })
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 1 if missing else 0
+
+    printed = False
+    ended_with_nl = True
+    for path, document, _refused in results:
+        if document is None:
+            continue
+        if printed:
+            print("" if ended_with_nl else "\n")
+        print(f"==> {path} <==")
+        body = _cat_body(document, path, full=a.full, max_chars=a.max_chars)
+        print(body, end="")
+        printed = True
+        ended_with_nl = body == "" or body.endswith("\n")
+
+    if missing:
+        if printed:
+            print("" if ended_with_nl else "\n")
+        if len(missing) == 1:
+            path, refused = missing[0]
+            msg, commands = _not_found_detail(refused, "cat", path, bundle_paths)
+            if path not in msg:
+                msg = f"{path}: {msg}"
+            _error(msg, kind="error", commands=commands)
+        else:
+            parts: list[str] = []
+            commands: list[str] = []
+            prefix = "server rejected the request (status 404): "
+            for path, refused in missing:
+                msg, cmds = _not_found_detail(refused, "cat", path, bundle_paths)
+                item = msg.removeprefix(prefix)
+                if path not in item:
+                    item = f"{path}: {item}"
+                parts.append(item)
+                for cmd in cmds:
+                    if cmd not in commands:
+                        commands.append(cmd)
+            _error(f"{len(missing)} of {len(paths)} paths not found (status 404): " + "; ".join(parts),
+                   kind="error", commands=commands)
+        return 1
+    return 0
 
 
 def _fold_sources(content: str, path: str) -> str:
@@ -915,14 +1021,16 @@ def main(argv=None) -> int:
     p_ls.add_argument("--fields", metavar="A,B|all",
                       help=f"concept columns (default: {','.join(_LS_DEFAULT)}; all: {','.join(_LS_FIELDS)})")
     p_cat = sub.add_parser(
-        "cat", aliases=_CAT_ALIASES, help="print a concept; large files are previewed by default",
+        "cat", aliases=_CAT_ALIASES, help="print one or more concepts; large files are previewed by default",
         command_path="ai-wiki cat",
-        epilog=_examples("ai-wiki cat metrics/subscription-rate.md", "ai-wiki cat SCHEMA.md --full"), **common,
+        epilog=_examples("ai-wiki cat metrics/subscription-rate.md",
+                         "ai-wiki cat SCHEMA.md purpose.md",
+                         "ai-wiki cat SCHEMA.md --full"), **common,
     )
     p_cat.set_defaults(cmd="cat")  # an alias dispatches as `cat`
-    p_cat.add_argument("path")
+    p_cat.add_argument("paths", metavar="path", nargs="+")
     p_cat.add_argument("--json", action="store_true",
-                       help="emit content plus derived OKF metadata as JSON")
+                       help="emit content plus derived OKF metadata as JSON (array when multiple paths)")
     cat_size = p_cat.add_mutually_exclusive_group()
     cat_size.add_argument("--full", action="store_true", help="print complete content")
     cat_size.add_argument("--max-chars", type=_positive, default=_DEFAULT_CAT_CHARS,
@@ -1325,24 +1433,7 @@ def main(argv=None) -> int:
                 ))
             emit(*groups)
     elif a.cmd == "cat":
-        path = _bundle_path(a.path) or a.path
-        try:
-            document = _api("/cat", bundle=bsel, path=path, raise_on=(404,))
-        except _Refused as refused:
-            _not_found(refused, "cat", path, bsel)
-        content = document["content"]
-        if a.json:
-            print(json.dumps(document, ensure_ascii=False, indent=2))
-            return 0
-        if a.full or len(content) <= a.max_chars:
-            print(content, end="")
-        else:
-            # A concept's sources list would eat the budget; the preview counts it instead.
-            shown = _fold_sources(content, path) if document.get("metadata") is not None else content
-            preview = shown[:a.max_chars]
-            print(preview, end="" if preview.endswith("\n") else "\n")
-            print(f"\n<!-- ai-wiki: truncated at {a.max_chars} of {len(content)} chars; "
-                  f"run `ai-wiki cat {path} --full` -->")
+        return _cmd_cat(a, bsel)
     elif a.cmd == "grep":
         directory = _bundle_path(a.dir)
         hits = _api("/grep", bundle=bsel, q=a.pattern, dir=directory or None,
