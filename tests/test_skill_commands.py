@@ -341,3 +341,11 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert "printing it through the same shell tool cuts it again" in capped
     assert "before you use or cite the page" in capped
     assert "the runtime's preview alone is not the page" in capped
+    # The whole rule, so an added exception ("a for loop over paths is fine", "or cat the saved file") fails too.
+    assert capped == (  # _section drops its heading ("Some runtimes keep only part of a long command output")
+        "(Gemini's `run_command` keeps about 10 KB, its start "
+        "and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command alone in its "
+        "own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When the tool says the "
+        "output was truncated and saved to a file, read that file with your file-read tool in line ranges (printing "
+        "it through the same shell tool cuts it again) before you use or cite the page; the runtime's preview alone "
+        "is not the page.")
