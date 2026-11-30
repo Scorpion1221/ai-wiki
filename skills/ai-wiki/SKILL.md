@@ -104,10 +104,11 @@ Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing
 `<!-- ai-wiki: truncated … -->` notice; on that notice, rerun with `--full`. A preview folds the
 frontmatter's `sources:` list to one counted line; `--full` and `--json` keep it whole.
 Some runtimes keep only part of a long command output (Gemini's `run_command` keeps about 10 KB, its
-start and end, and drops the middle; one page often exceeds it). There, run one `ai-wiki` command per
-tool call: one page per `cat`, never chained with `&&`, `;` or `echo` separators. When the tool says
-the output was truncated and saved to a file, read that file before you use or cite the page; the
-preview alone is not the page.
+start and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command
+alone in its own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When
+the tool says the output was truncated and saved to a file, read that file with your file-read tool
+in line ranges (printing it through the same shell tool cuts it again) before you use or cite the
+page; the runtime's preview alone is not the page.
 For identity, payment, experiment and attribution questions, and whenever experiment ↔ metric ↔
 decision/risk could change the answer, run `links` and read one relevant hop. Stop when the next hop adds nothing.
 

@@ -333,7 +333,11 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert "Never pipe `cat` through `head`, `grep` or `tail`" in read and "rerun with `--full`" in read
     capped = _section(read, "Some runtimes keep only part of a long command output", "For identity, payment")
     assert "Gemini's `run_command`" in capped and "drops the middle" in capped
-    assert "run one `ai-wiki` command per tool call" in capped
-    assert "one page per `cat`, never chained with `&&`, `;` or `echo` separators" in capped
-    assert "read that file before you use or cite the page" in capped
-    assert "the preview alone is not the page" in capped
+    # Scoped to those runtimes: an unconditional rule would also bind runtimes that keep the whole output.
+    assert "There, run each `ai-wiki` command alone in its own tool call" in capped
+    assert "one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains" in capped
+    # How to read the saved file: printed through the same shell tool it is cut again (9 of 33 such opens).
+    assert "read that file with your file-read tool in line ranges" in capped
+    assert "printing it through the same shell tool cuts it again" in capped
+    assert "before you use or cite the page" in capped
+    assert "the runtime's preview alone is not the page" in capped
