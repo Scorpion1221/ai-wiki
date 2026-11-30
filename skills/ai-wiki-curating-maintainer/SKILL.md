@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.45 -->
+<!-- ai-wiki:version 0.3.46 -->
 
 # AI Wiki Curating Maintainer
 
@@ -98,7 +98,13 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   linking it instead of marking `duplicate_of` — including a later Code Review or QA round adding
   new P1/P2 findings, boundaries, error codes, telemetry caveats or acceptance results. A changed
   value (image, flag, route, model, status) of something a concept states is a dated update, not
-  `out_of_scope`. Before `no_durable_knowledge` or `out_of_scope`, check every frozen file against
+  `out_of_scope`. A behavior boundary a frozen repository file shows (a check or refusal, a guard,
+  limit or allowed range, a timeout, retry or fallback, a header, a status, exit or error code, a
+  precedence or routing rule) that the concept lacks and its reader would act on (not a value only
+  tests, mocks or CI use) is durable even when it reads as an implementation detail: write it
+  into the concept as what that file at that commit does (or the dated sibling at the cap), never
+  `duplicate_of` or `no_durable_knowledge` because the feature is already covered. Before
+  `no_durable_knowledge` or `out_of_scope`, check every frozen file against
   existing concept(s) for new numbers, boundaries, error codes, telemetry caveats, deferred findings
   or acceptance results; before skipping an issue window holding only a status change, `add-evidence
   issue:<id>` for its history. Never loosen skip or `duplicate_of` judgment to drain a large `ready`
@@ -115,10 +121,18 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
 - A `rebaseline:<remote>` item holds only `baseline.md`, a new or re-based repository's summary:
   freeze the files worth reading with `add-evidence` at its `commit`, then curate them here or
   split with `baseline.md` in one group. Skip it only when nothing in the baseline is durable.
-- An `attention:<path>` item holds only `notice.md` (its `brief` says what to do): facts, never
-  evidence; never cite it (alone it is `notice_not_evidence`). Freeze what decides it with
-  `add-evidence`, fix or remove only what that evidence contradicts or does not support, cite it,
-  propose. Nothing decides it: skip `insufficient_evidence` (a new version queues a new item).
+- An `attention:<path>` item holds only `notice.md` (its `brief` says what to do; its "Else skip"
+  only when the narrowing below cannot): facts, never evidence; never cite it (alone it is
+  `notice_not_evidence`). Freeze what decides it with `add-evidence`, fix or remove only what that
+  evidence contradicts or does not support, cite it, propose. Nothing new decides it but the concept
+  cites frozen sources: do not leave the page unverified as it is. Narrow, remove, or restate as an
+  attributed report (Evidence boundary below) each claim the note names that those sources do not
+  support as written (one they support stays), in your own words from them; keep every hedge or
+  caveat with the claims it bounds and add no number, date, identifier or link they lack. Re-freeze
+  the cited source(s) those claims rest on (`source:sources/<file>`) as this item's evidence, cite
+  them, propose (`--allow-shrink` with a true reason if the body drops below 70%). Skip
+  `insufficient_evidence` only when the concept cites nothing usable or the note names no claim you
+  could narrow (a new version queues a new item).
   - `audit_unverified`, "the auditor's own verdict": the note says why this version is unsupported;
     freeze the source it names (`source:sources/<file>`), a Git file or an issue. `audit_held`: the
     auditor waits for this answer (only a changeset closing it returns the concept to review). Fix each "Fix
@@ -126,6 +140,8 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     `stale_after` earlier by the date rule, restate the `description`.
   - "the gate refused the requested …: D_…": after D_NOVEL_TOKEN, D_NEW_LINK, D_GROWTH or
     D_CAVEAT_REMOVED the note is a rejected edit: never apply it without new evidence proving it.
+    The narrowing above still applies to the claims that edit targeted, under its guards; never
+    re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
   - `stale` (basis `declared`, or `default`: 90 days after generation): check the claims against
     evidence newer than the generation (a Git file or an issue, not a copy of a source it cites).
