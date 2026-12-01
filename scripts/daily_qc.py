@@ -201,7 +201,8 @@ def maintainer_facts(items: list[dict], jobs: list[dict], start: datetime, end: 
     }
 
 
-def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: datetime) -> dict:
+def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: datetime,
+                  items: list[dict] | None = None) -> dict:
     audits = [job for job in jobs if job.get("kind") == "audit" and job.get("principal") == AUDITOR
               and within(parse_ts(job.get("created")), start, end)]
     verdicts = Counter(review.get("outcome") or review.get("verdict") for job in audits if job.get("status") == "done"
@@ -224,12 +225,20 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
     reviews = [r for r in triage if r.get("principal") == AUDITOR and r.get("status") == "done"
                and within(parse_ts(r.get("at")), start, end)]
     triage_verdicts = Counter(r.get("verdict") for r in reviews)
+    origin_by_item = {it["id"]: (it.get("origin") or {}).get("kind")
+                      for it in (items or []) if isinstance(it, dict) and isinstance(it.get("id"), str)}
+    by_origin: dict[str, Counter] = {}
+    for r in reviews:
+        kind = origin_by_item.get(r.get("item"))
+        if kind:
+            by_origin.setdefault(kind, Counter())[r.get("verdict")] += 1
     return {
         "runs": sorted({job.get("run") for job in audits} | {r.get("run") for r in reviews} - {None}),
         "audit_changesets": len(audits), "audit_failed": sum(job.get("status") == "failed" for job in audits),
         "concepts": sum(verdicts.values()), "verdicts": dict(verdicts),
         "first_reviews": dict(first), "re_reviews": dict(again),
         "triage": sum(triage_verdicts.values()), "triage_verdicts": dict(triage_verdicts),
+        "triage_by_origin": {k: dict(v) for k, v in sorted(by_origin.items())},
         "triage_claims": sum(len(r.get("missed") or []) for r in reviews if r.get("verdict") == "missed"),
     }
 
@@ -321,11 +330,29 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
                         if redone else "—", "仅参考（通过 + 修正）"))
         judged = a["triage"]
         missed = a["triage_verdicts"].get("missed", 0)
+        closed = m["closed"]
+        # Global miss rate (missed / all maintainer closes) avoids the selection-bias trap where
+        # tightening skips shrinks the conditional denominator (missed + upheld).
+        global_miss = pct(missed, closed) if judged and closed else None
+        rows.append(row("审计", "triage 全局漏判率",
+                        "ok" if global_miss is None or global_miss <= args.max_global_miss_pct else "warn",
+                        (f"{missed}/{closed}（{global_miss}%，{a['triage_claims']} 处遗漏）"
+                         if global_miss is not None else "—"),
+                        f"≤ {args.max_global_miss_pct:g}%（missed / 处理总条目，达标后才启动历史补扫）"))
         miss = pct(missed, judged)
-        rows.append(row("审计", "triage 漏判率", "ok" if miss is None or miss <= args.max_miss_pct else "warn",
-                        f"{missed}/{judged}"
-                        + (f"（{miss}%，{a['triage_claims']} 处遗漏）" if miss is not None else ""),
-                        f"≤ {args.max_miss_pct:g}%（达标后才启动历史补扫）"))
+        by_origin = a.get("triage_by_origin") or {}
+        origin_parts = []
+        for kind in ("issue", "repo", "attention", "member"):
+            counts = by_origin.get(kind)
+            if counts:
+                km = counts.get("missed", 0)
+                kt = km + counts.get("upheld", 0)
+                if kt:
+                    origin_parts.append(f"{kind} {km}/{kt} {pct(km, kt)}%")
+        origin_suffix = (" · " + " · ".join(origin_parts)) if origin_parts else ""
+        rows.append(row("审计", "triage 复核抽查", "ok",
+                        f"{missed}/{judged}" + (f"（{miss}%{origin_suffix}）" if miss is not None else ""),
+                        "仅参考（missed / 跳过+合并）"))
     if facts.get("replay"):
         return rows
     if facts.get("auditor_running"):
@@ -444,7 +471,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--min-audits", type=int, default=60, help="concepts the auditor reviews")
     t.add_argument("--min-first-pass-pct", "--min-verified-pct", dest="min_first_pass_pct", type=float, default=50,
                    help="first reviews of a concept that ended verified or corrected")
-    t.add_argument("--max-miss-pct", type=float, default=20, help="triage reviews that found missed knowledge")
+    t.add_argument("--max-global-miss-pct", "--max-miss-pct", dest="max_global_miss_pct", type=float, default=10,
+                   help="triage missed items as a share of all maintainer closes")
     t.add_argument("--max-ready", type=int, default=150, help="items ready at the end of the window")
     t.add_argument("--max-triage-backlog", type=int, default=60, help="skips and duplicates waiting for triage")
     t.add_argument("--max-unverified-pct", type=float, default=20, help="published concepts unverified")
@@ -466,7 +494,7 @@ def report(args: argparse.Namespace) -> dict:
     errors: list[dict] = []
     items, jobs = load_items(bundle), load_jobs(bundle)
     facts: dict = {"now": now, "maintainer": maintainer_facts(items, jobs, start, now),
-                   "auditor": auditor_facts(jobs, load_triage(bundle), start, now),
+                   "auditor": auditor_facts(jobs, load_triage(bundle), start, now, items=items),
                    "queue": queue_facts(items, start, now, now)}
     token = os.environ.get("AIWIKI_WATCHDOG_TOKEN")
     facts["replay"] = bool(args.now)

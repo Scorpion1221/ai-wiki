@@ -606,6 +606,8 @@ def test_a_concept_citing_the_cap_of_sources_takes_no_new_reading(bundle: Path, 
 
     monkeypatch.setenv("AIWIKI_CONCEPT_SOURCES", str(cited + 1))  # one below the cap: it still takes one
     assert _evaluate(bundle, _request(_put(bundle, AI_STUDY, appended)))["status"] == "would_apply"
+    monkeypatch.delenv("AIWIKI_CONCEPT_SOURCES", raising=False)
+    assert changeset.limits()["concept_sources"] == 12
 
     monkeypatch.setenv("AIWIKI_CONCEPT_SOURCES", str(cited))
     result = _evaluate(bundle, _request(_put(bundle, AI_STUDY, appended)))

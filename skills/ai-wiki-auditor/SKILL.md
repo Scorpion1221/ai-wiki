@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.47 -->
+<!-- ai-wiki:version 0.3.48 -->
 
 # AI Wiki Auditor
 
@@ -191,9 +191,14 @@ Then re-check the maintainer's skips and duplicates, up to `triage_max`, with
 `reason`, `note`, `files` (its frozen files, each `path` on this host) and `duplicate_of` (that
 concept in `$WS`). Exit `10` or `11`: submit, then §4. Judge only against those files, never live
 sources. `missed` needs a claim of medium or higher value that a file states and the bundle lacks
-(the `duplicate_of` concept above all): a decision, a status change, a number, an identifier, a
-caveat that changes how a reader acts. A low-value omission (wording, tooling noise, a restated
-fact) is `upheld`. Never write the concept yourself: `missed` reopens the item for the maintainer.
+(the `duplicate_of` concept above all): a decision, a status change, a number, an identifier, or a
+caveat that changes how a reader acts. Low-value or transient process omissions are `upheld`:
+wording, tooling noise, a restated fact, temporary CI/release build-number drift or re-approval
+chatter, demo branch/commit SHAs, intermediate dev-coordination or unit-test fix chatter that does
+not change the product or data contract, single-machine local runtime checks, and per-endpoint alert
+cards of an already-documented incident unless they introduce a distinct root cause, error-code
+contract, or alerting/degradation rule. Never write the concept yourself: `missed` reopens the item
+for the maintainer.
 `ai-wiki -b "$bundle" review triage verdict <item> upheld --note "<why>"`, or write 1 to 10 claims
 as a JSON list of `{"claim": "<one line>", "evidence": {"file": "<name>", "lines": [<first>,
 <last>]}, "target": "<concept path or new <type>/<name>.md>"}` (the lines, as `sed -n` counts
