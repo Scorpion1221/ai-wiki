@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.49 -->
+<!-- ai-wiki:version 0.3.50 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -68,15 +68,15 @@ ai-wiki search "<fuzzy keywords>"        # ranked, CJK-aware discovery
 
 TOON list output separates semantic `concepts` from structural `entries`; only concepts carry
 `status`, `trust`, `freshness`, `generated_at`, `verified_at`, `verification_current`, `stale_on`
-and `basis` (`freshness_basis` in JSON). These gate columns are in the default `ls` and `search`
-rows; `--fields a,b` or `--fields all` adds `current_verified_at`, and for search `score`, `phrase`,
-`fields` and `context`. `ls --json` returns the complete raw entry array. Search
-covers every concept at any depth and ranks an exact phrase first, then by score: rare terms count
-most and CJK bigrams that straddle words count little, so filler bigrams of a question do not lift
-a long unrelated concept (`phrase`, `coverage`, `fields` and `terms` explain each match; coverage
-does not rank); trust/freshness only break close ties, so apply the evidence gate after retrieval.
-When the server runs hybrid search, a row with `retrieval: vector` was found by meaning, not by
-words: it has no `score` and no `terms`, and that alone is no reason to rewrite the query.
+and `basis` (`freshness_basis` in JSON). These gate columns (plus `context` on search, showing
+the matched snippet and any `[hub: …]` / `[superseded_by: …]` cue) are in the default rows;
+`--fields a,b` or `--fields all` adds `current_verified_at`, and for search `score`, `phrase` and
+`fields`. `ls --json` returns the complete raw entry array. Search covers every concept at any
+depth and ranks active exact phrases first, then by score (rare terms, compound identifiers,
+and lifecycle/evergreen multipliers). To check 3+ exact event, field, or table names, use `grep --fixed` rather than cramming them into one `search`. Apply the evidence
+gate after retrieval. When the server runs hybrid search, a row with `retrieval: vector` was found
+by meaning, not by words: it has no `score` and no `terms`, and that alone is no reason to rewrite
+the query.
 
 Run one well-formed search and read the top candidates; when the top hits' `terms` show the
 query's distinctive words went unmatched, rewrite it once (the user's other wording,
@@ -94,10 +94,12 @@ is not `--limit`); a usage error (exit 2) lists the command's `valid_flags`: fix
 ### 3. Read the concept, then trace one hop
 
 ```sh
-ai-wiki cat <dir>/<concept>.md          # raw Markdown preview
-ai-wiki cat <dir>/<concept>.md --json   # content + derived OKF metadata for the gates
-ai-wiki cat <dir>/<concept>.md --full   # when the preview ends with a truncation notice
-ai-wiki links <dir>/<concept>.md        # outbound + inbound relationships
+ai-wiki cat <dir>/<concept>.md                   # raw Markdown preview
+ai-wiki cat <dir>/<concept>.md --toc             # metadata + heading outline with section sizes
+ai-wiki cat <dir>/<concept>.md --section "<hdr>" # one section + OKF gate header (for large pages)
+ai-wiki cat <dir>/<concept>.md --json            # content + derived OKF metadata for the gates
+ai-wiki cat <dir>/<concept>.md --full            # when the preview ends with a truncation notice
+ai-wiki links <dir>/<concept>.md                 # outbound + inbound relationships
 ```
 
 Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing

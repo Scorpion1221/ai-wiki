@@ -17,6 +17,7 @@ import unicodedata
 import weakref
 from array import array
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -754,10 +755,18 @@ def grep(root: Path, pattern: str, subdir: str | None = None, fixed: bool = Fals
     return hits
 
 
+_LATIN_CJK_BOUNDARY = re.compile(rf"(?<=[a-z0-9])(?=[{_CJK}])|(?<=[{_CJK}])(?=[a-z0-9])")
+_LATIN_TERM_RE = re.compile(r"[a-z0-9]+")
+_CJK_BIGRAM_RE = re.compile(rf"[{_CJK}]{{2}}")
+_COMPOUND_ID_RE = re.compile(r"[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+")
+_VECTOR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aiwiki-embed")
+
+
 def _normalize_search_text(value: object) -> str:
     """Normalize lexical separators without inventing domain-specific synonyms."""
     text = unicodedata.normalize("NFKC", str(value)).lower()
     text = re.sub(rf"[^a-z0-9{_CJK}]+", " ", text)
+    text = _LATIN_CJK_BOUNDARY.sub(" ", text)
     return " ".join(text.split())
 
 
@@ -773,10 +782,31 @@ def _tokens(q: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(toks))
 
 
+def _subphrases(q: str, full_phrase: str) -> tuple[str, ...]:
+    """Compound identifiers (snake_case, kebab-case, ticket IDs) distinct from the full query phrase.
+
+    Multi-token queries containing exact identifiers (e.g. event names or ticket keys) reward
+    documents containing the exact compound phrase without inflating generic CJK substrings.
+    """
+    raw = unicodedata.normalize("NFKC", q)
+    out: list[str] = []
+    for m in _COMPOUND_ID_RE.finditer(raw):
+        norm = _normalize_search_text(m.group(0))
+        if " " in norm and norm != full_phrase:
+            out.append(norm)
+    return tuple(dict.fromkeys(out))
+
+
 def _term_count(text: str, term: str) -> int:
     """Count Latin terms on word boundaries; CJK bigrams remain substring matches."""
-    if re.fullmatch(r"[a-z0-9]+", term):
-        return len(re.findall(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text))
+    if _LATIN_TERM_RE.fullmatch(term):
+        padded = f" {text} "
+        needle = f" {term} "
+        if needle not in padded:
+            return 0
+        if f" {term} {term} " not in padded:
+            return padded.count(needle)
+        return text.split().count(term)
     return text.count(term)
 
 
@@ -808,22 +838,35 @@ _POSTINGS_MEMO = 4096  # queried terms kept per snapshot, about 13 bytes per mat
 _MEMO_TERM_CHARS = 64  # a longer term, which no word is, is scored per request: the memo's keys stay small
 
 
+def _phrase_needle(text: str) -> str:
+    """Pad a normalized phrase on Latin edges only so Latin matches whole words while CJK runs match substrings."""
+    if not text:
+        return ""
+    left = " " if _LATIN_TERM_RE.match(text[0]) else ""
+    right = " " if _LATIN_TERM_RE.match(text[-1]) else ""
+    return f"{left}{text}{right}"
+
+
+def _pad_field(text: str) -> str:
+    return f" {text} " if text else ""
+
+
 def _search_fields(rel: str, fm: dict, body: str) -> tuple[str, ...]:
-    """A concept's normalized searchable text, one entry per field of ``_SEARCH_WEIGHTS``."""
+    """A concept's normalized, space-padded searchable text, one entry per field of ``_SEARCH_WEIGHTS``."""
     return (
-        _normalize_search_text(rel.removesuffix(".md")),
-        _normalize_search_text(fm.get("title") or ""),
-        _normalize_search_text(" ".join(map(str, fm.get("aliases") or []))),
-        _normalize_search_text(" ".join(map(str, fm.get("tags") or []))),
-        _normalize_search_text(fm.get("description") or ""),
-        _normalize_search_text(body),
+        _pad_field(_normalize_search_text(rel.removesuffix(".md"))),
+        _pad_field(_normalize_search_text(fm.get("title") or "")),
+        _pad_field(_normalize_search_text(" ".join(map(str, fm.get("aliases") or [])))),
+        _pad_field(_normalize_search_text(" ".join(map(str, fm.get("tags") or [])))),
+        _pad_field(_normalize_search_text(fm.get("description") or "")),
+        _pad_field(_normalize_search_text(body)),
     )
 
 
 class _SearchIndex:
     """What search needs from one snapshot: each concept's normalized fields and their lengths,
-    the per-field average lengths, per-character document frequencies, and a bounded memo of each
-    queried term's postings with its exact score contribution to every concept it matches."""
+    the per-field average lengths, per-character document frequencies, incremental per-day
+    metadata/multipliers, and a bounded memo of each queried term's postings."""
 
     def __init__(self, snapshot: _Snapshot) -> None:
         self.records = snapshot.records
@@ -832,35 +875,92 @@ class _SearchIndex:
         # A record the scan carried over (the very tuple) has the same fields: only a pull's changed concepts
         # are normalized again, and the two indexes share the rest while reads still use the previous one.
         known = {id(record): i for i, record in enumerate(previous.records)} if previous is not None else {}
+        today = date.today()
+        prev_day = (
+            previous._day_cache
+            if previous is not None and previous._day_cache is not None and previous._day_cache[0] == today
+            else None
+        )
         self.fields, self.lengths = [], []
+        metas: list[dict] = []
+        ranks: list[int] = []
+        mults: list[float] = []
         for record in self.records:
             i = known.get(id(record))
             if i is not None:
                 self.fields.append(previous.fields[i])
                 self.lengths.append(previous.lengths[i])
+                if prev_day is not None:
+                    metas.append(prev_day[1][i])
+                    ranks.append(prev_day[2][i])
+                    mults.append(prev_day[3][i])
+                    continue
             else:
                 fields = _search_fields(record[1], record[2], record[3])
                 self.fields.append(fields)
                 self.lengths.append(tuple(map(_field_length, fields)))
+            meta = concept_metadata(record[2])
+            metas.append(meta)
+            ranks.append(_knowledge_rank(meta))
+            mults.append(_quality_multiplier(record[1], meta, today=today))
         self.averages = tuple(
             sum(lengths[i] for lengths in self.lengths) / len(self.lengths) for i in range(len(_SEARCH_WEIGHTS))
         ) if self.lengths else ()
         self.characters = Counter(char for fields in self.fields for char in set("".join(fields)))
-        self.memo: OrderedDict[str, tuple[array, array, bytes]] = OrderedDict()
+        self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
+        self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
         self.lock = threading.Lock()
 
-    def postings(self, term: str) -> tuple[array, array, bytes]:
-        """The concepts ``term`` matches in record order, its score contribution to each, and the
-        fields it matches there (bit i for field i of ``_SEARCH_WEIGHTS``)."""
+    def metadata_view(self, today: date | None = None) -> tuple[list[dict], list[int], list[float]]:
+        """Precomputed (meta, knowledge_rank, quality_multiplier) per concept for ``today``."""
+        day = today or date.today()
+        cached = self._day_cache
+        if cached is not None and cached[0] == day:
+            return cached[1], cached[2], cached[3]
+        with self.lock:
+            cached = self._day_cache
+            if cached is not None and cached[0] == day:
+                return cached[1], cached[2], cached[3]
+            metas = [concept_metadata(rec[2]) for rec in self.records]
+            ranks = [_knowledge_rank(m) for m in metas]
+            mults = [_quality_multiplier(rec[1], m, today=day) for rec, m in zip(self.records, metas, strict=True)]
+            self._day_cache = (day, metas, ranks, mults)
+            return metas, ranks, mults
+
+    def postings(self, term: str) -> tuple[array, array, bytes, float]:
+        """The concepts ``term`` matches in record order, its score contribution to each, the
+        fields it matches there (bit i for field i of ``_SEARCH_WEIGHTS``), and the term's IDF."""
         with self.lock:
             if term in self.memo:
                 self.memo.move_to_end(term)
                 return self.memo[term]
+        is_latin = bool(_LATIN_TERM_RE.fullmatch(term))
         docs, counts = array("I"), []
-        for doc, fields in enumerate(self.fields):
-            if any(term in text for text in fields):  # a substring test first: most concepts lack the term
-                row = [_term_count(text, term) for text in fields]
-                if any(row):
+        if is_latin:
+            needle = f" {term} "
+            double = f" {term} {term} "
+            for doc, fields in enumerate(self.fields):
+                row = None
+                for i, text in enumerate(fields):
+                    if needle in text:
+                        c = text.count(needle) if double not in text else text.split().count(term)
+                        if row is None:
+                            row = [0, 0, 0, 0, 0, 0]
+                        row[i] = c
+                if row is not None:
+                    docs.append(doc)
+                    counts.append(row)
+        else:
+            for doc, fields in enumerate(self.fields):
+                row = None
+                for i, text in enumerate(fields):
+                    if term in text:
+                        c = text.count(term)
+                        if c:
+                            if row is None:
+                                row = [0, 0, 0, 0, 0, 0]
+                            row[i] = c
+                if row is not None:
                     docs.append(doc)
                     counts.append(row)
         df = len(docs)
@@ -869,21 +969,24 @@ class _SearchIndex:
         # rarer character; a bigram straddling two words (``费多`` of ``免费多少``) holds few, so
         # its weight is the square root of that share and filler bigrams count for little.
         term_weight = 1.0
-        if re.fullmatch(rf"[{_CJK}]{{2}}", term):
+        if not is_latin and _CJK_BIGRAM_RE.fullmatch(term):
             term_weight = math.sqrt(df / max(1, min(self.characters[char] for char in term)))
         weights = tuple(_SEARCH_WEIGHTS.values())
+        avgs = self.averages
+        lengths = self.lengths
         contributions, matched = array("d"), bytearray()
         for doc, row in zip(docs, counts, strict=True):
             weighted_tf, mask = 0.0, 0
+            dl = lengths[doc]
             for i, count in enumerate(row):
                 if not count:
                     continue
                 mask |= 1 << i
-                length_norm = 0.25 + 0.75 * (self.lengths[doc][i] / self.averages[i])
+                length_norm = 0.25 + 0.75 * (dl[i] / avgs[i])
                 weighted_tf += weights[i] * count / max(length_norm, 0.1)
             contributions.append(term_weight * idf * (weighted_tf * 2.2) / (weighted_tf + 1.2))
             matched.append(mask)
-        entry = docs, contributions, bytes(matched)
+        entry = docs, contributions, bytes(matched), idf
         if len(term) > _MEMO_TERM_CHARS:
             return entry
         with self.lock:
@@ -912,6 +1015,31 @@ def search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[list[di
     return hybrid_search_page(root, query, top_k)[:2]
 
 
+def _attach_navigation(
+    rows: list[dict],
+    snapshot: _Snapshot,
+    records: dict[str, tuple[dict, str]] | None = None,
+) -> None:
+    """Annotate returned search rows with optional ``superseded_by`` and inbound ``hub`` pointers."""
+    if not rows:
+        return
+    graph = snapshot.derived.get(_LinkGraph)
+    if graph is None and any(rec[1].startswith("hubs/") for rec in snapshot.records):
+        graph = _derived(snapshot, _LinkGraph)
+    rec_map = records if records is not None else {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
+    for row in rows:
+        rel = str(row.get("path") or "")
+        fm = rec_map[rel][0] if rel in rec_map else None
+        if isinstance(fm, dict):
+            sup = fm.get("superseded_by")
+            if isinstance(sup, str) and sup.strip():
+                row["superseded_by"] = sup.strip()
+        if graph is not None and not rel.startswith("hubs/") and rel in graph.concepts:
+            hubs = [src for src in graph.inbound_of(rel) if src.startswith("hubs/")]
+            if hubs:
+                row["hub"] = hubs[0]
+
+
 def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[list[dict], int, dict | None]:
     """``search_page`` plus how it was retrieved. With embedding configured (``vectors.settings``)
     the lexical ranking is fused with the concepts' semantic ranking; whenever that is not
@@ -926,11 +1054,13 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         rows, total = _lexical_search_page(root, query, top_k)
         return rows, total, None
     snapshot, index = _vector_view(root, vstore)
+    vec_future = _VECTOR_POOL.submit(vstore.rank, index, query) if query.strip() else None
     ranked = _lexical_ranking(root, query, snapshot)
-    vector, why = vstore.rank(index, query) if query.strip() else ([], "empty query")
+    vector, why = vec_future.result() if vec_future is not None else ([], "empty query")
     state = _vector_state(vstore.state(index))
     if not vector:
         rows = _lexical_rows(ranked[:top_k], query)
+        _attach_navigation(rows, snapshot)
         for row in rows:
             row["retrieval"] = "lexical"
         return rows, len(ranked), {"mode": "lexical", "reason": why, **state}
@@ -938,12 +1068,15 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
     by_path = {entry[4][0]: entry for entry in ranked}
     phrase = {entry[4][0] for entry in ranked if entry[0]}
     records = {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
+    search_index = _derived(snapshot, _SearchIndex)
+    _metas, _ranks, all_mults = search_index.metadata_view()
+    mult_by_path = {rec[1]: mult for rec, mult in zip(search_index.records, all_mults, strict=True)}
     multipliers: dict[str, float] = {}
     for path in (*lexical_paths[:_vectors.CANDIDATES], *vector[:_vectors.CANDIDATES]):
         if path in multipliers:
             continue
-        if path in by_path:
-            multipliers[path] = _quality_multiplier(path, by_path[path][4][4])
+        if path in mult_by_path:
+            multipliers[path] = mult_by_path[path]
         elif path in records:
             multipliers[path] = _quality_multiplier(path, concept_metadata(records[path][0]))
     fused = _vectors.fuse(lexical_paths, phrase, vector, query, multipliers=multipliers)
@@ -963,6 +1096,7 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         if path in vector_rank:
             row["vector_rank"] = vector_rank[path]
         rows.append(row)
+    _attach_navigation(rows, snapshot, records)
     return rows, len(order), {"mode": "hybrid", **state}
 
 
@@ -1071,8 +1205,11 @@ def _vector_only_row(rel: str, fm: dict, body: str) -> dict:
 
 def _lexical_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[list[dict], int]:
     """The lexical ranking: every concept matching a query term, best first."""
-    ranked = _lexical_ranking(root, query)
-    return _lexical_rows(ranked[:top_k], query), len(ranked)
+    snapshot = _read_snapshot(root)
+    ranked = _lexical_ranking(root, query, snapshot)
+    rows = _lexical_rows(ranked[:top_k], query)
+    _attach_navigation(rows, snapshot)
+    return rows, len(ranked)
 
 
 def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
@@ -1087,34 +1224,75 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
     if not index.records:
         return []
 
+    subphrases = _subphrases(query, phrase)
+    n_terms = len(terms)
+    use_idf_cov = n_terms >= 9
+
     # Each concept's lexical score sums its terms' contributions in query order, as it always has.
     lexical: dict[int, float] = {}
     matched_terms: dict[int, list[str]] = {}
     matched_fields: dict[int, int] = {}
+    matched_idf: dict[int, float] = {}
+    total_idf = 0.0
     for term in terms:
-        for doc, contribution, mask in zip(*index.postings(term), strict=True):
+        docs, contributions, masks, idf = index.postings(term)
+        total_idf += idf
+        for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
             lexical[doc] = lexical.get(doc, 0.0) + contribution
-            matched_terms.setdefault(doc, []).append(term)
-            matched_fields[doc] = matched_fields.get(doc, 0) | mask
+            if doc in matched_terms:
+                matched_terms[doc].append(term)
+                matched_fields[doc] |= mask
+                if use_idf_cov:
+                    matched_idf[doc] += idf
+            else:
+                matched_terms[doc] = [term]
+                matched_fields[doc] = mask
+                if use_idf_cov:
+                    matched_idf[doc] = idf
+
+    metas, ranks, mults = index.metadata_view()
+    check_phrase = n_terms > 1 and bool(phrase)
+    padded_phrase = _phrase_needle(phrase) if check_phrase else ""
+    padded_subs = tuple((sub, _phrase_needle(sub)) for sub in subphrases)
+    weights = tuple(_SEARCH_WEIGHTS.values())
+    field_names = tuple(_SEARCH_WEIGHTS.keys())
+    fields_all = index.fields
+    records = index.records
 
     scored = []
     for doc in sorted(lexical):
-        _path, rel, fm, body, _text = index.records[doc]
-        phrase_fields = tuple(
-            field for field, text in zip(_SEARCH_WEIGHTS, index.fields[doc], strict=True)
-            if len(terms) > 1 and phrase and phrase in text
-        )
-        phrase_score = sum(_SEARCH_WEIGHTS[field] * 2.0 for field in phrase_fields)
-        meta = concept_metadata(fm)
-        mult = _quality_multiplier(rel, meta)
-        score = round((lexical[doc] + phrase_score) * mult, 4)
-        knowledge_rank = _knowledge_rank(meta)
-        active_phrase = bool(phrase_fields) and meta["status"] != "deprecated"
+        _path, rel, fm, body, _text = records[doc]
+        mterms = matched_terms[doc]
+        dfields = fields_all[doc]
+        phrase_score = 0.0
+        has_phrase = False
+        if check_phrase and len(mterms) == n_terms:
+            for w, text in zip(weights, dfields, strict=True):
+                if padded_phrase in text:
+                    phrase_score += w * 2.0
+                    has_phrase = True
+        sub_score = 0.0
+        if padded_subs and len(mterms) >= 2:
+            for _sub, needle in padded_subs:
+                best_w = 0.0
+                for w, text in zip(weights, dfields, strict=True):
+                    if w > best_w and needle in text:
+                        best_w = w
+                if best_w:
+                    sub_score += best_w * 0.6
+        base_lex = lexical[doc]
+        if use_idf_cov and total_idf > 0.0:
+            base_lex *= 0.75 + 0.25 * (matched_idf[doc] / total_idf)
+        meta = metas[doc]
+        score = round((base_lex + phrase_score + sub_score) * mults[doc], 4)
+        knowledge_rank = ranks[doc]
+        active_phrase = has_phrase and meta["status"] != "deprecated"
+        mask = matched_fields[doc]
         match = {
-            "phrase": bool(phrase_fields),
-            "coverage": round(len(matched_terms[doc]) / len(terms), 3),
-            "fields": [field for i, field in enumerate(_SEARCH_WEIGHTS) if matched_fields[doc] >> i & 1],
-            "terms": matched_terms[doc],
+            "phrase": has_phrase,
+            "coverage": round(len(mterms) / n_terms, 3),
+            "fields": [field for i, field in enumerate(field_names) if mask >> i & 1],
+            "terms": mterms,
         }
         scored.append((active_phrase, score, knowledge_rank, meta["generated_at"], (rel, fm, body, match, meta)))
     # Active exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
@@ -1149,7 +1327,7 @@ def _knowledge_rank(meta: dict) -> int:
     return 2 if status == "stable" else 1
 
 
-_DATED_SLUG_RE = re.compile(r"-(20\d{2})-(\d{2})(?:-(\d{2}))?(?=\.md$)")
+_DATED_SLUG_RE = re.compile(r"-(20\d{2})-(\d{2})(?:-(\d{2}))?(?:-to-(?:\d{4}-)?\d{2}(?:-\d{2})?)?(?=\.md$)")
 
 
 def _slug_date(rel: str, generated_at: str) -> date | None:
@@ -1195,15 +1373,15 @@ def _quality_multiplier(rel: str, meta: dict, *, today: date | None = None) -> f
         base = 0.65
 
     if rel.startswith("hubs/"):
-        return round(base * 1.08, 4)
+        return round(base * 1.12, 4)
     if _DATED_SLUG_RE.search(rel):
         stamped = _slug_date(rel, str(meta.get("generated_at") or ""))
         if stamped is not None:
             age_days = max(0, ((today or date.today()) - stamped).days)
-            recency = max(0.90, 1.04 - 0.14 * min(age_days, 90) / 90.0)
+            recency = max(0.88, 1.00 - 0.12 * min(age_days, 90) / 90.0)
             return round(base * recency, 4)
         return round(base, 4)
-    return round(base * 1.05, 4)
+    return round(base * 1.10, 4)
 
 
 _LINK_RE = re.compile(r"\]\(([^)\s]+\.md)(?:#[^)]*)?\)")
