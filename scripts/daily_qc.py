@@ -115,6 +115,69 @@ def load_triage(bundle: Path) -> list[dict]:
     return [r for path in sorted((bundle / ".okf" / "triage").glob("tr_*.json")) if (r := read_json(path))]
 
 
+def read_facts(log_path: Path, bundle_name: str, start: datetime, end: datetime) -> dict:
+    """Read utilization and retrieval quality from the mirror's append-only JSONL read log."""
+    ops: Counter = Counter()
+    actors: set[str] = set()
+    zero_hits = 0
+    bad_top1 = 0
+    latencies: list[float] = []
+    uniq_24h: set[str] = set()
+    uniq_30d: set[str] = set()
+    cutoff_30d = end - timedelta(days=30)
+    if log_path.is_file():
+        try:
+            with log_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict) or rec.get("bundle") != bundle_name:
+                        continue
+                    at = parse_ts(rec.get("ts"))
+                    if at is None or at < cutoff_30d or at > end:
+                        continue
+                    op = rec.get("op")
+                    path = rec.get("path")
+                    if op == "cat" and isinstance(path, str) and path.endswith(".md"):
+                        uniq_30d.add(path)
+                    if not within(at, start, end):
+                        continue
+                    if isinstance(op, str):
+                        ops[op] += 1
+                    actor = rec.get("actor")
+                    if isinstance(actor, str) and actor:
+                        actors.add(actor)
+                    if op == "cat" and isinstance(path, str) and path.endswith(".md"):
+                        uniq_24h.add(path)
+                    if op == "search":
+                        if rec.get("total") == 0:
+                            zero_hits += 1
+                        if rec.get("top1_status") == "deprecated" or rec.get("top1_freshness") == "stale":
+                            bad_top1 += 1
+                        ms = rec.get("ms")
+                        if isinstance(ms, (int, float)):
+                            latencies.append(float(ms))
+        except OSError:
+            pass
+    latencies.sort()
+    p50 = round(latencies[len(latencies) // 2], 1) if latencies else None
+    return {
+        "total": sum(ops.values()),
+        "ops": dict(ops),
+        "actors": len(actors),
+        "zero_hits": zero_hits,
+        "bad_top1": bad_top1,
+        "search_p50_ms": p50,
+        "uniq_concepts_24h": len(uniq_24h),
+        "uniq_concepts_30d": len(uniq_30d),
+    }
+
+
 def writer_get(url: str, token: str, route: str, bundle: str) -> dict:
     full = f"{url.rstrip('/')}{route}?{urllib.parse.urlencode({'bundle': bundle})}"
     request = urllib.request.Request(full, headers={"Authorization": f"Bearer {token}"})
@@ -409,6 +472,34 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
             rows.append(row("读取", "当前版本已验证", "ok" if good else "warn",
                             f"{current}/{total}" + (f"（{share}%）" if share is not None else ""),
                             f"≥ {args.min_current_pct:g}%"))
+    reads = facts.get("reads")
+    if reads is not None:
+        ops = reads.get("ops") or {}
+        n_search = ops.get("search", 0)
+        n_cat = ops.get("cat", 0)
+        n_grep = ops.get("grep", 0)
+        n_links = ops.get("links", 0)
+        rows.append(row("利用", "读请求量", "ok",
+                        f"{reads['total']} 次（search {n_search} · cat {n_cat} · grep {n_grep} · "
+                        f"links {n_links}，活跃调用方 {reads['actors']}）", "仅参考"))
+        if n_search:
+            zero_pct = pct(reads["zero_hits"], n_search)
+            bad_pct = pct(reads["bad_top1"], n_search)
+            ratio = round(n_cat / n_search, 2)
+            p50 = reads.get("search_p50_ms")
+            p50_str = f" · P50 {p50}ms" if p50 is not None else ""
+            bad_grade = "warn" if (n_search >= 10 and ((zero_pct or 0) > 30 or (bad_pct or 0) > 20)) else "ok"
+            rows.append(row("利用", "检索效率", bad_grade,
+                            f"零命中 {reads['zero_hits']}/{n_search}（{zero_pct}%）· "
+                            f"Top-1 过期/废弃 {reads['bad_top1']}/{n_search}（{bad_pct}%）· "
+                            f"cat/search {ratio}{p50_str}",
+                            "零命中 ≤ 30% 且 Top-1 过期/废弃 ≤ 20%"))
+        total_concepts = (wiki or {}).get("concepts")
+        reach = (f"{reads['uniq_concepts_30d']}/{total_concepts} 篇"
+                 f"（{pct(reads['uniq_concepts_30d'], total_concepts)}%）"
+                 if total_concepts else f"{reads['uniq_concepts_30d']} 篇")
+        rows.append(row("利用", "概念触达", "ok",
+                        f"24h 读过 {reads['uniq_concepts_24h']} 篇 · 30d 读过 {reach}", "仅参考"))
     return rows
 
 
@@ -459,6 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--writer-url",
                    help="the writer's base URL; adds GET /maint/status (token in $AIWIKI_WATCHDOG_TOKEN)")
     p.add_argument("--mirror-url", help="the read mirror's base URL; adds GET /health (same token)")
+    p.add_argument("--read-log", help="the mirror's JSONL read log; adds utilization and retrieval rows")
     p.add_argument("--now", help="end of the window, RFC 3339 (default: now)")
     p.add_argument("--hours", type=float, default=24, help="window length (default 24)")
     t = p.add_argument_group("expectations")
@@ -519,6 +611,8 @@ def report(args: argparse.Namespace) -> dict:
                              "mirror_lag_minutes": lag, "mirror_lag_unknown": why or None}
         except SourceError as exc:
             errors.append({"source": "mirror", "error": str(exc)})
+    if args.read_log:
+        facts["reads"] = read_facts(Path(args.read_log).expanduser(), bundle.name, start, now)
     rows = grade(facts, args)
     facts["now"] = iso(now)
     facts["maintainer"]["parked"] = dict(facts["maintainer"]["parked"])

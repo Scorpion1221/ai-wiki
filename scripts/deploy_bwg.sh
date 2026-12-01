@@ -199,13 +199,16 @@ rsync -a --delete "$STAGE/" "$BUILD_ROOT/"
 old_image=$(docker inspect ai-wiki --format '{{.Config.Image}}')
 mem=$(docker inspect ai-wiki --format '{{.HostConfig.Memory}}'); [ "$mem" != 0 ] || mem=""
 mounts=(); while read -r m; do [ -n "$m" ] && mounts+=("$m"); done \
-  < <(docker inspect ai-wiki --format '{{range .Mounts}}{{if ne .Destination "/embed-cache"}}--volume={{.Source}}:{{.Destination}}:ro{{println}}{{end}}{{end}}')
+  < <(docker inspect ai-wiki --format '{{range .Mounts}}{{if and (ne .Destination "/embed-cache") (ne .Destination "/read-logs")}}--volume={{.Source}}:{{.Destination}}:ro{{println}}{{end}}{{end}}')
 [ "${#mounts[@]}" -ge 1 ] || { echo "ABORT: cannot read the mirror's mounts" >&2; exit 5; }
-# The embedding cache (2026-11-04, hybrid search) is the mirror's only writable mount: chunk vectors
-# survive a redeploy instead of being embedded again (about 15 minutes of lexical-only answers).
+# The embedding cache (2026-11-04, hybrid search) and read telemetry log (2026-12-01) are the
+# mirror's only writable mounts: vectors and read stats survive redeploys.
 EMBED_CACHE=/var/lib/ai-wiki/embed-cache
 mkdir -p "$EMBED_CACHE"; chmod 700 "$EMBED_CACHE"
 mounts+=("--volume=$EMBED_CACHE:/embed-cache:rw")
+READ_LOGS=/var/lib/ai-wiki/read-logs
+mkdir -p "$READ_LOGS"; chmod 755 "$READ_LOGS"
+mounts+=("--volume=$READ_LOGS:/read-logs:rw")
 # The read mirror must never serve write or gate routes, whatever its env file says.
 disable=$(sed -n 's/^AIWIKI_DISABLE=//p' "$SECRETS/mirror.env")
 for need in ingest create delete changesets workspace maint admin audit; do

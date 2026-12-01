@@ -148,9 +148,9 @@ def test_only_freshness_orders_equal_matches_and_the_default_lifts_no_one(tmp_pa
 
     results = B.search(tmp_path, "needle", top_k=None)
 
-    assert len({result["score"] for result in results}) == 1
     assert [(result["title"], result["freshness"]) for result in results] == [
         ("declared", "fresh"), ("default", "unspecified"), ("expired", "stale")]
+    assert results[0]["score"] > results[1]["score"] > results[2]["score"]
     assert {result["title"]: B._knowledge_rank(result) for result in results} == {
         "declared": 3, "default": 2, "expired": 0}
 
@@ -189,9 +189,11 @@ def test_entries_and_search_expose_metadata_and_rank_relevance_first(tmp_path: P
     _concept(tmp_path, "deprecated", status="deprecated", mentions=30)
 
     results = B.search(tmp_path, "needle", top_k=None)
-    assert [item["title"] for item in results] == [
-        "deprecated", "stale", "draft", "human", "machine", "unverified",
-    ]
+    titles = [item["title"] for item in results]
+    # Deprecated stays in recall for historical lookup but never crowds out active concepts.
+    assert titles[-1] == "deprecated"
+    assert titles.index("human") < titles.index("machine") < titles.index("unverified")
+    assert titles.index("human") < titles.index("stale") and titles.index("human") < titles.index("draft")
     human = next(item for item in results if item["title"] == "human")
     assert human | {
         "status": "stable",
@@ -205,6 +207,28 @@ def test_entries_and_search_expose_metadata_and_rank_relevance_first(tmp_path: P
         "status", "trust", "freshness", "verification_current",
         "generated_at", "verified_at", "current_verified_at",
     } <= item.keys() for item in entries)
+
+
+def test_search_demotes_deprecated_phrase_and_prefers_evergreen_and_newer_dated_snapshots(tmp_path: Path) -> None:
+    """2026-12-01 (0.3.49): prevent deprecated/stale/older dated snapshots from crowding out
+    current evergreen concepts or newer snapshots on the same topic."""
+    verified = "verified: {by: process:audit, at: 2026-11-30T00:00:00Z}\n"
+    _concept(tmp_path, "klarna-ab-2026-11-19", verified=verified)
+    _concept(tmp_path, "klarna-ab-2026-11-29", verified=verified)
+    _concept(tmp_path, "klarna-overview", verified=verified)
+    _concept(tmp_path, "klarna-deprecated", status="deprecated", mentions=15)
+    for name in ("klarna-ab-2026-11-19", "klarna-ab-2026-11-29", "klarna-overview", "klarna-deprecated"):
+        path = tmp_path / "topics" / f"{name}.md"
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("needle", "klarna checkout funnel"),
+            encoding="utf-8",
+        )
+
+    results = B.search(tmp_path, "klarna checkout", top_k=None)
+    titles = [item["title"] for item in results]
+    assert titles[-1] == "klarna-deprecated"
+    assert titles.index("klarna-overview") < titles.index("klarna-ab-2026-11-19")
+    assert titles.index("klarna-ab-2026-11-29") < titles.index("klarna-ab-2026-11-19")
 
 
 def test_search_ranks_an_exact_phrase_first_and_explains_coverage_without_ranking_by_it(
