@@ -46,7 +46,7 @@ evidence (`propose --upload`) or reach the human-reviewed trust tier. The mainta
   instead of an item of its own. They take none of the 40 attention items a run start creates for
   audit and freshness notices.
 - **A concept citing 8 sources takes no new reading.** A changeset that would add its packet to a
-  concept already citing `AIWIKI_CONCEPT_SOURCES` (8) sources is refused (`too_many_sources`),
+  concept already citing `AIWIKI_CONCEPT_SOURCES` (12) sources is refused (`too_many_sources`),
   whatever brought it: an issue, repository or member item, or a person's `--upload`. The reading is
   a dated concept of its own that links the page, one per topic and day. The page an attention
   item's notice names (a refusal, a split, a stale date) is exempt, that page only, even in a batch

@@ -70,27 +70,29 @@ class Bundle:
                  created=at(hours), finished=at(hours - 0.01),
                  reviews=[{"path": p, "verdict": v, "outcome": v} for p, v in zip(paths, verdicts, strict=True)])
 
-    def triage(self, review_id: str, hours: float, verdict: str, claims: int = 0) -> None:
+    def triage(self, review_id: str, hours: float, verdict: str, claims: int = 0, item: str | None = None) -> None:
         (self.root / ".okf" / "triage" / f"tr_{review_id}.json").write_text(json.dumps({
             "id": f"tr_{review_id}", "verdict": verdict, "missed": [{"claim": "c"}] * claims, "principal": AUDITOR,
-            "run": AUDIT_RUN, "status": "done", "at": at(hours)}))
+            "run": AUDIT_RUN, "status": "done", "at": at(hours), **({"item": item} if item else {})}))
 
 
 def full_day(bundle: Bundle) -> None:
     """10-29: 02:11-05:58 CST, 77 curated / 35 skipped / 38 duplicate, all 77 first pass; the
-    auditor reviewed 100 concepts (35 verified) and 20 triage items (10 missed)."""
+    auditor reviewed 100 concepts (35 verified) and 20 triage items (18 missed, 12% of 150 closes)."""
     for i in range(77):
         bundle.close("curated", 8.0 - i * 0.049)
         bundle.changeset(f"c{i:011d}", 8.0 - i * 0.049)
+    skipped_ids = []
     for i in range(35):
-        bundle.close("skipped", 7.0 - i * 0.05, reason="no_durable_knowledge")
+        skipped_ids.append(bundle.close("skipped", 7.0 - i * 0.05, reason="no_durable_knowledge"))
     for i in range(38):
         bundle.close("duplicate", 6.0 - i * 0.05, reason="duplicate_of:x.md")
     for i in range(20):
         bundle.audit(f"a{i:011d}", 3.4 - i * 0.05, ["verified"] * (2 if i < 15 else 1) + ["corrected"] * 2
                      + ["unverified"] * (1 if i < 15 else 2))
     for i in range(20):
-        bundle.triage(f"{i:012x}", 1.6, "missed" if i < 10 else "upheld", claims=1 if i < 10 else 0)
+        bundle.triage(f"{i:012x}", 1.6, "missed" if i < 18 else "upheld", claims=1 if i < 18 else 0,
+                      item=skipped_ids[i])
 
 
 def qc(bundle: Bundle, *args: str, env: dict | None = None) -> tuple[int, dict]:
@@ -117,12 +119,17 @@ def test_a_full_run_meets_the_bar_and_the_misses_are_flagged(bundle: Bundle) -> 
     m, a = result["facts"]["maintainer"], result["facts"]["auditor"]
     assert m["runs"] == [RUN] and m["closed"] == 150 and m["changesets"] == 77 and m["span_minutes"] >= 180
     assert m["outcomes"] == {"curated": 77, "skipped": 35, "duplicate": 38}
-    assert a["concepts"] == 100 and a["verdicts"]["verified"] == 35 and a["triage_verdicts"] == {"missed": 10,
-                                                                                                "upheld": 10}
+    assert a["concepts"] == 100 and a["verdicts"]["verified"] == 35 and a["triage_verdicts"] == {"missed": 18,
+                                                                                                "upheld": 2}
+    assert a["triage_by_origin"] == {"issue": {"missed": 18, "upheld": 2}}
     assert a["first_reviews"] == {"verified": 35, "corrected": 40, "unverified": 25} and a["re_reviews"] == {}
     assert grades(result) == {"运行时长": "ok", "处理条目": "ok", "首次过 gate": "ok", "跳过+合并占比": "ok",
-                              "概念审查": "ok", "首审通过率": "ok", "重审通过率": "ok", "triage 漏判率": "warn"}
+                              "概念审查": "ok", "首审通过率": "ok", "重审通过率": "ok",
+                              "triage 全局漏判率": "warn", "triage 复核抽查": "ok"}
     assert result["grade"] == "warn"  # a replay grades only the day's work, never the queue as it is now
+    # Raising the global threshold lets the same day pass even though conditional miss rate is 90%.
+    code2, ok_result = qc(bundle, "--now", iso(NOW), "--max-global-miss-pct", "15")
+    assert code2 == 0 and grades(ok_result)["triage 全局漏判率"] == "ok" and ok_result["grade"] == "ok"
 
 
 def test_a_run_that_stops_early_is_bad_unless_the_queue_is_empty(bundle: Bundle, monkeypatch) -> None:
@@ -337,7 +344,8 @@ def test_the_card_is_one_message_coloured_by_the_worst_row(bundle: Bundle) -> No
     card = module.render_card(report, "bwg")
     assert card["header"]["template"] == "yellow" and "有偏离" in card["header"]["title"]["content"]
     text = "\n".join(e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown")
-    assert "⚠️ **triage 漏判率**：10/20（50.0%，10 处遗漏）" in text and "（预期 ≤ 20%" in text
+    assert "⚠️ **triage 全局漏判率**：18/150（12.0%，18 处遗漏）" in text and "（预期 ≤ 10%" in text
+    assert "✅ **triage 复核抽查**：18/20（90.0% · issue 18/20 90.0%）" in text
     assert "10-29 10:30 → 10-30 10:30" in text
 
 

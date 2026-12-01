@@ -81,10 +81,13 @@ _LIMITS = {
     # A concept citing this many sources takes no new one from an increment (an issue, repository or
     # member item): the reading gets a dated concept of its own that links back. 2026-11-06..12, 719
     # increments went onto a concept that already cited 8 or more; 24% of those versions passed their
-    # review, against 46% onto a concept citing 7 or fewer and 57% of new concepts. An answer to an
-    # attention item (a refusal, a split, a stale date) must change the page its notice names: that
-    # page alone is exempt, never the other files of the changeset.
-    "concept_sources": ("AIWIKI_CONCEPT_SOURCES", 8),
+    # review, against 46% onto a concept citing 7 or fewer and 57% of new concepts. 2026-12-01: 87/158
+    # (55%) of 24h triage-missed targets were capped at 8 sources while only 4/158 approached the 20k
+    # body_chars cap (multi-sub-issue features/incidents hit 8 quickly and got skipped as duplicate_of);
+    # raised to 12 while keeping body_chars=20_000 as the page-size guard. An answer to an attention
+    # item (a refusal, a split, a stale date) must change the page its notice names: that page alone
+    # is exempt, never the other files of the changeset.
+    "concept_sources": ("AIWIKI_CONCEPT_SOURCES", 12),
 }
 # Error code -> HTTP status. The failure class follows from the status (see _failure).
 CODES = {

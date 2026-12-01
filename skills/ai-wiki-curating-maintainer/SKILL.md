@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.47 -->
+<!-- ai-wiki:version 0.3.48 -->
 
 # AI Wiki Curating Maintainer
 
@@ -93,12 +93,14 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   `--note "<why>"` names the files read. Judge every frozen file, not the brief or commit titles.
   `duplicate_of` only when that concept already states every number, status, date, decision,
   identifier and caveat of the evidence; otherwise update it. When the evidence adds durable
-  knowledge it lacks and it already cites 8 or more sources (`too_many_sources`) or its body is
+  knowledge it lacks and it already cites 12 or more sources (`too_many_sources`) or its body is
   past 20000 characters (`body_too_long`), write a dated sibling concept (`<topic>-<reading>-<date>`)
   linking it instead of marking `duplicate_of` — including a later Code Review or QA round adding
   new P1/P2 findings, boundaries, error codes, telemetry caveats or acceptance results. A changed
   value (image, flag, route, model, status) of something a concept states is a dated update, not
-  `out_of_scope`. A behavior boundary a frozen repository file shows (a check or refusal, a guard,
+  `out_of_scope`. Never mark an item `out_of_scope` when the bundle already holds an active concept
+  for that topic: update it (or write a dated sibling at the cap). A behavior boundary a frozen
+  repository file shows (a check or refusal, a guard,
   limit or allowed range, a timeout, retry or fallback, a header, a status, exit or error code, a
   precedence or routing rule) that the concept lacks and its reader would act on (not a value only
   tests, mocks or CI use) is durable even when it reads as an implementation detail: write it
@@ -106,9 +108,11 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   `duplicate_of` or `no_durable_knowledge` because the feature is already covered. Before
   `no_durable_knowledge` or `out_of_scope`, check every frozen file against
   existing concept(s) for new numbers, boundaries, error codes, telemetry caveats, deferred findings
-  or acceptance results; before skipping an issue window holding only a status change, `add-evidence
-  issue:<id>` for its history. Never loosen skip or `duplicate_of` judgment to drain a large `ready`
-  queue: unfinished items wait for the next run.
+  or acceptance results; never mark a sub-issue `duplicate_of` or `no_durable_knowledge` when it
+  adds QA failures or untested paths, metric denominator or significance boundaries, a distinct root
+  cause, or a release/fallback gate; before skipping an issue window holding only a status change,
+  `add-evidence issue:<id>` for its history. Never loosen skip or `duplicate_of` judgment to drain
+  a large `ready` queue: unfinished items wait for the next run.
 - Too large for one pass (too much to read, or more than 20 concept files to change):
   `ai-wiki -b "$bundle" maint split <item> --group <file>,<file> --group <file>`, 2 to 20 groups
   placing every file of the item exactly once.
@@ -177,7 +181,7 @@ Follow okf-knowledge-curator in its remote maintainer mode. One item, one eviden
 (else `invalid_value`).
 
 - Deduplicate first with `grep -ril --include='*.md' --exclude-dir=.ai-wiki '<term>' "$WS"`;
-  update an existing concept rather than create a near-duplicate (`duplicate_title`), unless it cites 8 or more sources: then the reading is a dated concept of its own (`<topic>-<reading>-<date>`) that links it, one per topic and day, and the page keeps its definition and current state (`too_many_sources`; the page an attention item's notice names is exempt, that page only).
+  update an existing concept rather than create a near-duplicate (`duplicate_title`), unless it cites 12 or more sources: then the reading is a dated concept of its own (`<topic>-<reading>-<date>`) that links it, one per topic and day, and the page keeps its definition and current state (`too_many_sources`; the page an attention item's notice names is exempt, that page only).
 - New concept: `ai-wiki -b "$bundle" concept new <dir>/<name>.md --dir "$WS" --type <Type> --title "<Title>" --description "<one sentence>" --tags <a>,<b> --source-id <eid>`,
   then write the body. Types come from `SCHEMA.md`.
 - Existing concept: append `{id: <eid>, resource: evidence:packet}` to its `sources`, keep every
@@ -206,7 +210,7 @@ Pass the same extra flags to both, and only when true:
   retitling always needs this flag and a reason.
 - `--allow-shrink <path>:<reason>`: the body shrank below 70% of its base because content moved
   to another concept or was wrong. Never to drop supported facts.
-- `--allow-grow <path>:<reason>`: a fix that must stay on a page past 20000 characters or 8 sources, or a split moving readings into another page at the source cap; a new reading never.
+- `--allow-grow <path>:<reason>`: a fix that must stay on a page past 20000 characters or 12 sources, or a split moving readings into another page at the source cap; a new reading never.
 - `--deprecate <path>:<superseded_by>:<reason>` when frozen evidence shows a live or same-changeset concept replaced it; `--retire <path>:<reason>`
   when it shows the thing ended and nothing did (never on a note's word alone, or for a page needing a newer reading). At most 3 per changeset.
 

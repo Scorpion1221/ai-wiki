@@ -19,7 +19,8 @@ It runs on the writer host at 10:30 CST, after the 02:00 maintainer (up to 4 h) 
 | 审计 | 概念审查 | The auditor's audit jobs and their review outcomes | `--min-audits` 60 |
 | 审计 | 首审通过率 | Reviews of a concept no earlier audit reviewed, ended verified or corrected: the maintainer's writing (a correction only narrows, and readers get the corrected text) | `--min-first-pass-pct` 50 (`--min-verified-pct` still accepted) |
 | 审计 | 重审通过率 | Reviews of a concept reviewed before, ended verified or corrected: how refusals get answered | shown, never graded |
-| 审计 | triage 漏判率 | `.okf/triage` receipts: missed vs upheld | `--max-miss-pct` 20; the historical backfill waits for this |
+| 审计 | triage 全局漏判率 | `.okf/triage` missed receipts as a share of all maintainer closes | `--max-global-miss-pct` 10 (`--max-miss-pct` still accepted); the historical backfill waits for this |
+| 审计 | triage 复核抽查 | `.okf/triage` receipts: missed vs upheld, split by origin (`issue` / `repo`) | shown, never graded |
 | 队列 | ready 积压, 等待超 72h | Items ready now; the wait restarts on a return to ready, as the watchdog counts it | `--max-ready` 150; none over 72 h |
 | 队列 | 成员投递, needs_human | Member items waiting; items needing a person | ≤ 24 h; 0 (red) |
 | 队列 | triage 积压, 审计 backlog | `GET /maint/status` (`--writer-url`) | `--max-triage-backlog` 60; oldest ≤ 72 h |

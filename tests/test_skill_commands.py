@@ -85,7 +85,8 @@ def test_the_skill_covers_the_whole_loop(root) -> None:
     # 2026-11-04 (0.3.14) to 270: the pre-validate self-check of the auditor's top four refusals.
     # 2026-11-21 (0.3.41) to 280: capped-target sibling triage, pre-skip check, no backlog skip loosening, title bounds.
     # 2026-11-30 (0.3.46) to 300: repo behavior boundaries are durable; narrow attention items instead of parking.
-    assert len(text.splitlines()) <= 300
+    # 2026-12-01 (0.3.48) to 305: sub-issue triage durability and active-topic out_of_scope alignment.
+    assert len(text.splitlines()) <= 305
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert {"doctor", "maint begin", "maint next", "maint skip", "maint split", "maint add-evidence",
             "concept new", "validate", "propose", "workspace pull", "maint park", "maint end"} <= verbs
@@ -99,7 +100,8 @@ def test_the_auditor_skill_covers_its_loop_and_never_curates(root) -> None:
     # Signals check of §3.3 (aliases, stale_after, supersession) left 226/220.
     # 2026-11-21 (0.3.41) to 240: reason: correction convergence rule (§3.1) and single-pass narrowing (§3.4).
     # 2026-11-22 (0.3.44) to 245: align alias audit rule with curator Signals and prevent alias-only churn (§3.3).
-    assert len(text.splitlines()) <= 245
+    # 2026-12-01 (0.3.48) to 255: exclude transient process chatter and same-incident per-endpoint alert cards (§3.6).
+    assert len(text.splitlines()) <= 255
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert verbs == {"update", "skill", "--version", "doctor", "review begin", "review next", "review evidence",
                      "review verdict", "review submit", "review triage next", "review triage verdict",
@@ -189,7 +191,7 @@ def test_installed_maintainer_and_curator_skills_guard_capped_triage_and_title_b
     maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
     skip_bullet = _section(maint, "### 3.2 Triage", "\n- Too large for one pass")
     capped_clause = _section(skip_bullet, "When the evidence adds durable knowledge it lacks", "A changed value")
-    assert "8 or more sources (`too_many_sources`)" in capped_clause
+    assert "12 or more sources (`too_many_sources`)" in capped_clause
     assert "its body is past 20000 characters (`body_too_long`)" in capped_clause
     assert "dated sibling concept (`<topic>-<reading>-<date>`)" in capped_clause
     assert "instead of marking `duplicate_of`" in capped_clause
@@ -349,3 +351,41 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
         "output was truncated and saved to a file, read that file with your file-read tool in line ranges (printing "
         "it through the same shell tool cuts it again) before you use or cite the page; the runtime's preview alone "
         "is not the page.")
+
+
+def test_installed_triage_skills_align_process_chatter_subissues_and_active_scope(tmp_path: Path) -> None:
+    """2026-12-01 (0.3.48, owner's decision): 7d triage overturns sat at 39.6% (24h 48.1%, issue 65% on 12-01).
+    98.3% targeted existing pages, 92.2% of out_of_scope misses already had active concepts, 55% of 24h missed
+    targets were capped at 8 sources (only 4/158 near 20k chars), and auditor overturned transient process chatter."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    skip_bullet = _section(maint, "### 3.2 Triage", "\n- Too large for one pass")
+    assert (
+        "Never mark an item `out_of_scope` when the bundle already holds an active concept for that topic"
+        in skip_bullet
+    )
+    assert (
+        "never mark a sub-issue `duplicate_of` or `no_durable_knowledge` when it adds QA failures or untested paths"
+        in skip_bullet
+    )
+    assert "metric denominator or significance boundaries" in skip_bullet
+    assert "a distinct root cause, or a release/fallback gate" in skip_bullet
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    triage = _section(auditor, "### 3.6 Triage review", "\n## 4. End")
+    assert "Low-value or transient process omissions are `upheld`:" in triage
+    assert "temporary CI/release build-number drift or re-approval chatter" in triage
+    assert "demo branch/commit SHAs" in triage
+    assert "intermediate dev-coordination or unit-test fix chatter" in triage
+    assert "single-machine local runtime checks" in triage
+    assert (
+        "per-endpoint alert cards of an already-documented incident unless they introduce a distinct root cause"
+        in triage
+    )
+
+    prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    triage_bullet = next(line for line in prompt.splitlines() if line.startswith("- 复核 skip/duplicate"))
+    assert "低价值或瞬时过程噪声判 upheld" in triage_bullet
+    assert "已有事故总页覆盖的同因单接口告警卡" in triage_bullet
