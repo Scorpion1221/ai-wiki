@@ -18,6 +18,7 @@ import weakref
 from array import array
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -936,11 +937,19 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
     lexical_paths = [entry[4][0] for entry in ranked]
     by_path = {entry[4][0]: entry for entry in ranked}
     phrase = {entry[4][0] for entry in ranked if entry[0]}
-    fused = _vectors.fuse(lexical_paths, phrase, vector, query)
+    records = {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
+    multipliers: dict[str, float] = {}
+    for path in (*lexical_paths[:_vectors.CANDIDATES], *vector[:_vectors.CANDIDATES]):
+        if path in multipliers:
+            continue
+        if path in by_path:
+            multipliers[path] = _quality_multiplier(path, by_path[path][4][4])
+        elif path in records:
+            multipliers[path] = _quality_multiplier(path, concept_metadata(records[path][0]))
+    fused = _vectors.fuse(lexical_paths, phrase, vector, query, multipliers=multipliers)
     placed = set(fused)
     order = fused + [p for p in lexical_paths if p not in placed]  # lexical matches past the fusion
     vector_rank = {path: i + 1 for i, path in enumerate(vector)}
-    records = {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
     rows = []
     for path in order[:top_k]:
         if path in by_path:
@@ -1096,17 +1105,19 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
             if len(terms) > 1 and phrase and phrase in text
         )
         phrase_score = sum(_SEARCH_WEIGHTS[field] * 2.0 for field in phrase_fields)
-        score = round(lexical[doc] + phrase_score, 4)
         meta = concept_metadata(fm)
+        mult = _quality_multiplier(rel, meta)
+        score = round((lexical[doc] + phrase_score) * mult, 4)
         knowledge_rank = _knowledge_rank(meta)
+        active_phrase = bool(phrase_fields) and meta["status"] != "deprecated"
         match = {
             "phrase": bool(phrase_fields),
             "coverage": round(len(matched_terms[doc]) / len(terms), 3),
             "fields": [field for i, field in enumerate(_SEARCH_WEIGHTS) if matched_fields[doc] >> i & 1],
             "terms": matched_terms[doc],
         }
-        scored.append((bool(phrase_fields), score, knowledge_rank, meta["generated_at"], (rel, fm, body, match, meta)))
-    # An exact phrase secures recall; the score ranks everything else.
+        scored.append((active_phrase, score, knowledge_rank, meta["generated_at"], (rel, fm, body, match, meta)))
+    # Active exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
     scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
     return scored
 
@@ -1136,6 +1147,63 @@ def _knowledge_rank(meta: dict) -> int:
     if status == "stable" and fresh == "fresh" and trust == TRUST_MACHINE_CONFIRMED:
         return 3
     return 2 if status == "stable" else 1
+
+
+_DATED_SLUG_RE = re.compile(r"-(20\d{2})-(\d{2})(?:-(\d{2}))?(?=\.md$)")
+
+
+def _slug_date(rel: str, generated_at: str) -> date | None:
+    match = _DATED_SLUG_RE.search(rel)
+    if match:
+        year, month = int(match.group(1)), int(match.group(2))
+        day = int(match.group(3)) if match.group(3) else 15
+        try:
+            return date(year, month, day)
+        except ValueError:
+            pass
+    if len(generated_at) >= 10:
+        try:
+            return date.fromisoformat(generated_at[:10])
+        except ValueError:
+            pass
+    return None
+
+
+def _quality_multiplier(rel: str, meta: dict, *, today: date | None = None) -> float:
+    """Lifecycle, verification, evergreen/hub authority, and dated-snapshot recency multiplier.
+
+    Keeps full recall (no concept is dropped) while preventing deprecated, stale, draft, unverified,
+    or older dated snapshots from crowding out current canonical concepts in Top-K results.
+    """
+    status, fresh, trust = meta["status"], meta["freshness"], meta["trust"]
+    current = bool(meta.get("verification_current"))
+
+    if status == "deprecated":
+        return 0.20
+    if status == "draft":
+        base = 0.65
+    elif fresh == FRESHNESS_STALE:
+        base = 0.60
+    elif status == "stable":
+        if fresh == "fresh" and current:
+            base = 1.10 if trust == TRUST_HUMAN_REVIEWED else (1.05 if trust == TRUST_MACHINE_CONFIRMED else 0.90)
+        elif current:
+            base = 1.05 if trust == TRUST_HUMAN_REVIEWED else (1.00 if trust == TRUST_MACHINE_CONFIRMED else 0.88)
+        else:
+            base = 0.86 if fresh == "fresh" else 0.80
+    else:
+        base = 0.65
+
+    if rel.startswith("hubs/"):
+        return round(base * 1.08, 4)
+    if _DATED_SLUG_RE.search(rel):
+        stamped = _slug_date(rel, str(meta.get("generated_at") or ""))
+        if stamped is not None:
+            age_days = max(0, ((today or date.today()) - stamped).days)
+            recency = max(0.90, 1.04 - 0.14 * min(age_days, 90) / 90.0)
+            return round(base * recency, 4)
+        return round(base, 4)
+    return round(base * 1.05, 4)
 
 
 _LINK_RE = re.compile(r"\]\(([^)\s]+\.md)(?:#[^)]*)?\)")

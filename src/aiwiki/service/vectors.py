@@ -412,14 +412,24 @@ def weights(query: str) -> tuple[float, float]:
     return (1.0, 1.0) if _CJK.search(query) else (1.0, 3.0)
 
 
-def fuse(lexical: list[str], phrase: set[str], vector: list[str], query: str) -> list[str]:
-    """Reciprocal rank fusion of the two lists; concepts with an exact lexical phrase stay first,
-    in their lexical order."""
+def fuse(
+    lexical: list[str],
+    phrase: set[str],
+    vector: list[str],
+    query: str,
+    multipliers: dict[str, float] | None = None,
+) -> list[str]:
+    """Reciprocal rank fusion of the two lists, scaled by each concept's lifecycle/freshness
+    multiplier; active concepts with an exact lexical phrase stay first, in their lexical order."""
     w_lex, w_vec = weights(query)
+    mults = multipliers or {}
     score: dict[str, float] = {}
     for weight, ranked in ((w_lex, lexical[:CANDIDATES]), (w_vec, vector[:CANDIDATES])):
         for rank, path in enumerate(ranked):
             score[path] = score.get(path, 0.0) + weight / (RRF_K + rank + 1)
+    if mults:
+        for path in score:
+            score[path] *= mults.get(path, 1.0)
     first = [p for p in lexical if p in phrase]
     rest = sorted((p for p in score if p not in phrase), key=lambda p: (-score[p], p))
     return first + rest

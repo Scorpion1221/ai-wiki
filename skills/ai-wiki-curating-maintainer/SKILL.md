@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.48 -->
+<!-- ai-wiki:version 0.3.49 -->
 
 # AI Wiki Curating Maintainer
 
@@ -190,7 +190,9 @@ Follow okf-knowledge-curator in its remote maintainer mode. One item, one eviden
 - Quote YAML scalars containing `:`, `#`, `[`, `]`, `{` or `}`. Match the source language and
   keep identifiers, event names, prices, SQL, URLs and dates verbatim.
 - Every concept you write carries the curator's Signals (aliases, `stale_after`, a dated
-  description); one the evidence retires or supersedes is deprecated (§3.4), never left stable.
+  description); one the evidence retires or supersedes — including an earlier intermediate readout
+  or launch/pre-archive page superseded by a newer readout or archive/rollout decision — is
+  deprecated with `--deprecate` (§3.4), never left `stable`.
 - Before `validate`, reread each changed sentence, title and description for the auditor's top four
   refusals: (1) a report or bounded check stated as fact: the sentence itself says who reported it,
   a footnote is not enough, and a title or description never states a reported claim as bare fact,

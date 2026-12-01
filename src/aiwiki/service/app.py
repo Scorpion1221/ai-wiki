@@ -56,6 +56,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -73,7 +74,7 @@ from ..runtime import changeset, secrets
 from ..runtime import curate as curate_runtime
 from ..runtime.config import LLM_MODES
 from ..runtime.failure import failure
-from . import attention, auth, inbox, triage, vectors, worker
+from . import attention, auth, inbox, read_log, triage, vectors, worker
 from . import bundle as B
 from . import ingest as I
 from . import maint_state as M
@@ -390,19 +391,24 @@ def health(bundle: str | None = None, authorization: str | None = Header(default
 def ls(dir: str | None = None, recursive: bool = False, show_all: bool = False,
        bundle: str | None = None, authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
+    t0 = time.monotonic()
     with _read_window():
-        _name, BUNDLE = _resolve(bundle, principal)
+        name, BUNDLE = _resolve(bundle, principal)
         try:
-            return {"items": B.list_dir(BUNDLE, dir, recursive=recursive, show_all=show_all)}
+            items = B.list_dir(BUNDLE, dir, recursive=recursive, show_all=show_all)
         except ValueError:
             raise HTTPException(status_code=400, detail="path escapes bundle") from None
+        read_log.record("ls", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000,
+                        path=dir or "", total=len(items))
+        return {"items": items}
 
 
 @app.get("/cat")
 def cat(path: str = Query(...), bundle: str | None = None, authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
+    t0 = time.monotonic()
     with _read_window():
-        _name, BUNDLE = _resolve(bundle, principal)
+        name, BUNDLE = _resolve(bundle, principal)
         try:
             p = B.safe_resolve(BUNDLE, path)
         except ValueError:
@@ -414,6 +420,9 @@ def cat(path: str = Query(...), bundle: str | None = None, authorization: str | 
         metadata = B.metadata_for_path(BUNDLE, p, content)
         if metadata is not None:
             result["metadata"] = metadata
+        read_log.record("cat", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000,
+                        path=path, top1_status=(metadata or {}).get("status"),
+                        top1_freshness=(metadata or {}).get("freshness"))
         return result
 
 
@@ -422,15 +431,19 @@ def grep(q: str = Query(...), dir: str | None = None, fixed: bool = False,
          bundle: str | None = None, authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
     _enabled("grep")
+    t0 = time.monotonic()
     with _read_window():
-        _name, BUNDLE = _resolve(bundle, principal)
+        name, BUNDLE = _resolve(bundle, principal)
         try:
-            return {"hits": B.grep(BUNDLE, q, dir, fixed=fixed)}
+            hits = B.grep(BUNDLE, q, dir, fixed=fixed)
         except re.error as e:
             raise HTTPException(
                 status_code=400,
                 detail=f"invalid regex: {e}. Pass fixed=true for a literal search.",
             ) from None
+        read_log.record("grep", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000,
+                        q=q, path=dir, total=len(hits))
+        return {"hits": hits}
 
 
 @app.get("/search")
@@ -438,9 +451,15 @@ def search(q: str = Query(...), top_k: int = Query(10, gt=0, le=1000), bundle: s
            authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
     _enabled("search")
+    t0 = time.monotonic()
     with _read_window():
-        _name, BUNDLE = _resolve(bundle, principal)
+        name, BUNDLE = _resolve(bundle, principal)
         results, total, retrieval = B.hybrid_search_page(BUNDLE, q, top_k)
+        top = results[0] if results else {}
+        read_log.record("search", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000,
+                        q=q, total=total, top1=top.get("path"), top1_status=top.get("status"),
+                        top1_freshness=top.get("freshness"),
+                        mode=(retrieval or {}).get("mode", "lexical"))
         answer = {"results": results, "total": total}
         if retrieval is not None:  # only with embedding configured: without it the answer is as before
             answer["retrieval"] = retrieval
@@ -451,14 +470,17 @@ def search(q: str = Query(...), top_k: int = Query(10, gt=0, le=1000), bundle: s
 def links(path: str = Query(...), bundle: str | None = None,
           authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
+    t0 = time.monotonic()
     with _read_window():
-        _name, BUNDLE = _resolve(bundle, principal)
+        name, BUNDLE = _resolve(bundle, principal)
         try:
-            return B.links(BUNDLE, path)
+            res = B.links(BUNDLE, path)
         except ValueError:
             raise HTTPException(status_code=400, detail="path escapes bundle") from None
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail=f"not a concept: {path}") from None
+        read_log.record("links", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000, path=path)
+        return res
 
 
 @app.get("/log")
