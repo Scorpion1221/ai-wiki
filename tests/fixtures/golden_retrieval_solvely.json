@@ -1,0 +1,221 @@
+{
+  "schema": "ai-wiki.golden-retrieval/v1",
+  "bundle": "solvely-wiki",
+  "updated_at": "2026-12-01",
+  "cases": [
+    {
+      "domain": "monetization",
+      "query": "周转月包 续费率",
+      "expect_any": [
+        "monetization/week-to-month-plan.md",
+        "metrics/web-weekly-plan-renewal-by-product-line-2026-05-to-11.md",
+        "hubs/web-monetization-pricing-hub.md"
+      ],
+      "forbid_top3": ["experiments/web-week-to-month-ab.md"]
+    },
+    {
+      "domain": "monetization",
+      "query": "AI Writing 本地化定价 多币种",
+      "expect_any": [
+        "decisions/localized-pricing-currency-generalization.md",
+        "hubs/web-monetization-pricing-hub.md"
+      ]
+    },
+    {
+      "domain": "monetization",
+      "query": "AI Writing Pricebook 发布器契约",
+      "expect_any": ["decisions/ai-writing-pricebook-publisher-contract.md"]
+    },
+    {
+      "domain": "monetization",
+      "query": "人均 LTV 套餐分布",
+      "expect_any": [
+        "metrics/ltv-per-user.md",
+        "playbooks/plan-distribution.md",
+        "playbooks/ai-writing-ltv-calculation-skill-v6-2026-11-22.md",
+        "hubs/aio-monetization-hub.md",
+        "hubs/web-monetization-pricing-hub.md"
+      ]
+    },
+    {
+      "domain": "monetization",
+      "query": "W2M 支付失败 回滚 fresh-invoice",
+      "expect_any": ["decisions/week-to-month-payment-failure-rollback-gate.md"]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "Humanizer 付费漏斗",
+      "expect_any": [
+        "references/humanizer-landing-paywall-funnel-2026-10-13-to-25.md",
+        "hubs/ai-writing-tools-hub.md"
+      ],
+      "forbid_top3": ["experiments/detector-document-gray-readout-2026-11.md"]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "AI Writing 模型 评测门 Humanizer Detector",
+      "expect_any": [
+        "decisions/ai-writing-models-eval-gates-2026-11.md",
+        "playbooks/ai-writing-models-awm-cli-agent-skill-2026-11.md",
+        "hubs/ai-writing-models-hub.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "Detector 交叉检测 Cross_T 显示规则",
+      "expect_any": [
+        "decisions/detector-crosscheck-cross-t-display-owner-decisions-2026-11-20.md",
+        "metrics/detector-crosscheck-unlock-first-pay-share-2026-11-06-to-12.md",
+        "hubs/ai-writing-models-hub.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "Vertex AI GPU 推理端点放置策略",
+      "expect_any": ["decisions/ai-writing-models-gpu-serving-endpoint-placement-standard-10-2026-11-30.md"]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "Word Counter V4 分流 V3 隔离",
+      "expect_any": ["experiments/word-counter-v4-split-and-v3-isolation-2026-10.md"]
+    },
+    {
+      "domain": "aio",
+      "query": "AIO flashcards 参与度",
+      "expect_any": [
+        "analytics/flashcards-bq-mirror.md",
+        "references/aio-practice-measurement-caveat.md"
+      ]
+    },
+    {
+      "domain": "aio",
+      "query": "AIO 调价实验取数口径 SQL",
+      "expect_any": [
+        "playbooks/aio-price-experiment-analysis.md",
+        "hubs/aio-monetization-hub.md"
+      ]
+    },
+    {
+      "domain": "aio",
+      "query": "三产品用户重叠 Solver AIO Humanizer",
+      "expect_any": [
+        "hubs/cross-product-overlap-hub.md",
+        "decisions/cross-sell-self-selection.md"
+      ]
+    },
+    {
+      "domain": "payments",
+      "query": "Klarna 结账",
+      "expect_any": [
+        "experiments/eu-klarna-custom-checkout-ab-2026-11.md",
+        "experiments/eu-klarna-mobile-card-default-follow-up-2026-11-29.md",
+        "hubs/eu-payments-checkout-hub.md"
+      ]
+    },
+    {
+      "domain": "payments",
+      "query": "EU bank payments NL BE",
+      "expect_any": [
+        "decisions/eu-bank-payments-archive-nl-be-full-rollout-sepa-removal-waio-5444-2026-11-30.md",
+        "hubs/eu-payments-checkout-hub.md"
+      ]
+    },
+    {
+      "domain": "payments",
+      "query": "Stripe webhook 编排归属",
+      "expect_any": ["decisions/stripe-webhook-orchestration-ownership.md"]
+    },
+    {
+      "domain": "payments",
+      "query": "Web 自定义 Checkout 全量 rollout",
+      "expect_any": [
+        "features/web-custom-checkout-rollout-2026-10.md",
+        "hubs/eu-payments-checkout-hub.md"
+      ]
+    },
+    {
+      "domain": "tutor",
+      "query": "Whiteboard Tutor 前端埋点契约",
+      "expect_any": [
+        "analytics/whiteboard-tutor-frontend-telemetry-contract.md",
+        "hubs/whiteboard-tutor-hub.md"
+      ]
+    },
+    {
+      "domain": "tutor",
+      "query": "Whiteboard Tutor 4408 断连 重连",
+      "expect_any": ["features/whiteboard-tutor-foreground-4408-reconnect-2026-11.md"]
+    },
+    {
+      "domain": "tutor",
+      "query": "PDF 拆题 超时",
+      "expect_any": ["risks/pdf-split-question-boundary-upstream-timeout-2026-11-19.md"]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "Web 商业数据事实层 orderWeb paySuccessRecord",
+      "expect_any": [
+        "analytics/web-commercial-data-contract.md",
+        "hubs/data-contracts-bq-hub.md"
+      ]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "AI Writing Tools BigQuery 数据契约",
+      "expect_any": [
+        "analytics/ai-writing-tools-bq-data-contract.md",
+        "hubs/data-contracts-bq-hub.md"
+      ]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "GA4 AIO Exam Prep 事件目录",
+      "expect_any": ["analytics/ga4-aio-events.md"]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "Web AIO Paywall 曝光 点击 购买事件",
+      "expect_any": ["analytics/ga4-paywall-events.md"]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "PostHog Web_In_App_Purchase 事件",
+      "expect_any": ["analytics/posthog-web-in-app-purchase-event.md"]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "PostHog 漏斗 日期范围 截断",
+      "expect_any": ["playbooks/posthog-funnel-date-range-truncates-conversion.md"]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "游客先付 PostHog 断链",
+      "expect_any": [
+        "risks/guest-pay-first-posthog-identity-gap.md",
+        "references/guest-pay-first-commercial-identity-open-question.md",
+        "hubs/data-contracts-bq-hub.md"
+      ]
+    },
+    {
+      "domain": "plugin_growth",
+      "query": "Canvas 插件 Exam Prep 考试准备",
+      "expect_any": [
+        "features/canvas-exam-prep.md",
+        "experiments/plugin-ep-ab.md"
+      ]
+    },
+    {
+      "domain": "plugin_growth",
+      "query": "插件 Writing 开放判定 writing_reason 网页交接",
+      "expect_any": ["analytics/plugin-writing-access-reason-and-handoff-contract.md"]
+    },
+    {
+      "domain": "plugin_growth",
+      "query": "SEM 次日 10点 满7天 入金差距",
+      "expect_any": [
+        "metrics/sem-next-day-vs-7day-first-paid-undercount-2026-11.md",
+        "hubs/web-growth-sem-lp-hub.md"
+      ]
+    }
+  ]
+}
