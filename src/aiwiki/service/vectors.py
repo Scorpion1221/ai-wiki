@@ -104,7 +104,7 @@ def chunks(title: str, description: str, body: str) -> list[str]:
 
 
 def query_input(query: str) -> str:
-    return f"task: search result | query: {query}"
+    return f"task: search result | query: {' '.join(query.split())}"
 
 
 def _sha(text: str) -> str:

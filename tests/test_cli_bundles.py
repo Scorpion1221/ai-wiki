@@ -536,7 +536,10 @@ def test_cat_json_and_read_tables_surface_okf_metadata(monkeypatch, capsys) -> N
 
     assert cli.main(["search", "x"]) == 0
     search_out = capsys.readouterr().out
-    assert "verification_current,generated_at,verified_at,stale_on,basis,retrieval,coverage,terms}" in search_out
+    assert (
+        "verification_current,generated_at,verified_at,stale_on,basis,retrieval,coverage,terms,context}"
+        in search_out
+    )
     assert '"2026-08-13T10:00:00Z","2026-08-13T11:00:00Z","2026-11-11","default","lexical",1.0,"x"' in search_out
     assert cli.main(["search", "x", "--fields", "all"]) == 0
     search_out = capsys.readouterr().out

@@ -86,7 +86,7 @@ _SEARCH_FIELDS = ("path", "title", "status", "trust", "freshness", "verification
                   "verified_at", "current_verified_at", "stale_on", "basis", "score", "retrieval", "phrase",
                   "coverage", "fields", "terms", "context")
 _SEARCH_DEFAULT = ("path", "title", "status", "trust", "freshness", "verification_current", "generated_at",
-                   "verified_at", "stale_on", "basis", "retrieval", "coverage", "terms")
+                   "verified_at", "stale_on", "basis", "retrieval", "coverage", "terms", "context")
 _LS_FIELDS = ("path", "status", "trust", "freshness", "verification_current", "generated_at", "verified_at",
               "current_verified_at", "stale_on", "basis", "summary")
 _LS_DEFAULT = ("path", "status", "trust", "freshness", "verification_current", "generated_at", "verified_at",
@@ -605,6 +605,29 @@ def _ls_summary(item: dict) -> str:
     return f"{prefix} — {detail}" if detail else prefix
 
 
+def _search_context(result: dict, max_chars: int = 140) -> str:
+    """Compact relevance context for TOON search rows: snippet/description plus hub or supersession cue."""
+    snippet = " ".join(str(result.get("snippet") or "").split())
+    desc = " ".join(str(result.get("description") or "").split())
+    body = snippet or desc
+    if snippet and desc and len(snippet) < 60:
+        body = f"{desc[:70]} — {snippet}"
+    tags: list[str] = []
+    sup = result.get("superseded_by")
+    if isinstance(sup, str) and sup.strip():
+        tags.append(f"[superseded_by: {sup.strip()}]")
+    hub = result.get("hub")
+    if isinstance(hub, str) and hub.strip():
+        tags.append(f"[hub: {hub.strip()}]")
+    suffix = (" " + " ".join(tags)) if tags else ""
+    if not body:
+        return suffix.strip()
+    budget = max(40, max_chars - len(suffix))
+    if len(body) > budget:
+        body = body[:budget - 1].rstrip() + "…"
+    return f"{body}{suffix}"
+
+
 def _search_row(result: dict) -> dict:
     match = result.get("match") if isinstance(result.get("match"), dict) else {}
     return {
@@ -625,8 +648,7 @@ def _search_row(result: dict) -> dict:
         "coverage": match.get("coverage"),
         "fields": "|".join(map(str, match.get("fields") or [])),
         "terms": "|".join(map(str, match.get("terms") or [])),
-        "context": " — ".join(value for value in (
-            (result.get("description") or "")[:150], result.get("snippet") or "") if value),
+        "context": _search_context(result),
     }
 
 
@@ -708,6 +730,73 @@ def _fold_sources(content: str, path: str) -> str:
     folded = (f"sources: <{count} {'entry' if count == 1 else 'entries'}; "
               f"run `ai-wiki cat {path} --full` to see them>\n")
     return "".join(lines[:start]) + folded + "".join(lines[end:])
+
+
+def _parse_markdown_sections(content: str) -> list[dict]:
+    """Extract markdown ATX heading sections from a concept body (ignoring frontmatter and code fences)."""
+    lines = content.splitlines(keepends=True)
+    body_start = 0
+    if lines and lines[0].rstrip("\r\n") == "---":
+        close = next((i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---"), None)
+        if close is not None:
+            body_start = close + 1
+    headings: list[tuple[int, int, str]] = []  # (line_idx, level, title)
+    fence: str | None = None
+    for idx in range(body_start, len(lines)):
+        raw = lines[idx].rstrip("\r\n")
+        stripped = raw.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", raw)
+        if m:
+            headings.append((idx, len(m.group(1)), m.group(2).strip()))
+    sections: list[dict] = []
+    for pos, (start, level, title) in enumerate(headings):
+        end = len(lines)
+        for next_start, next_level, _ in headings[pos + 1:]:
+            if next_level <= level:
+                end = next_start
+                break
+        text = "".join(lines[start:end])
+        sections.append({"level": level, "heading": title, "chars": len(text), "content": text})
+    return sections
+
+
+def _match_section(sections: list[dict], query: str) -> tuple[dict | None, list[str]]:
+    """Find best heading match (exact case-insensitive first, then substring)."""
+    needle = query.strip().lower()
+    if not needle:
+        return None, []
+    exact = [s for s in sections if s["heading"].strip().lower() == needle]
+    if exact:
+        return exact[0], [s["heading"] for s in exact[1:]]
+    sub = [s for s in sections if needle in s["heading"].strip().lower()]
+    if sub:
+        return sub[0], [s["heading"] for s in sub[1:]]
+    return None, []
+
+
+def _cat_meta_banner(path: str, metadata: dict | None, section: str) -> str:
+    if not isinstance(metadata, dict):
+        return f"<!-- ai-wiki: {path} | section={section} -->\n"
+    parts = [
+        f"status={metadata.get('status')}",
+        f"trust={metadata.get('trust')}",
+        f"freshness={metadata.get('freshness')}",
+        f"verification_current={metadata.get('verification_current')}",
+    ]
+    if metadata.get("verified_at"):
+        parts.append(f"verified_at={metadata['verified_at']}")
+    if metadata.get("stale_on"):
+        parts.append(f"stale_on={metadata['stale_on']}")
+    return f"<!-- ai-wiki: {path} | {' | '.join(parts)} | section={section} -->\n"
 
 
 def _count_lines(shown: int, total: int | None = None) -> list[str]:
@@ -917,7 +1006,10 @@ def main(argv=None) -> int:
     p_cat = sub.add_parser(
         "cat", aliases=_CAT_ALIASES, help="print a concept; large files are previewed by default",
         command_path="ai-wiki cat",
-        epilog=_examples("ai-wiki cat metrics/subscription-rate.md", "ai-wiki cat SCHEMA.md --full"), **common,
+        epilog=_examples("ai-wiki cat metrics/subscription-rate.md",
+                         "ai-wiki cat metrics/subscription-rate.md --toc",
+                         'ai-wiki cat metrics/subscription-rate.md --section "SQL"',
+                         "ai-wiki cat SCHEMA.md --full"), **common,
     )
     p_cat.set_defaults(cmd="cat")  # an alias dispatches as `cat`
     p_cat.add_argument("path")
@@ -927,6 +1019,10 @@ def main(argv=None) -> int:
     cat_size.add_argument("--full", action="store_true", help="print complete content")
     cat_size.add_argument("--max-chars", type=_positive, default=_DEFAULT_CAT_CHARS,
                           help=f"preview size (default: {_DEFAULT_CAT_CHARS})")
+    cat_size.add_argument("--toc", action="store_true",
+                          help="print metadata and markdown heading outline with section sizes")
+    cat_size.add_argument("--section", metavar="HEADING",
+                          help="print only the matching markdown section (case-insensitive substring match)")
     p_grep = sub.add_parser(
         "grep", help="regex search across concepts", command_path="ai-wiki grep",
         epilog=_examples("ai-wiki grep \"subscription.*rate\"", "ai-wiki grep \"metrics/x.md\" --fixed",
@@ -1331,6 +1427,64 @@ def main(argv=None) -> int:
         except _Refused as refused:
             _not_found(refused, "cat", path, bsel)
         content = document["content"]
+        metadata = document.get("metadata")
+        if a.toc:
+            sections = _parse_markdown_sections(content)
+            toc_rows = [{"level": f"H{s['level']}", "heading": s["heading"], "chars": s["chars"]} for s in sections]
+            if a.json:
+                print(json.dumps({
+                    "path": path,
+                    "chars": len(content),
+                    **({"metadata": metadata} if metadata is not None else {}),
+                    "sections": [{"level": s["level"], "heading": s["heading"], "chars": s["chars"]} for s in sections],
+                }, ensure_ascii=False, indent=2))
+                return 0
+            doc_obj: dict[str, object] = {"path": path, "chars": len(content), "sections": len(sections)}
+            if isinstance(metadata, dict):
+                meta_keys = (
+                    "status", "trust", "freshness", "verification_current",
+                    "generated_at", "verified_at", "stale_on",
+                )
+                for key in meta_keys:
+                    if metadata.get(key) not in (None, ""):
+                        doc_obj[key] = metadata[key]
+            groups = [object_lines("document", doc_obj)]
+            if toc_rows:
+                groups.append(table_lines("sections", toc_rows, ("level", "heading", "chars")))
+                sample = json.dumps(sections[0]["heading"], ensure_ascii=False)
+                groups.append(table_lines("help", (
+                    {
+                        "command": f"ai-wiki cat {path} --section {sample}",
+                        "purpose": "read one section with OKF gate header",
+                    },
+                    {"command": f"ai-wiki cat {path} --full", "purpose": "read the complete document"},
+                ), ("command", "purpose")))
+            emit(*groups)
+            return 0
+        if a.section is not None:
+            sections = _parse_markdown_sections(content)
+            matched, others = _match_section(sections, a.section)
+            if matched is None:
+                avail = ", ".join(s["heading"] for s in sections[:12]) or "(no markdown headings)"
+                _error(f"section {a.section!r} not found in {path}; available: {avail}",
+                       kind="error", commands=[f"ai-wiki cat {path} --toc"])
+                return 1
+            if a.json:
+                print(json.dumps({
+                    "path": path,
+                    "section": matched["heading"],
+                    "level": matched["level"],
+                    "chars": matched["chars"],
+                    "content": matched["content"],
+                    **({"metadata": metadata} if metadata is not None else {}),
+                    **({"other_matches": others} if others else {}),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(_cat_meta_banner(path, metadata, matched["heading"]), end="")
+            print(matched["content"], end="" if matched["content"].endswith("\n") else "\n")
+            if others:
+                print(f"<!-- ai-wiki: also matched sections: {', '.join(others[:5])} -->")
+            return 0
         if a.json:
             print(json.dumps(document, ensure_ascii=False, indent=2))
             return 0
@@ -1338,11 +1492,11 @@ def main(argv=None) -> int:
             print(content, end="")
         else:
             # A concept's sources list would eat the budget; the preview counts it instead.
-            shown = _fold_sources(content, path) if document.get("metadata") is not None else content
+            shown = _fold_sources(content, path) if metadata is not None else content
             preview = shown[:a.max_chars]
             print(preview, end="" if preview.endswith("\n") else "\n")
             print(f"\n<!-- ai-wiki: truncated at {a.max_chars} of {len(content)} chars; "
-                  f"run `ai-wiki cat {path} --full` -->")
+                  f"run `ai-wiki cat {path} --full` (or `--toc` / `--section \"<heading>\"`) -->")
     elif a.cmd == "grep":
         directory = _bundle_path(a.dir)
         hits = _api("/grep", bundle=bsel, q=a.pattern, dir=directory or None,
