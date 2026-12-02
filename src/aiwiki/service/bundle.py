@@ -1055,15 +1055,18 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         return rows, total, None
     snapshot, index = _vector_view(root, vstore)
     vec_future = _VECTOR_POOL.submit(vstore.rank, index, query) if query.strip() else None
-    ranked = _lexical_ranking(root, query, snapshot)
+    raw_scored = _lexical_scored(root, query, snapshot)
     vector, why = vec_future.result() if vec_future is not None else ([], "empty query")
     state = _vector_state(vstore.state(index))
     if not vector:
+        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True)
         rows = _lexical_rows(ranked[:top_k], query)
         _attach_navigation(rows, snapshot)
         for row in rows:
             row["retrieval"] = "lexical"
         return rows, len(ranked), {"mode": "lexical", "reason": why, **state}
+    # Hybrid path feeds lifecycle-only lexical order into fuse() so active multipliers apply once (in fuse).
+    ranked = _rank_lexical_scored(raw_scored, apply_active_quality=False)
     lexical_paths = [entry[4][0] for entry in ranked]
     by_path = {entry[4][0]: entry for entry in ranked}
     phrase = {entry[4][0] for entry in ranked if entry[0]}
@@ -1212,10 +1215,11 @@ def _lexical_search_page(root: Path, query: str, top_k: int | None = 10) -> tupl
     return rows, len(ranked)
 
 
-def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
-    """Every concept matching a query term, best first, as ``(phrase, score, rank, generated,
-    (rel, fm, body, match, meta))`` without snippets: building a row's snippet is the costly part,
-    so only the rows a caller returns get one (``_lexical_rows``)."""
+_LEXICAL_ACTIVE_DAMP = 0.15  # pure-lexical active quality spread (~±3-4%); hybrid uses lifecycle-only before fuse()
+
+
+def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
+    """Raw BM25-style lexical scores and precomputed multipliers per matching concept (one postings pass)."""
     phrase = _normalize_search_text(query)
     terms = _tokens(query)
     if not terms:
@@ -1284,7 +1288,7 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
         if use_idf_cov and total_idf > 0.0:
             base_lex *= 0.75 + 0.25 * (matched_idf[doc] / total_idf)
         meta = metas[doc]
-        score = round((base_lex + phrase_score + sub_score) * mults[doc], 4)
+        raw_score = base_lex + phrase_score + sub_score
         knowledge_rank = ranks[doc]
         active_phrase = has_phrase and meta["status"] != "deprecated"
         mask = matched_fields[doc]
@@ -1294,10 +1298,33 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
             "fields": [field for i, field in enumerate(field_names) if mask >> i & 1],
             "terms": mterms,
         }
-        scored.append((active_phrase, score, knowledge_rank, meta["generated_at"], (rel, fm, body, match, meta)))
-    # Active exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
-    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        scored.append((active_phrase, raw_score, mults[doc], knowledge_rank, meta["generated_at"],
+                       (rel, fm, body, match, meta)))
     return scored
+
+
+def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> list[tuple]:
+    """Scale raw lexical scores once: full demotion for inactive concepts (<= RRF_INACTIVE_CAP),
+    damped active quality for pure lexical search, or 1.0 for active concepts before hybrid RRF."""
+    ranked = []
+    for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload in scored:
+        if mult <= _vectors.RRF_INACTIVE_CAP:
+            eff = mult
+        elif apply_active_quality:
+            eff = 1.0 + _LEXICAL_ACTIVE_DAMP * (mult - 1.0)
+        else:
+            eff = 1.0
+        ranked.append((active_phrase, round(raw_score * eff, 4), knowledge_rank, generated_at, payload))
+    # Active exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
+    ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+    return ranked
+
+
+def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
+    """Every concept matching a query term, best first, as ``(phrase, score, rank, generated,
+    (rel, fm, body, match, meta))`` without snippets: building a row's snippet is the costly part,
+    so only the rows a caller returns get one (``_lexical_rows``)."""
+    return _rank_lexical_scored(_lexical_scored(root, query, snapshot), apply_active_quality=True)
 
 
 def _lexical_rows(ranked: list[tuple], query: str) -> list[dict]:
@@ -1327,7 +1354,10 @@ def _knowledge_rank(meta: dict) -> int:
     return 2 if status == "stable" else 1
 
 
-_DATED_SLUG_RE = re.compile(r"-(20\d{2})-(\d{2})(?:-(\d{2}))?(?:-to-(?:\d{4}-)?\d{2}(?:-\d{2})?)?(?=\.md$)")
+_DATED_SLUG_RE = re.compile(
+    r"(?:^|[-/])(20\d{2})-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01])(?=[-.]))?"
+    r"(?:-to-(?:20\d{2}-)?\d{2}(?:-\d{2})?(?=[-.]))?(?:-[^/]+)?\.md$"
+)
 
 
 def _slug_date(rel: str, generated_at: str) -> date | None:
@@ -1350,27 +1380,24 @@ def _slug_date(rel: str, generated_at: str) -> date | None:
 def _quality_multiplier(rel: str, meta: dict, *, today: date | None = None) -> float:
     """Lifecycle, verification, evergreen/hub authority, and dated-snapshot recency multiplier.
 
-    Keeps full recall (no concept is dropped) while preventing deprecated, stale, draft, unverified,
-    or older dated snapshots from crowding out current canonical concepts in Top-K results.
+    Inactive concepts return fixed demotion caps (deprecated=0.20, stale=0.60, draft/other=0.65)
+    without evergreen or hub boosts so they stay strictly below active stable concepts (>= 0.704).
     """
     status, fresh, trust = meta["status"], meta["freshness"], meta["trust"]
     current = bool(meta.get("verification_current"))
 
     if status == "deprecated":
         return 0.20
-    if status == "draft":
-        base = 0.65
-    elif fresh == FRESHNESS_STALE:
-        base = 0.60
-    elif status == "stable":
-        if fresh == "fresh" and current:
-            base = 1.10 if trust == TRUST_HUMAN_REVIEWED else (1.05 if trust == TRUST_MACHINE_CONFIRMED else 0.90)
-        elif current:
-            base = 1.05 if trust == TRUST_HUMAN_REVIEWED else (1.00 if trust == TRUST_MACHINE_CONFIRMED else 0.88)
-        else:
-            base = 0.86 if fresh == "fresh" else 0.80
+    if fresh == FRESHNESS_STALE:
+        return 0.60
+    if status != "stable":
+        return 0.65
+    if fresh == "fresh" and current:
+        base = 1.10 if trust == TRUST_HUMAN_REVIEWED else (1.05 if trust == TRUST_MACHINE_CONFIRMED else 0.90)
+    elif current:
+        base = 1.05 if trust == TRUST_HUMAN_REVIEWED else (1.00 if trust == TRUST_MACHINE_CONFIRMED else 0.88)
     else:
-        base = 0.65
+        base = 0.86 if fresh == "fresh" else 0.80
 
     if rel.startswith("hubs/"):
         return round(base * 1.12, 4)

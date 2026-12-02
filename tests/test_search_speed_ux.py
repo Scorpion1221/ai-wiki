@@ -220,3 +220,272 @@ def test_cli_cat_toc_and_section(monkeypatch, capsys) -> None:
 
 def test_vectors_query_input_normalizes_whitespace() -> None:
     assert V.query_input("  GA4   events \n ") == V.query_input("GA4 events")
+
+
+def test_rrf_fuse_damps_active_multipliers_without_weakening_lifecycle_demotion() -> None:
+    """0.3.51: on the flat RRF_K=60 curve, active stable quality spread must break ties/near-ties
+    without letting a rank-5 evergreen/hub page override a rank-1 active match, while deprecated,
+    stale, and draft pages keep full demotion."""
+    # Rank-1 active dated unverified page (0.88) vs rank-5 fresh evergreen (1.155) and rank-4 hub (1.232)
+    lexical = ["a-match.md", "b-fill1.md", "c-fill2.md", "d-hub.md", "e-evergreen.md"]
+    vector = ["a-match.md", "b-fill1.md", "c-fill2.md", "d-hub.md", "e-evergreen.md"]
+    ranked = V.fuse(
+        lexical,
+        set(),
+        vector,
+        "中文查询 测试",
+        multipliers={
+            "a-match.md": 0.88,
+            "b-fill1.md": 1.00,
+            "c-fill2.md": 1.00,
+            "d-hub.md": 1.232,
+            "e-evergreen.md": 1.155,
+        },
+    )
+    assert ranked[0] == "a-match.md"
+
+    # Even the lowest active stable multiplier (0.704 = unverified unspecified 90d dated) is damped
+    # as active rather than falling into the inactive demotion band, so rank-1 beats rank-5 evergreen.
+    ranked_min_active = V.fuse(
+        ["min-active.md", "f1.md", "f2.md", "f3.md", "evergreen.md"],
+        set(),
+        ["min-active.md", "f1.md", "f2.md", "f3.md", "evergreen.md"],
+        "中文查询",
+        multipliers={"min-active.md": 0.704, "evergreen.md": 1.155},
+    )
+    assert ranked_min_active.index("min-active.md") < ranked_min_active.index("evergreen.md")
+
+    # Equal RRF rank sums (1+2 vs 2+1 on CJK 1:1 weights) still break ties by active multiplier.
+    tied = V.fuse(
+        ["dated.md", "evergreen.md"],
+        set(),
+        ["evergreen.md", "dated.md"],
+        "中文查询",
+        multipliers={"dated.md": 0.96, "evergreen.md": 1.10},
+    )
+    assert tied == ["evergreen.md", "dated.md"]
+
+    # Lifecycle demotion stays strong: deprecated (0.20), stale (0.60), and draft (0.65) at rank 1
+    # still rank below an active stable page at rank 5.
+    for inactive, mult in (("dep.md", 0.20), ("stale.md", 0.60), ("draft.md", 0.65)):
+        demoted = V.fuse(
+            [inactive, "p1.md", "p2.md", "p3.md", "active.md"],
+            set(),
+            [inactive, "p1.md", "p2.md", "p3.md", "active.md"],
+            "中文查询",
+            multipliers={inactive: mult, "active.md": 1.00},
+        )
+        assert demoted.index("active.md") < demoted.index(inactive)
+
+
+def test_dated_slug_suffixes_and_inactive_caps() -> None:
+    """0.3.51: dated filenames with trailing suffixes (-cohort, -v1, -1915) count as dated snapshots,
+    directory dates do not, and draft/stale concepts never receive evergreen or hub boosts."""
+    today = date(2026, 12, 2)
+    meta_fresh = {
+        "status": "stable",
+        "freshness": "fresh",
+        "trust": "machine-confirmed",
+        "verification_current": True,
+        "generated_at": "2026-11-30T00:00:00Z",
+    }
+    m_ever = B._quality_multiplier("metrics/sem-overview.md", meta_fresh, today=today)
+    m_plain = B._quality_multiplier("metrics/sem-reading-2026-11-19.md", meta_fresh, today=today)
+    m_cohort = B._quality_multiplier("metrics/sem-reading-2026-11-19-cohort.md", meta_fresh, today=today)
+    m_range_suf = B._quality_multiplier("metrics/sem-reading-2026-11-19-to-25-cohort.md", meta_fresh, today=today)
+    m_ym_suf = B._quality_multiplier("references/ads-spend-2026-11-native-utc-v2.md", meta_fresh, today=today)
+    m_hhmm_suf = B._quality_multiplier("features/release-readiness-2026-11-25-1915.md", meta_fresh, today=today)
+    m_dir_date = B._quality_multiplier("archive-2026-11/sem-overview.md", meta_fresh, today=today)
+    m_dir_date_suf = B._quality_multiplier("archive-2026-11-notes/sem-overview.md", meta_fresh, today=today)
+    m_bad_month = B._quality_multiplier("metrics/sem-reading-2026-13-01.md", meta_fresh, today=today)
+
+    # Suffixed dated slugs match the exact same dated-snapshot recency tier, strictly below evergreen.
+    assert m_cohort == m_plain < m_ever
+    assert m_range_suf == m_plain < m_ever
+    assert m_ym_suf < m_ever
+    assert m_hhmm_suf < m_ever
+    # Directory date and invalid month stay evergreen.
+    assert m_dir_date == m_ever
+    assert m_dir_date_suf == m_ever
+    assert m_bad_month == m_ever
+    # 4-digit non-day suffix after YYYY-MM falls back to day 15 rather than misparsing the first 2 digits.
+    assert B._slug_date("topics/foo-2026-11-1915.md", "") == date(2026, 11, 15)
+    assert B._slug_date("features/release-readiness-2026-11-25-1915.md", "") == date(2026, 11, 25)
+
+    # Inactive concepts (deprecated / stale / draft) never get evergreen/hub boosts and stay strictly
+    # below the lowest active stable concept (unverified, unspecified, 90+ days dated = 0.704).
+    min_active = B._quality_multiplier(
+        "risks/old-unverified-2026-08-01.md",
+        {
+            "status": "stable",
+            "freshness": "unspecified",
+            "trust": "unverified",
+            "verification_current": False,
+            "generated_at": "2026-08-01T00:00:00Z",
+        },
+        today=today,
+    )
+    stale_hub = B._quality_multiplier(
+        "hubs/stale-hub.md",
+        {
+            "status": "stable",
+            "freshness": "stale",
+            "trust": "human-reviewed",
+            "verification_current": True,
+            "generated_at": "2026-01-01T00:00:00Z",
+        },
+        today=today,
+    )
+    draft_hub = B._quality_multiplier(
+        "hubs/draft-hub.md",
+        {
+            "status": "draft",
+            "freshness": "fresh",
+            "trust": "unverified",
+            "verification_current": False,
+            "generated_at": "2026-12-01T00:00:00Z",
+        },
+        today=today,
+    )
+    stale_draft = B._quality_multiplier(
+        "features/stale-draft.md",
+        {
+            "status": "draft",
+            "freshness": "stale",
+            "trust": "unverified",
+            "verification_current": False,
+            "generated_at": "2026-01-01T00:00:00Z",
+        },
+        today=today,
+    )
+    assert stale_hub == 0.60
+    assert draft_hub == 0.65
+    assert stale_draft == 0.60
+    assert stale_hub < draft_hub < min_active
+
+
+def test_pure_lexical_damped_active_multiplier_preserves_relevance_over_evergreen_boost(tmp_path: Path) -> None:
+    """0.3.51: in pure lexical search, a noticeably stronger BM25 match on a dated unverified active
+    page beats a weaker match on a fresh evergreen page, while equal matches still keep quality order."""
+    # Neither doc contains the contiguous phrase "canary alpha"; dated unverified doc matches both
+    # terms 3x in body while evergreen doc matches 1x (raw BM25 gap ~1.3x < raw mult ratio 1.155/0.704).
+    _write_concept(
+        tmp_path,
+        "experiments/canary-layout-ab-2026-08-01.md",
+        "Cohort A Notes",
+        "canary notes and alpha checks; canary metrics with alpha signals; canary check for alpha.",
+        stale_after=None,
+        verified=False,
+    )
+    _write_concept(
+        tmp_path,
+        "features/writing-layout-evergreen.md",
+        "Writing Overview",
+        "canary overview and alpha summary with other unrelated background notes.",
+        stale_after="2099-01-01",
+        verified=True,
+    )
+    hits = B.search(tmp_path, "canary alpha", top_k=5)
+    assert hits[0]["path"] == "experiments/canary-layout-ab-2026-08-01.md"
+
+
+def test_hybrid_search_avoids_double_multiplication_and_keeps_fallback_parity(tmp_path: Path, monkeypatch) -> None:
+    """0.3.51: hybrid search does not double-multiply active concepts across lexical ranking and RRF,
+    and falls back to exact pure-lexical parity when vector ranking is unavailable."""
+    # Concept A (dated unverified, raw mult ~0.704) has slightly stronger raw BM25 than Concept B
+    # (fresh evergreen, raw mult 1.155) on a non-phrase query. On 0.3.50, lexical scaling flips B
+    # ahead of A before fuse() AND fuse() multiplies B again.
+    _write_concept(
+        tmp_path,
+        "experiments/quota-guard-2026-08-01.md",
+        "Rollout A",
+        "quota notes with threshold checks; quota details for threshold limits; quota policy.",
+        stale_after=None,
+        verified=False,
+    )
+    _write_concept(
+        tmp_path,
+        "features/quota-guard-overview.md",
+        "General Overview",
+        "quota notes and threshold summary in general documentation.",
+        stale_after="2099-01-01",
+        verified=True,
+    )
+    _write_concept(
+        tmp_path,
+        "risks/quota-guard-deprecated.md",
+        "Old Rollout",
+        "quota notice and threshold notice; quota rule and threshold rule deprecated.",
+        status="deprecated",
+        stale_after="2099-01-01",
+        verified=True,
+    )
+
+    for i in (1, 2, 3):
+        _write_concept(tmp_path, f"other/filler-{i}.md", f"Filler {i}", f"Unrelated filler note {i}.")
+
+    class _FakeIndex:
+        pending = False
+        owners = ["experiments/quota-guard-2026-08-01.md"]
+
+    class _FakeStore:
+        def __init__(self) -> None:
+            self.fail = False
+
+        def ensure(self, snapshot, inputs, restart=True):
+            return _FakeIndex()
+
+        def retry(self) -> None:
+            pass
+
+        def state(self, index) -> dict:
+            return {"model": "fake", "chunks": 6, "embedded": 6, "ready": True}
+
+        def rank(self, index, query: str) -> tuple[list[str], str | None]:
+            if self.fail:
+                return [], "endpoint down"
+            return [
+                "risks/quota-guard-deprecated.md",
+                "experiments/quota-guard-2026-08-01.md",
+                "other/filler-1.md",
+                "other/filler-2.md",
+                "other/filler-3.md",
+                "features/quota-guard-overview.md",
+            ], None
+
+    fake_store = _FakeStore()
+    monkeypatch.setattr(B._vectors, "store", lambda _root: fake_store)
+
+    # Spy on lexical list passed into fuse() to confirm active ordering is NOT distorted pre-fusion.
+    real_fuse = B._vectors.fuse
+    seen_lexical: list[list[str]] = []
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        seen_lexical.append(list(lexical))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+
+    rows, total, retrieval = B.hybrid_search_page(tmp_path, "quota threshold", top_k=10)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert total == 6
+    # Pre-fusion lexical list keeps stronger raw BM25 active match #1 (not inverted by 1.155 vs 0.704)
+    # while still demoting deprecated below active concepts.
+    assert seen_lexical[0][0] == "experiments/quota-guard-2026-08-01.md"
+    assert seen_lexical[0][-1] == "risks/quota-guard-deprecated.md"
+    # Final hybrid top-1 stays the stronger active match; deprecated stays last.
+    assert rows[0]["path"] == "experiments/quota-guard-2026-08-01.md"
+    assert rows[-1]["path"] == "risks/quota-guard-deprecated.md"
+
+    # When vector ranking is unavailable, fallback returns exact pure-lexical rows & scores.
+    fake_store.fail = True
+    fb_rows, fb_total, fb_retrieval = B.hybrid_search_page(tmp_path, "quota threshold", top_k=5)
+    lex_rows, lex_total = B._lexical_search_page(tmp_path, "quota threshold", top_k=5)
+    assert fb_retrieval and fb_retrieval["mode"] == "lexical"
+    assert fb_total == lex_total
+    assert [(r["path"], r["score"]) for r in fb_rows] == [(r["path"], r["score"]) for r in lex_rows]
+    # Hybrid active row scores are not pre-damped (eff=1.0), unlike pure lexical (eff!=1.0).
+    hyb_scores = {r["path"]: r["score"] for r in rows}
+    lex_scores = {r["path"]: r["score"] for r in lex_rows}
+    assert hyb_scores["experiments/quota-guard-2026-08-01.md"] > lex_scores["experiments/quota-guard-2026-08-01.md"]
+    assert hyb_scores["features/quota-guard-overview.md"] < lex_scores["features/quota-guard-overview.md"]
