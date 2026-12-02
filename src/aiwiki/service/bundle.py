@@ -1065,7 +1065,8 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         for row in rows:
             row["retrieval"] = "lexical"
         return rows, len(ranked), {"mode": "lexical", "reason": why, **state}
-    # Hybrid path feeds lifecycle-only lexical order into fuse() so active multipliers apply once (in fuse).
+    # Hybrid path applies damped active quality only to exact-phrase hits (which fuse() keeps in
+    # lexical order without scaling); non-phrase active hits stay at 1.0 and are scaled once in fuse().
     ranked = _rank_lexical_scored(raw_scored, apply_active_quality=False)
     lexical_paths = [entry[4][0] for entry in ranked]
     by_path = {entry[4][0]: entry for entry in ranked}
@@ -1305,12 +1306,13 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
 
 def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> list[tuple]:
     """Scale raw lexical scores once: full demotion for inactive concepts (<= RRF_INACTIVE_CAP),
-    damped active quality for pure lexical search, or 1.0 for active concepts before hybrid RRF."""
+    damped active quality for pure lexical search and exact-phrase hits (which fuse() preserves
+    in lexical order), or 1.0 for non-phrase active concepts before hybrid RRF."""
     ranked = []
     for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload in scored:
         if mult <= _vectors.RRF_INACTIVE_CAP:
             eff = mult
-        elif apply_active_quality:
+        elif apply_active_quality or active_phrase:
             eff = 1.0 + _LEXICAL_ACTIVE_DAMP * (mult - 1.0)
         else:
             eff = 1.0
@@ -1355,8 +1357,7 @@ def _knowledge_rank(meta: dict) -> int:
 
 
 _DATED_SLUG_RE = re.compile(
-    r"(?:^|[-/])(20\d{2})-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01])(?=[-.]))?"
-    r"(?:-to-(?:20\d{2}-)?\d{2}(?:-\d{2})?(?=[-.]))?(?:-[^/]+)?\.md$"
+    r"(?:^|[-/])(20\d{2})-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01])(?=[-.]))?(?:-[^/]+)?\.md$"
 )
 
 

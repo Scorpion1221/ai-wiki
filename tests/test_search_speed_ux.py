@@ -489,3 +489,54 @@ def test_hybrid_search_avoids_double_multiplication_and_keeps_fallback_parity(tm
     lex_scores = {r["path"]: r["score"] for r in lex_rows}
     assert hyb_scores["experiments/quota-guard-2026-08-01.md"] > lex_scores["experiments/quota-guard-2026-08-01.md"]
     assert hyb_scores["features/quota-guard-overview.md"] < lex_scores["features/quota-guard-overview.md"]
+
+
+def test_hybrid_exact_phrase_hits_keep_damped_active_quality_ordering(tmp_path: Path, monkeypatch) -> None:
+    """0.3.51 (R1-1): vectors.fuse preserves exact-phrase hits in lexical order without applying
+    _fuse_multiplier, so hybrid lexical ranking must still apply damped active quality once to
+    active exact-phrase hits (evergreen > newer dated > older dated) without dropping it to 0x."""
+    for rel in (
+        "experiments/checkout-funnel-2026-10-15.md",
+        "experiments/checkout-funnel-2026-11-29.md",
+        "features/checkout-funnel-overview.md",
+    ):
+        _write_concept(
+            tmp_path,
+            rel,
+            "Checkout Funnel",
+            "Canonical checkout funnel metrics and conversion stages.",
+            stale_after="2099-01-01",
+            verified=True,
+        )
+
+    class _FakeIndex:
+        pending = False
+        owners = ["features/checkout-funnel-overview.md"]
+
+    class _FakeStore:
+        def ensure(self, snapshot, inputs, restart=True):
+            return _FakeIndex()
+
+        def retry(self) -> None:
+            pass
+
+        def state(self, index) -> dict:
+            return {"model": "fake", "chunks": 3, "embedded": 3, "ready": True}
+
+        def rank(self, index, query: str) -> tuple[list[str], str | None]:
+            return [
+                "experiments/checkout-funnel-2026-10-15.md",
+                "experiments/checkout-funnel-2026-11-29.md",
+                "features/checkout-funnel-overview.md",
+            ], None
+
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _FakeStore())
+    rows, total, retrieval = B.hybrid_search_page(tmp_path, "checkout funnel", top_k=5)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert total == 3
+    assert [r["path"] for r in rows] == [
+        "features/checkout-funnel-overview.md",
+        "experiments/checkout-funnel-2026-11-29.md",
+        "experiments/checkout-funnel-2026-10-15.md",
+    ]
+    assert rows[0]["score"] > rows[1]["score"] > rows[2]["score"]
