@@ -1216,7 +1216,7 @@ def _lexical_search_page(root: Path, query: str, top_k: int | None = 10) -> tupl
     return rows, len(ranked)
 
 
-_LEXICAL_ACTIVE_DAMP = 0.15  # pure-lexical active quality spread (~±3-4%); hybrid uses lifecycle-only before fuse()
+_LEXICAL_ACTIVE_DAMP = 0.15  # active quality spread (~±3-4%) for pure lexical & hybrid exact-phrase hits
 
 
 def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:

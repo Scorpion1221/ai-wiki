@@ -3,7 +3,7 @@ zero-hop hub/superseded navigation cues, and CLI cat --toc / --section UX."""
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from aiwiki.cli import main as cli
@@ -495,11 +495,11 @@ def test_hybrid_exact_phrase_hits_keep_damped_active_quality_ordering(tmp_path: 
     """0.3.51 (R1-1): vectors.fuse preserves exact-phrase hits in lexical order without applying
     _fuse_multiplier, so hybrid lexical ranking must still apply damped active quality once to
     active exact-phrase hits (evergreen > newer dated > older dated) without dropping it to 0x."""
-    for rel in (
-        "experiments/checkout-funnel-2026-10-15.md",
-        "experiments/checkout-funnel-2026-11-29.md",
-        "features/checkout-funnel-overview.md",
-    ):
+    today = date.today()
+    older_rel = f"experiments/checkout-funnel-{(today - timedelta(days=45)).isoformat()}.md"
+    recent_rel = f"experiments/checkout-funnel-{(today - timedelta(days=3)).isoformat()}.md"
+    evergreen_rel = "features/checkout-funnel-overview.md"
+    for rel in (older_rel, recent_rel, evergreen_rel):
         _write_concept(
             tmp_path,
             rel,
@@ -511,7 +511,7 @@ def test_hybrid_exact_phrase_hits_keep_damped_active_quality_ordering(tmp_path: 
 
     class _FakeIndex:
         pending = False
-        owners = ["features/checkout-funnel-overview.md"]
+        owners = [evergreen_rel]
 
     class _FakeStore:
         def ensure(self, snapshot, inputs, restart=True):
@@ -524,19 +524,11 @@ def test_hybrid_exact_phrase_hits_keep_damped_active_quality_ordering(tmp_path: 
             return {"model": "fake", "chunks": 3, "embedded": 3, "ready": True}
 
         def rank(self, index, query: str) -> tuple[list[str], str | None]:
-            return [
-                "experiments/checkout-funnel-2026-10-15.md",
-                "experiments/checkout-funnel-2026-11-29.md",
-                "features/checkout-funnel-overview.md",
-            ], None
+            return [older_rel, recent_rel, evergreen_rel], None
 
     monkeypatch.setattr(B._vectors, "store", lambda _root: _FakeStore())
     rows, total, retrieval = B.hybrid_search_page(tmp_path, "checkout funnel", top_k=5)
     assert retrieval and retrieval["mode"] == "hybrid"
     assert total == 3
-    assert [r["path"] for r in rows] == [
-        "features/checkout-funnel-overview.md",
-        "experiments/checkout-funnel-2026-11-29.md",
-        "experiments/checkout-funnel-2026-10-15.md",
-    ]
+    assert [r["path"] for r in rows] == [evergreen_rel, recent_rel, older_rel]
     assert rows[0]["score"] > rows[1]["score"] > rows[2]["score"]
