@@ -31,6 +31,8 @@ from aiwiki.service import malloc as _malloc
 
 CHUNK_CHARS, CHUNK_OVERLAP = 1800, 200
 RRF_K = 60
+RRF_INACTIVE_CAP = 0.65  # deprecated (0.20), stale (0.60), draft (0.65) keep full demotion
+RRF_ACTIVE_DAMP = 0.10  # active stable multipliers (> 0.65) damped onto the flat RRF_K=60 scale (~±2-3%)
 CANDIDATES = 100  # each list contributes its top 100 to the fusion
 BATCH = 16  # chunks per embedding request while building
 PAUSE_S = 30  # after a failed query embedding, searches stay lexical this long instead of each waiting
@@ -412,6 +414,13 @@ def weights(query: str) -> tuple[float, float]:
     return (1.0, 1.0) if _CJK.search(query) else (1.0, 3.0)
 
 
+def _fuse_multiplier(mult: float) -> float:
+    """Keep full lifecycle demotion (<= RRF_INACTIVE_CAP) while damping active quality spread to RRF_K=60."""
+    if mult <= RRF_INACTIVE_CAP:
+        return mult
+    return 1.0 + RRF_ACTIVE_DAMP * (mult - 1.0)
+
+
 def fuse(
     lexical: list[str],
     phrase: set[str],
@@ -420,7 +429,9 @@ def fuse(
     multipliers: dict[str, float] | None = None,
 ) -> list[str]:
     """Reciprocal rank fusion of the two lists, scaled by each concept's lifecycle/freshness
-    multiplier; active concepts with an exact lexical phrase stay first, in their lexical order."""
+    multiplier (full demotion for inactive concepts <= RRF_INACTIVE_CAP; damped for active
+    concepts so quality breaks ties without overriding strong RRF relevance leads); active
+    concepts with an exact lexical phrase stay first, in their lexical order."""
     w_lex, w_vec = weights(query)
     mults = multipliers or {}
     score: dict[str, float] = {}
@@ -429,7 +440,8 @@ def fuse(
             score[path] = score.get(path, 0.0) + weight / (RRF_K + rank + 1)
     if mults:
         for path in score:
-            score[path] *= mults.get(path, 1.0)
+            if path in mults:
+                score[path] *= _fuse_multiplier(mults[path])
     first = [p for p in lexical if p in phrase]
     rest = sorted((p for p in score if p not in phrase), key=lambda p: (-score[p], p))
     return first + rest
