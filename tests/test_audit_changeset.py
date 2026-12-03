@@ -1910,13 +1910,74 @@ def test_hub_with_derived_concepts_can_be_verified_and_narrowed_while_non_hub_st
         "unverified", "D_NO_EVIDENCE",
     )
 
+    # 5) Hub correction introducing a truly novel token (absent from both before and derived target)
+    # still downgrades D_NOVEL_TOKEN; and pre-batch target snapshot isolates a Hub from an earlier
+    # correction in the same batch that removes a token from its derived target.
+    hub_iso_rel = "hubs/checkout-iso-hub.md"
+    push(
+        gate,
+        hub_iso_rel,
+        _hub_doc(
+            "Checkout Iso Hub",
+            f"- {{id: checkout-target, resource: /{target_rel}, kind: derived}}\n",
+            body="# Summary\n\n[Checkout](../features/checkout-target.md) is live globally.\n",
+        ),
+    )
+    novel_hub = (git(gate.remote, "show", f"main:{hub_iso_rel}") + "\n").replace(
+        "[Checkout](../features/checkout-target.md) is live globally.",
+        "[Checkout](../features/checkout-target.md) (`invented_token_999`).",
+    )
+    dry_novel = submit(
+        gate,
+        review(gate, hub_iso_rel, "corrected", content=novel_hub),
+        dry_run=True,
+    ).json()
+    assert (dry_novel["reviews"][0]["outcome"], dry_novel["reviews"][0].get("downgrade")) == (
+        "unverified", "D_NOVEL_TOKEN",
+    ), dry_novel
+
+    stripped_target = (git(gate.remote, "show", f"main:{target_rel}") + "\n").replace(
+        "Checkout uses `orderWeb_derived_token` for staging.",
+        "Checkout staging note.",
+    )
+    reusing_prebatch_token = (git(gate.remote, "show", f"main:{hub_iso_rel}") + "\n").replace(
+        "[Checkout](../features/checkout-target.md) is live globally.",
+        "[Checkout](../features/checkout-target.md) (`orderWeb_derived_token`).",
+    )
+    dry_iso = submit(
+        gate,
+        review(gate, target_rel, "corrected", content=stripped_target),
+        review(gate, hub_iso_rel, "corrected", content=reusing_prebatch_token),
+        dry_run=True,
+    ).json()
+    iso_by_path = {row["path"]: row for row in dry_iso["reviews"]}
+    assert iso_by_path[target_rel]["outcome"] == "corrected"
+    assert (iso_by_path[hub_iso_rel]["outcome"], iso_by_path[hub_iso_rel].get("downgrade")) == (
+        "corrected", None,
+    ), dry_iso
+
 
 @pytest.mark.parametrize(
-    "case", ["missing", "self", "structural", "draft", "deprecated", "hub_target", "untagged", "sources_md"],
+    "case",
+    [
+        "missing",
+        "self",
+        "structural",
+        "draft",
+        "deprecated",
+        "hub_target",
+        "untagged",
+        "sources_md",
+        "sources_upper",
+        "dotpath_dir",
+        "dotpath_file",
+        "backslash",
+        "unparseable",
+    ],
 )
 def test_hub_derived_evidence_rejects_unqualified_targets(gate, case) -> None:
     """A Hub satisfies D_NO_EVIDENCE only when it cites at least one existing, non-self, parseable,
-    stable, non-Hub bundle concept with kind: derived."""
+    stable, non-Hub bundle concept with kind: derived (excluding dot-paths, backslashes, and sources/)."""
     hub_rel = f"hubs/bad-{case}-hub.md"
     if case == "missing":
         src = "- {id: missing-target, resource: /features/no-such-concept.md, kind: derived}\n"
@@ -1945,6 +2006,24 @@ def test_hub_derived_evidence_rejects_unqualified_targets(gate, case) -> None:
         stray_rel = "sources/unrecorded-concept.md"
         push(gate, stray_rel, gate.read(METRIC))
         src = f"- {{id: stray-src, resource: /{stray_rel}, kind: derived}}\n"
+    elif case == "sources_upper":
+        stray_rel = "sources/upper-check.md"
+        push(gate, stray_rel, gate.read(METRIC))
+        src = "- {id: upper-src, resource: /SOURCES/upper-check.md, kind: derived}\n"
+    elif case == "dotpath_dir":
+        dot_rel = ".github/hidden-note.md"
+        push(gate, dot_rel, gate.read(METRIC))
+        src = f"- {{id: dot-dir, resource: /{dot_rel}, kind: derived}}\n"
+    elif case == "dotpath_file":
+        dot_rel = "features/.hidden-concept.md"
+        push(gate, dot_rel, gate.read(METRIC))
+        src = f"- {{id: dot-file, resource: /{dot_rel}, kind: derived}}\n"
+    elif case == "backslash":
+        src = "- {id: bs-ref, resource: '/features\\back.md', kind: derived}\n"
+    elif case == "unparseable":
+        bad_rel = "features/unparseable-target.md"
+        push(gate, bad_rel, "not valid okf frontmatter\n")
+        src = f"- {{id: bad-okf, resource: /{bad_rel}, kind: derived}}\n"
     else:  # untagged (kind omitted)
         src = f"- {{id: untagged, resource: /{METRIC}}}\n"
 
@@ -1983,7 +2062,8 @@ def test_hub_derived_evidence_ignores_symlink_target(tmp_path: Path) -> None:
     judged = audit.evaluate_review(bundle, req, actor=AUDITOR, now=datetime.now(UTC), scope=None,
                                    auditors=frozenset({AUDITOR}))
     assert (judged["reviews"][0]["outcome"], judged["reviews"][0].get("downgrade")) == ("unverified", "D_NO_EVIDENCE")
-    # Also verify _derived_concepts itself rejects self-citation even for a non-Hub stable concept.
+    # Also verify _derived_concepts itself rejects self-citation and backslash/case-variant paths
+    # even on case-insensitive or POSIX filesystems.
     self_rel = "features/self-cite.md"
     self_doc = (
         "---\ntype: Feature\ntitle: Self\ndescription: d\ntags: [t]\nstatus: stable\n"
@@ -1992,6 +2072,15 @@ def test_hub_derived_evidence_ignores_symlink_target(tmp_path: Path) -> None:
     )
     (bundle / self_rel).write_text(self_doc, encoding="utf-8")
     assert audit._derived_concepts(bundle, self_rel, parse_document(self_doc).frontmatter) == []
+    # A literal backslash file on POSIX must still be rejected by the backslash guard.
+    (bundle / "features" / "bs\\target.md").write_text(self_doc, encoding="utf-8")
+    bs_fm = {"sources": [{"id": "bs", "resource": "/features/bs\\target.md", "kind": "derived"}]}
+    assert audit._derived_concepts(bundle, hub_rel, bs_fm) == []
+    # Case-variant SOURCES/ directory on case-sensitive Linux must still be rejected.
+    (bundle / "SOURCES").mkdir(exist_ok=True)
+    (bundle / "SOURCES" / "upper.md").write_text(self_doc, encoding="utf-8")
+    upper_fm = {"sources": [{"id": "u", "resource": "/SOURCES/upper.md", "kind": "derived"}]}
+    assert audit._derived_concepts(bundle, hub_rel, upper_fm) == []
 
 
 def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Path, capsys) -> None:
@@ -2028,6 +2117,20 @@ def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Pa
     )
     (ws / "decisions" / "bad-okf.md").write_text("not valid okf frontmatter\n", encoding="utf-8")
     (ws / "features" / "sym.md").symlink_to(ws / "features" / "stable-ok.md")
+    (ws / ".ai-wiki" / "base" / "features").mkdir(parents=True)
+    (ws / ".ai-wiki" / "base" / "features" / "stable-ok.md").write_text(
+        (ws / "features" / "stable-ok.md").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    (ws / "features" / ".hidden.md").write_text(
+        (ws / "features" / "stable-ok.md").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    (ws / "features" / "bs\\copy.md").write_text(
+        (ws / "features" / "stable-ok.md").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    (ws / "SOURCES").mkdir(exist_ok=True)
+    (ws / "SOURCES" / "upper.md").write_text(
+        (ws / "features" / "stable-ok.md").read_text(encoding="utf-8"), encoding="utf-8",
+    )
 
     hub_sources = (
         "- {id: d1, resource: /features/stable-ok.md, kind: derived}\n"
@@ -2040,6 +2143,12 @@ def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Pa
         "- {id: d8, resource: /sources/s1.md, kind: derived}\n"
         "- {id: d9, resource: /features/stable-ok.md}\n"
         "- {id: d10, resource: 'https://example.com/x', kind: derived}\n"
+        "- {id: d11, resource: /.ai-wiki/base/features/stable-ok.md, kind: derived}\n"
+        "- {id: d12, resource: /.git/absent.md, kind: derived}\n"
+        "- {id: d13, resource: /features/.hidden.md, kind: derived}\n"
+        "- {id: d14, resource: '/features/bs\\copy.md', kind: derived}\n"
+        "- {id: d15, resource: /SOURCES/upper.md, kind: derived}\n"
+        "- {id: d16, resource: /, kind: derived}\n"
     )
     (ws / "hubs" / "nav.md").write_text(_hub_doc("Nav Hub", hub_sources), encoding="utf-8")
     (ws / "decisions" / "non-hub.md").write_text(
@@ -2070,6 +2179,12 @@ def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Pa
         ("sources/s1.md", "frozen"),
         ("/features/stable-ok.md", "external"),
         ("https://example.com/x", "external"),
+        ("/.ai-wiki/base/features/stable-ok.md", "external"),
+        ("/.git/absent.md", "external"),
+        ("/features/.hidden.md", "external"),
+        ("/features/bs\\copy.md", "external"),
+        ("/SOURCES/upper.md", "external"),
+        ("/", "external"),
     ]
     assert ev[0]["target_type"] == "Feature"
     assert ev[0]["target_status"] == "stable"

@@ -1300,7 +1300,12 @@ def _derived_concepts(tree: Path, rel: str, frontmatter: Mapping) -> list[str]:
             continue
         resource = source.get("resource")
         target_rel = _source_resource_rel(resource.strip(), rel) if isinstance(resource, str) else None
-        if not target_rel or target_rel.startswith("sources/"):
+        if (
+            not target_rel
+            or "\\" in target_rel
+            or any(part.startswith(".") for part in target_rel.split("/"))
+            or target_rel.split("/", 1)[0].lower() == "sources"
+        ):
             continue
         if unicodedata.normalize("NFC", target_rel) == norm_self:
             continue

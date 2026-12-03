@@ -769,6 +769,14 @@ def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tu
         cited.add(rel)
         if not rel or not rel.startswith("sources/"):
             if kind == "derived" and rel:
+                if (
+                    "\\" in rel
+                    or any(part.startswith(".") for part in rel.split("/"))
+                    or rel.split("/", 1)[0].lower() == "sources"
+                ):
+                    rows.append({"source": resource, "part": None, "status": "external",
+                                 "detail": "not a concept of the published bundle"})
+                    continue
                 if unicodedata.normalize("NFC", rel) == norm_self:
                     rows.append({"source": resource, "part": None, "status": "external",
                                  "detail": "self-reference is not derived evidence"})

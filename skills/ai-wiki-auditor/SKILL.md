@@ -30,10 +30,9 @@ Shell variables do not survive between tool calls: write the values into every c
   them, and what `review evidence` re-reads from Git on this host. For `type: Hub` navigation
   pages only, bundle concepts cited with `kind: derived` (`derived_concept` in `review evidence`)
   are also evidence for verifying navigation links and summaries; on any other type,
-  `derived_concept` is a cross-reference only and never substitutes for frozen `sources/`. An
-  issue packet the
-  collector froze holds `## Comment <id> · <member|agent> <uuid> · <time>` blocks (in a
-  multi-part packet, a part whose origin is `kind: issue` with its `identifier`): it is
+  `derived_concept` is a cross-reference only and never substitutes for frozen `sources/`.
+  An issue packet the collector froze holds `## Comment <id> · <member|agent> <uuid> · <time>`
+  blocks (in a multi-part packet, a part whose origin is `kind: issue` with its `identifier`): it is
   evidence of what was reported, as §3.3 says. A summary that only cites issues (an older
   `kind: multica_issue` digest) is not: a claim only it supports is unverified.
 - `review evidence` also lists `related`: frozen sources the concept does not cite that state its
@@ -105,7 +104,7 @@ formatting/style tweaks.
 concept with `target_type`, `target_status`, `target_trust`, `verification_current` and `title`;
 evidence only for `type: Hub` navigation pages, cross-reference only elsewhere), `unrecorded`,
 `drifted`, `missing` or `unreadable` (unreliable: the writer does not count it as evidence
-either), `external` (a URL or non-concept path: not evidence). Each Git part of a
+either), `external` (a URL, untagged citation or non-concept path: not evidence). Each Git part of a
 packet re-read on this host: `match`, `differs (truncated or redacted)` (the frozen copy was
 clipped; read the re-read copy the row names), `differs` (the frozen text is not what Git holds:
 unreliable) or `unavailable`.
