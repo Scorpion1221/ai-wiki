@@ -1780,3 +1780,314 @@ def test_a_bundle_the_object_store_cannot_answer_for_unpacks_its_sources(gate, c
         assert not audit._frozen(whole)(cited)  # what the old path answers: the source is not in the tree
     assert backlog(gate)["concepts"] == audit.backlog(
         gate.writer, tree=whole, revision=revision, auditors=gate.appmod._auditors(), now=datetime.now(UTC))["concepts"]
+
+
+# --- Hub derived-concept audits (2026-12-03, 0.3.52) ----------------------------------------------
+
+
+def _hub_doc(
+    title: str,
+    sources_yaml: str,
+    *,
+    doc_type: str = "Hub",
+    body: str = "# Summary\n\nNavigation hub linking existing bundle concepts.\n",
+    verified_yaml: str = "verified:\n- {by: human:owner, at: '2026-12-01T07:10:00Z'}\n",
+) -> str:
+    return (
+        f"---\ntype: {doc_type}\ntitle: {title}\n"
+        f"description: Navigation summary for {title}.\n"
+        "tags: [hub]\nstatus: stable\n"
+        "generated:\n  by: human:owner\n  at: '2026-12-01T07:10:00Z'\n"
+        f"sources:\n{sources_yaml}"
+        f"{verified_yaml}"
+        f"---\n{body}"
+    )
+
+
+def test_hub_with_derived_concepts_can_be_verified_and_narrowed_while_non_hub_stays_gated(gate) -> None:
+    """2026-12-03 (0.3.52): a type: Hub navigation page citing stable non-Hub bundle concepts via
+    kind: derived satisfies D_NO_EVIDENCE for verified and corrected (using pre-batch target bytes
+    in known tokens), while a non-Hub concept citing only derived concepts still downgrades."""
+    target_rel = "features/checkout-target.md"
+    target_text = gate.read(METRIC).replace("type: Metric", "type: Feature", 1).replace(
+        "Redacted fixture body.", "Checkout uses `orderWeb_derived_token` for staging.", 1,
+    )
+    push(gate, target_rel, target_text)
+
+    hub_rel = "hubs/checkout-nav-hub.md"
+    hub_text = _hub_doc(
+        "Checkout Nav Hub",
+        f"- {{id: checkout-target, resource: /{target_rel}, kind: derived}}\n",
+        body="# Summary\n\nNavigation hub covering [Checkout](../features/checkout-target.md).\n",
+    )
+    push(gate, hub_rel, hub_text)
+
+    non_hub_rel = "decisions/derived-only-decision.md"
+    non_hub_text = _hub_doc(
+        "Derived Only Decision",
+        f"- {{id: checkout-target, resource: /{target_rel}, kind: derived}}\n",
+        doc_type="Decision",
+        verified_yaml="",
+    )
+    push(gate, non_hub_rel, non_hub_text)
+
+    # Also test narrowing (corrected) using a token present only in the derived target concept.
+    hub_narrow_rel = "hubs/checkout-narrow-hub.md"
+    hub_narrow_text = _hub_doc(
+        "Checkout Narrow Hub",
+        f"- {{id: checkout-target, resource: /{target_rel}, kind: derived}}\n",
+        body="# Summary\n\n[Checkout](../features/checkout-target.md) is live globally across every market.\n",
+    )
+    push(gate, hub_narrow_rel, hub_narrow_text)
+
+    # Also test batch isolation: a Hub citing ONLY a draft concept reviewed in the same batch must
+    # still downgrade D_NO_EVIDENCE (pre-batch snapshot, never depending on alphabetical review order).
+    draft_hub_rel = "hubs/draft-only-hub.md"
+    draft_hub_text = _hub_doc(
+        "Draft Only Hub",
+        f"- {{id: aio-ab, resource: /{AIO_AB}, kind: derived}}\n",
+        verified_yaml="",
+    )
+    push(gate, draft_hub_rel, draft_hub_text)
+
+    due_map = dict(due(gate))
+    assert due_map.get(hub_rel) == "external"
+    assert due_map.get(non_hub_rel) == "external"
+    assert due_map.get(hub_narrow_rel) == "external"
+    assert due_map.get(draft_hub_rel) == "external"
+    lease(gate)
+
+    narrowed_hub = (git(gate.remote, "show", f"main:{hub_narrow_rel}") + "\n").replace(
+        "[Checkout](../features/checkout-target.md) is live globally across every market.",
+        "Links [Checkout](../features/checkout-target.md) (`orderWeb_derived_token`).",
+    )
+    # Dry-run parity (app._dry_run passes frozen=published_frozen and source_reader=_git_blob).
+    dry = submit(
+        gate,
+        review(gate, hub_rel, "verified"),
+        review(gate, non_hub_rel, "verified"),
+        review(gate, hub_narrow_rel, "corrected", content=narrowed_hub),
+        dry_run=True,
+    ).json()
+    dry_by_path = {row["path"]: row for row in dry["reviews"]}
+    assert (dry_by_path[hub_rel]["outcome"], dry_by_path[hub_rel].get("downgrade")) == ("verified", None), dry
+    assert (dry_by_path[non_hub_rel]["outcome"], dry_by_path[non_hub_rel].get("downgrade")) == (
+        "unverified", "D_NO_EVIDENCE",
+    ), dry
+    assert (dry_by_path[hub_narrow_rel]["outcome"], dry_by_path[hub_narrow_rel].get("downgrade")) == (
+        "corrected", None,
+    ), dry
+
+    job = submit(
+        gate,
+        review(gate, hub_rel, "verified"),
+        review(gate, non_hub_rel, "verified"),
+        review(gate, hub_narrow_rel, "corrected", content=narrowed_hub),
+        review(gate, AIO_AB, "verified"),
+        review(gate, draft_hub_rel, "verified"),
+    ).json()
+    assert job["status"] == "done", job
+    by_path = {row["path"]: row for row in job["reviews"]}
+
+    # 1) Pure-navigation Hub passes as verified, preserving human:owner history + appending auditor.
+    assert (by_path[hub_rel]["outcome"], by_path[hub_rel].get("downgrade")) == ("verified", None)
+    hub_meta = gate.client.get("/cat", params={"bundle": "kb-a", "path": hub_rel},
+                               headers=gate.headers("auditor")).json()["metadata"]
+    assert (hub_meta["trust"], hub_meta["verification_current"]) == ("human-reviewed", True)
+    assert [ev["by"] for ev in published(gate, hub_rel)["verified"]] == ["human:owner", AUDITOR]
+
+    # 2) Non-Hub citing only kind: derived still downgrades D_NO_EVIDENCE.
+    assert (by_path[non_hub_rel]["outcome"], by_path[non_hub_rel].get("downgrade")) == ("unverified", "D_NO_EVIDENCE")
+    assert "verified" not in published(gate, non_hub_rel)
+
+    # 3) Hub narrowed using token from derived target passes _narrowing without D_NOVEL_TOKEN.
+    assert (by_path[hub_narrow_rel]["outcome"], by_path[hub_narrow_rel].get("downgrade")) == ("corrected", None)
+    assert "orderWeb_derived_token" in git(gate.remote, "show", f"main:{hub_narrow_rel}")
+
+    # 4) Batch isolation: Hub citing only a draft concept verified in the same batch still downgrades.
+    assert by_path[AIO_AB]["outcome"] == "verified"
+    assert (by_path[draft_hub_rel]["outcome"], by_path[draft_hub_rel].get("downgrade")) == (
+        "unverified", "D_NO_EVIDENCE",
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "self", "structural", "draft", "deprecated", "hub_target", "untagged", "sources_md"],
+)
+def test_hub_derived_evidence_rejects_unqualified_targets(gate, case) -> None:
+    """A Hub satisfies D_NO_EVIDENCE only when it cites at least one existing, non-self, parseable,
+    stable, non-Hub bundle concept with kind: derived."""
+    hub_rel = f"hubs/bad-{case}-hub.md"
+    if case == "missing":
+        src = "- {id: missing-target, resource: /features/no-such-concept.md, kind: derived}\n"
+    elif case == "self":
+        src = f"- {{id: self-ref, resource: /{hub_rel}, kind: derived}}\n"
+    elif case == "structural":
+        push(
+            gate,
+            "SCHEMA.md",
+            "---\ntype: Contract\ntitle: Schema\ndescription: Bundle contract\ntags: [okf]\nstatus: stable\n"
+            "generated:\n  by: human:owner\n  at: '2026-12-01T00:00:00Z'\n"
+            "sources:\n- {id: schema-self, resource: /SCHEMA.md, kind: derived}\n---\n# SCHEMA\n",
+        )
+        src = "- {id: schema-ref, resource: /SCHEMA.md, kind: derived}\n"
+    elif case == "draft":
+        src = f"- {{id: draft-ref, resource: /{AIO_AB}, kind: derived}}\n"
+    elif case == "deprecated":
+        dep_rel = "features/retired-target.md"
+        push(gate, dep_rel, gate.read(METRIC).replace("status: stable", "status: deprecated", 1))
+        src = f"- {{id: dep-ref, resource: /{dep_rel}, kind: derived}}\n"
+    elif case == "hub_target":
+        other_hub = "hubs/peer-hub.md"
+        push(gate, other_hub, _hub_doc("Peer Hub", f"- {{id: m, resource: /{METRIC}, kind: derived}}\n"))
+        src = f"- {{id: peer-hub, resource: /{other_hub}, kind: derived}}\n"
+    elif case == "sources_md":
+        stray_rel = "sources/unrecorded-concept.md"
+        push(gate, stray_rel, gate.read(METRIC))
+        src = f"- {{id: stray-src, resource: /{stray_rel}, kind: derived}}\n"
+    else:  # untagged (kind omitted)
+        src = f"- {{id: untagged, resource: /{METRIC}}}\n"
+
+    push(gate, hub_rel, _hub_doc(f"Bad Hub {case}", src, verified_yaml=""))
+    lease(gate)
+    job = submit(gate, review(gate, hub_rel, "verified")).json()
+    assert job["status"] == "done", job
+    assert (job["reviews"][0]["outcome"], job["reviews"][0].get("downgrade")) == ("unverified", "D_NO_EVIDENCE"), job
+
+
+def test_hub_derived_evidence_ignores_symlink_target(tmp_path: Path) -> None:
+    """A symlinked derived concept target never satisfies D_NO_EVIDENCE in evaluate_review."""
+    bundle = tmp_path / "bundle"
+    (bundle / "features").mkdir(parents=True)
+    (bundle / "hubs").mkdir(parents=True)
+    (bundle / "sources").mkdir(parents=True)
+    (bundle / "SCHEMA.md").write_text("---\ntype: Contract\ntitle: Schema\ndescription: s\ntags: [t]\nstatus: stable\n"
+                                      "generated: {by: human:owner, at: '2026-12-01T00:00:00Z'}\n"
+                                      "sources: [{id: s, resource: /SCHEMA.md, kind: derived}]\n---\n# S\n",
+                                      encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text(
+        "---\ntype: Feature\ntitle: Outside\ndescription: d\ntags: [t]\nstatus: stable\n"
+        "generated: {by: process:ai-wiki-curator, at: '2026-12-01T00:00:00Z'}\n"
+        "sources: [{id: s, resource: /sources/s.md}]\n---\n# Summary\n\nOutside body.\n",
+        encoding="utf-8",
+    )
+    (bundle / "features" / "linked.md").symlink_to(outside)
+    hub_text = _hub_doc("Symlink Hub", "- {id: l, resource: /features/linked.md, kind: derived}\n", verified_yaml="")
+    hub_rel = "hubs/symlink-hub.md"
+    (bundle / hub_rel).write_text(hub_text, encoding="utf-8")
+    req = {
+        "schema": changeset.SCHEMA, "kind": "audit", "base_revision": "0" * 40, "run": RUN,
+        "reviews": [{"path": hub_rel, "base": changeset.content_hash(hub_text), "verdict": "verified", "note": "ok"}],
+    }
+    judged = audit.evaluate_review(bundle, req, actor=AUDITOR, now=datetime.now(UTC), scope=None,
+                                   auditors=frozenset({AUDITOR}))
+    assert (judged["reviews"][0]["outcome"], judged["reviews"][0].get("downgrade")) == ("unverified", "D_NO_EVIDENCE")
+    # Also verify _derived_concepts itself rejects self-citation even for a non-Hub stable concept.
+    self_rel = "features/self-cite.md"
+    self_doc = (
+        "---\ntype: Feature\ntitle: Self\ndescription: d\ntags: [t]\nstatus: stable\n"
+        "generated: {by: process:ai-wiki-curator, at: '2026-12-01T00:00:00Z'}\n"
+        f"sources: [{{id: s, resource: /{self_rel}, kind: derived}}]\n---\n# Summary\n\nSelf.\n"
+    )
+    (bundle / self_rel).write_text(self_doc, encoding="utf-8")
+    assert audit._derived_concepts(bundle, self_rel, parse_document(self_doc).frontmatter) == []
+
+
+def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Path, capsys) -> None:
+    """2026-12-03 (0.3.52): review evidence classifies kind: derived bundle concepts as
+    derived_concept with target metadata, missing/unreadable targets explicitly, keeps sources/
+    precedence as frozen, and rejects self, structural, symlink, untagged, and URL references."""
+    ws = tmp_path / "ws"
+    for subdir in ("features", "experiments", "decisions", "hubs", "sources"):
+        (ws / subdir).mkdir(parents=True)
+    src_bytes = b"Frozen evidence body\n"
+    (ws / "sources" / "s1.md").write_bytes(src_bytes)
+    (ws / "sources" / ".hashes.yaml").write_text(
+        f"sources/s1.md: {hashlib.sha256(src_bytes).hexdigest()}\n", encoding="utf-8",
+    )
+    (ws / "SCHEMA.md").write_text(
+        "---\ntype: Contract\ntitle: Schema\ndescription: s\ntags: [okf]\nstatus: stable\n"
+        "generated: {by: human:owner, at: '2026-12-01T00:00:00Z'}\n"
+        "sources: [{id: self, resource: /SCHEMA.md, kind: derived}]\n---\n# Schema\n",
+        encoding="utf-8",
+    )
+    (ws / "features" / "stable-ok.md").write_text(
+        "---\ntype: Feature\ntitle: Stable Feature\ndescription: d\ntags: [f]\nstatus: stable\n"
+        "generated: {by: process:ai-wiki-maintainer, at: '2026-11-20T00:00:00Z'}\n"
+        "verified: [{by: process:ai-wiki-auditor, at: '2026-11-21T00:00:00Z'}]\n"
+        "sources: [{id: s1, resource: /sources/s1.md}]\n---\n# Summary\n\nBody.\n",
+        encoding="utf-8",
+    )
+    (ws / "experiments" / "unver.md").write_text(
+        "---\ntype: Experiment\ntitle: Pending Experiment\ndescription: d\ntags: [e]\nstatus: stable\n"
+        "generated: {by: process:ai-wiki-maintainer, at: '2026-11-25T00:00:00Z'}\n"
+        "verified: [{by: process:ai-wiki-auditor, at: '2026-11-20T00:00:00Z'}]\n"
+        "sources: [{id: s1, resource: /sources/s1.md}]\n---\n# Summary\n\nBody.\n",
+        encoding="utf-8",
+    )
+    (ws / "decisions" / "bad-okf.md").write_text("not valid okf frontmatter\n", encoding="utf-8")
+    (ws / "features" / "sym.md").symlink_to(ws / "features" / "stable-ok.md")
+
+    hub_sources = (
+        "- {id: d1, resource: /features/stable-ok.md, kind: derived}\n"
+        "- {id: d2, resource: ../experiments/unver.md, kind: derived}\n"
+        "- {id: d3, resource: /features/missing.md, kind: derived}\n"
+        "- {id: d4, resource: /decisions/bad-okf.md, kind: derived}\n"
+        "- {id: d5, resource: /hubs/nav.md, kind: derived}\n"
+        "- {id: d6, resource: /SCHEMA.md, kind: derived}\n"
+        "- {id: d7, resource: /features/sym.md, kind: derived}\n"
+        "- {id: d8, resource: /sources/s1.md, kind: derived}\n"
+        "- {id: d9, resource: /features/stable-ok.md}\n"
+        "- {id: d10, resource: 'https://example.com/x', kind: derived}\n"
+    )
+    (ws / "hubs" / "nav.md").write_text(_hub_doc("Nav Hub", hub_sources), encoding="utf-8")
+    (ws / "decisions" / "non-hub.md").write_text(
+        _hub_doc("Non Hub", "- {id: d1, resource: /features/stable-ok.md, kind: derived}\n",
+                 doc_type="Decision", verified_yaml=""),
+        encoding="utf-8",
+    )
+
+    state = tmp_path / "state"
+    maint._write(
+        review_cli._folder(state, RUN) / "review.json",
+        {"run": RUN, "bundle": "kb", "max": 5, "taken": ["hubs/nav.md", "decisions/non-hub.md"],
+         "pending": {}, "submitted": [], "dropped": [], "workspace": str(ws)},
+    )
+    maint._write(review_cli._pointer(state, "kb"), {"run": RUN, "bundle": "kb"})
+
+    code, found = review_cli.evidence(state, "kb", "hubs/nav.md", tmp_path / "missing.json")
+    assert code == 0
+    ev = found["evidence"]
+    assert [(row["source"], row["status"]) for row in ev] == [
+        ("features/stable-ok.md", "derived_concept"),
+        ("experiments/unver.md", "derived_concept"),
+        ("features/missing.md", "missing"),
+        ("decisions/bad-okf.md", "unreadable"),
+        ("/hubs/nav.md", "external"),
+        ("/SCHEMA.md", "external"),
+        ("/features/sym.md", "external"),
+        ("sources/s1.md", "frozen"),
+        ("/features/stable-ok.md", "external"),
+        ("https://example.com/x", "external"),
+    ]
+    assert ev[0]["target_type"] == "Feature"
+    assert ev[0]["target_status"] == "stable"
+    assert ev[0]["target_trust"] == "machine-confirmed"
+    assert ev[0]["verification_current"] is True
+    assert ev[0]["title"] == "Stable Feature"
+    assert ev[1]["target_type"] == "Experiment"
+    assert ev[1]["verification_current"] is False
+    assert "non-Hub" not in ev[0]["detail"]
+
+    # Non-Hub concept citing a kind: derived concept gets derived_concept + explicit cross-reference caveat.
+    code2, found2 = review_cli.evidence(state, "kb", "decisions/non-hub.md", tmp_path / "missing.json")
+    assert code2 == 0
+    assert found2["evidence"][0]["status"] == "derived_concept"
+    assert "non-Hub" in found2["evidence"][0]["detail"]
+
+    # TOON formatter handles mixed derived_concept + frozen + external rows without error.
+    maint._print(found, False, "evidence")
+    toon = capsys.readouterr().out
+    assert "derived_concept" in toon and "Stable Feature" in toon
+

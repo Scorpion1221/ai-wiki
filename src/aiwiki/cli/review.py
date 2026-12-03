@@ -730,12 +730,23 @@ def _related(
 
 def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tuple[int, dict]:
     """Re-check the concept's cited sources: the frozen bytes against ``sources/.hashes.yaml``,
-    and each Git part of a packet re-read from this host's checkouts against its recorded sha256.
-    A re-read copy lands in the run's ``evidence/``. ``related`` lists frozen sources the concept
-    does not cite that state its identifiers: newer evidence may contradict it. The findings are
-    for the note only: the writer never trusts a reviewer's word about evidence (design §5.4)."""
-    from aiwiki.engine.document import load_yaml, parse_document
+    each Git part of a packet re-read from this host's checkouts against its recorded sha256,
+    and any ``kind: derived`` bundle concept citations (resolved to ``derived_concept`` with target
+    metadata, or ``missing`` / ``unreadable``). A re-read copy lands in the run's ``evidence/``.
+    ``related`` lists frozen sources the concept does not cite that state its identifiers: newer
+    evidence may contradict it. The findings are for the note only: the writer never trusts a
+    reviewer's word about evidence (design §5.4)."""
+    import unicodedata
+
+    from aiwiki.engine.document import (
+        OKFDocumentError,
+        concept_metadata,
+        has_symlink_component,
+        load_yaml,
+        parse_document,
+    )
     from aiwiki.engine.scan_sources import _source_resource_rel
+    from aiwiki.engine.validate import should_check
 
     state = _load(state_dir, bundle)
     root = Path(state["workspace"])
@@ -748,12 +759,57 @@ def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tu
     settings = maint._config(config)
     rows, out, cited = [], _folder(state_dir, state["run"]) / "evidence", set()
     document = parse_document(concept.read_text(encoding="utf-8"))
+    is_hub = str(document.frontmatter.get("type") or "").strip() == "Hub"
+    norm_self = unicodedata.normalize("NFC", path)
     sources = document.frontmatter.get("sources") or []
     for source in sources if isinstance(sources, list) else []:
         resource = source.get("resource") if isinstance(source, dict) else None
+        kind = str(source.get("kind") or "").strip() if isinstance(source, dict) else ""
         rel = _source_resource_rel(resource.strip(), path) if isinstance(resource, str) else None
         cited.add(rel)
         if not rel or not rel.startswith("sources/"):
+            if kind == "derived" and rel:
+                if unicodedata.normalize("NFC", rel) == norm_self:
+                    rows.append({"source": resource, "part": None, "status": "external",
+                                 "detail": "self-reference is not derived evidence"})
+                    continue
+                target = root / rel
+                if has_symlink_component(root, target) or not should_check(target, root):
+                    rows.append({"source": resource, "part": None, "status": "external",
+                                 "detail": "not a concept of the published bundle"})
+                    continue
+                if not target.is_file():
+                    rows.append({"source": rel, "part": None, "status": "missing",
+                                 "detail": "derived concept not in the published bundle"})
+                    continue
+                try:
+                    target_doc = parse_document(target.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, OKFDocumentError):
+                    rows.append({"source": rel, "part": None, "status": "unreadable",
+                                 "detail": "derived concept failed OKF parsing"})
+                    continue
+                meta = concept_metadata(target_doc.frontmatter)
+                target_type = str(target_doc.frontmatter.get("type") or "")
+                target_title = str(target_doc.frontmatter.get("title") or "")
+                summary = (
+                    f"{target_type or 'Concept'}/{meta['status']}, {meta['trust']}, "
+                    f"verification_current={str(meta['verification_current']).lower()}"
+                    + (f": {target_title}" if target_title else "")
+                )
+                if not is_hub:
+                    summary += " (non-Hub cross-reference only; not standalone evidence)"
+                rows.append({
+                    "source": rel,
+                    "part": None,
+                    "status": "derived_concept",
+                    "detail": summary,
+                    "target_type": target_type,
+                    "target_status": meta["status"],
+                    "target_trust": meta["trust"],
+                    "verification_current": meta["verification_current"],
+                    "title": target_title,
+                })
+                continue
             rows.append({"source": resource, "part": None, "status": "external", "detail": "not frozen evidence"})
             continue
         file = root / rel

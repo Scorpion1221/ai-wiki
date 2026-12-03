@@ -1281,6 +1281,42 @@ def _local_sources(frozen: Callable[[str], bool], rel: str, frontmatter: Mapping
     return sorted(target for target in _cited(rel, frontmatter) if frozen(target))
 
 
+def _is_hub(frontmatter: Mapping) -> bool:
+    """Whether ``frontmatter`` declares a cross-directory navigation Hub (SCHEMA.md)."""
+    return str(frontmatter.get("type") or "").strip() == "Hub"
+
+
+def _derived_concepts(tree: Path, rel: str, frontmatter: Mapping) -> list[str]:
+    """Qualifying bundle-internal ``kind: derived`` concepts a ``type: Hub`` cites.
+
+    A target qualifies only when it is a non-symlink, parseable, ``stable``, non-Hub concept of
+    ``tree`` (not self, not under ``sources/``, not a structural/reserved file). Limiting this to
+    ``stable`` non-Hub targets prevents circular Hub-to-Hub or probationary-draft verification.
+    """
+    norm_self = unicodedata.normalize("NFC", rel)
+    found: set[str] = set()
+    for source in frontmatter.get("sources") if isinstance(frontmatter.get("sources"), list) else []:
+        if not isinstance(source, dict) or str(source.get("kind") or "").strip() != "derived":
+            continue
+        resource = source.get("resource")
+        target_rel = _source_resource_rel(resource.strip(), rel) if isinstance(resource, str) else None
+        if not target_rel or target_rel.startswith("sources/"):
+            continue
+        if unicodedata.normalize("NFC", target_rel) == norm_self:
+            continue
+        target_path = tree / target_rel
+        if has_symlink_component(tree, target_path) or not target_path.is_file() or not should_check(target_path, tree):
+            continue
+        try:
+            target_fm = parse_document(target_path.read_text(encoding="utf-8")).frontmatter
+        except (OSError, UnicodeError, OKFDocumentError):
+            continue
+        if target_fm.get("status") != "stable" or _is_hub(target_fm):
+            continue
+        found.add(target_rel)
+    return sorted(found)
+
+
 def review_records(bundle: Path, jobs: list[dict] | None = None, reverted: Mapping[str, str] | None = None,
                    ) -> tuple[dict[tuple[str, str], int], set[str], dict[tuple[str, str], dict]]:
     """For each ``(path, content hash)`` a done audit changeset judged, the order of its newest
@@ -1843,6 +1879,27 @@ def _review_in(workspace: Path, request: Mapping, result: dict, *, actor: str, n
     before_errors = validate_bundle(workspace)
     frozen = frozen or _frozen(workspace)
     read_source = source_reader or (lambda rel: (workspace / rel).read_bytes())
+    # Snapshot qualifying derived concepts for any type: Hub in this batch BEFORE any review writes
+    # to workspace, so batch order never leaks an edited or newly promoted target into a Hub check.
+    derived_by_path: dict[str, list[str]] = {}
+    derived_texts: dict[str, bytes] = {}
+    for review in request["reviews"]:
+        rel = unicodedata.normalize("NFC", review["path"])
+        if rel in derived_by_path:
+            continue
+        target = workspace / rel
+        if has_symlink_component(workspace, target) or not target.is_file() or not should_check(target, workspace):
+            continue
+        try:
+            fm = parse_document(target.read_bytes().decode("utf-8", errors="replace")).frontmatter
+        except (OSError, OKFDocumentError):
+            continue
+        if _is_hub(fm):
+            targets = _derived_concepts(workspace, rel, fm)
+            derived_by_path[rel] = targets
+            for d_rel in targets:
+                if d_rel not in derived_texts:
+                    derived_texts[d_rel] = (workspace / d_rel).read_bytes()
     errors, conflicts, reviews, written, repairs, verified = [], [], [], {}, {}, []
     for review in sorted(request["reviews"], key=lambda item: unicodedata.normalize("NFC", item["path"])):
         rel = unicodedata.normalize("NFC", review["path"])
@@ -1896,7 +1953,8 @@ def _review_in(workspace: Path, request: Mapping, result: dict, *, actor: str, n
                 or (verdict in ("verified", "unverified") and content is None)):
             verdict, downgrade = "unverified", "D_INVALID_VERDICT"  # A8
         sources = _local_sources(frozen, rel, head)
-        if verdict != "unverified" and not sources:  # a reviewer's note or a pushed file is never evidence
+        derived = derived_by_path.get(rel, [])
+        if verdict != "unverified" and not sources and not derived:  # a note or pushed file is never evidence
             verdict, downgrade = "unverified", "D_NO_EVIDENCE"
         edited = before
         if verdict == "corrected":
@@ -1906,8 +1964,11 @@ def _review_in(workspace: Path, request: Mapping, result: dict, *, actor: str, n
             if unreadable:
                 errors.append(unreadable)
                 continue
-            known = "\n".join([before, *(read_source(source).decode("utf-8", errors="replace")
-                                         for source in sources)])
+            known = "\n".join([
+                before,
+                *(read_source(source).decode("utf-8", errors="replace") for source in sources),
+                *(derived_texts[item].decode("utf-8", errors="replace") for item in derived),
+            ])
             try:
                 downgrade = _narrowing(before, content, known)
                 kept = bookkeeping.apply_bookkeeping(before, content, actor=actor, trusted_now=now, stage="review",
