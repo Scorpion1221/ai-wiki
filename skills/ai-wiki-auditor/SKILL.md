@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.51 -->
+<!-- ai-wiki:version 0.3.52 -->
 
 # AI Wiki Auditor
 
@@ -27,9 +27,12 @@ Shell variables do not survive between tool calls: write the values into every c
 ## Trust boundary
 
 - **Evidence** is only the files under `sources/` that the concept cites, as `$WS` holds
-  them, and what `review evidence` re-reads from Git on this host. An issue packet the
-  collector froze holds `## Comment <id> · <member|agent> <uuid> · <time>` blocks (in a
-  multi-part packet, a part whose origin is `kind: issue` with its `identifier`): it is
+  them, and what `review evidence` re-reads from Git on this host. For `type: Hub` navigation
+  pages only, bundle concepts cited with `kind: derived` (`derived_concept` in `review evidence`)
+  are also evidence for verifying navigation links and summaries; on any other type,
+  `derived_concept` is a cross-reference only and never substitutes for frozen `sources/`.
+  An issue packet the collector froze holds `## Comment <id> · <member|agent> <uuid> · <time>`
+  blocks (in a multi-part packet, a part whose origin is `kind: issue` with its `identifier`): it is
   evidence of what was reported, as §3.3 says. A summary that only cites issues (an older
   `kind: multica_issue` digest) is not: a claim only it supports is unverified.
 - `review evidence` also lists `related`: frozen sources the concept does not cite that state its
@@ -97,8 +100,11 @@ formatting/style tweaks.
 ### 3.2 Check the evidence
 
 `ai-wiki -b "$bundle" review evidence <path> --config "$cfg" --json` rates each cited source:
-`frozen` (matches the service's hash ledger), `unrecorded`, `drifted` or `missing` (unreliable: the
-writer does not count it as evidence either), `external` (a URL: not evidence). Each Git part of a
+`frozen` (matches the service's hash ledger), `derived_concept` (a `kind: derived` bundle
+concept with `target_type`, `target_status`, `target_trust`, `verification_current` and `title`;
+evidence only for `type: Hub` navigation pages, cross-reference only elsewhere), `unrecorded`,
+`drifted`, `missing` or `unreadable` (unreliable: the writer does not count it as evidence
+either), `external` (a URL, untagged citation or non-concept path: not evidence). Each Git part of a
 packet re-read on this host: `match`, `differs (truncated or redacted)` (the frozen copy was
 clipped; read the re-read copy the row names), `differs` (the frozen text is not what Git holds:
 unreliable) or `unavailable`.
@@ -140,6 +146,15 @@ Hold each to the evidence boundary:
   its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or
   `stale_after` is no verdict.
 
+- **`type: Hub` navigation pages:** check each `derived_concept` target in `$WS`: every linked
+  target must exist and its navigation summary must stay within the target's title, description
+  and evidence boundaries without introducing new facts (numbers, dates, statuses, owners or
+  conclusions not already bounded in the linked concepts or cited frozen `sources/`). When a Hub
+  only links and accurately summarizes existing bundle concepts (with at least one `stable`
+  non-Hub target) and adds no unsupported facts, record `verified`; narrow overstated summaries
+  (`corrected`) or record `unverified` for missing/unreadable targets or claims needing frozen
+  `sources/`.
+
 ### 3.4 Record a verdict
 
 - **verified**: every durable claim is supported and nothing in the evidence contradicts it.
@@ -159,7 +174,8 @@ Hold each to the evidence boundary:
   correction is your new generation, applied unverified: it returns to the backlog as `correction`,
   and another run reviews it at least 12 h later.
 - **unverified**: a claim cannot be supported and cannot be narrowed cleanly, the evidence is
-  unreliable, or the concept cites no frozen source (`D_NO_EVIDENCE`: a note is never evidence).
+  unreliable, or the concept cites no frozen source (or, for `type: Hub`, no `stable` non-Hub
+  `derived_concept`; `D_NO_EVIDENCE`: a note is never evidence).
   Its verification stops being current and the maintainer gets an attention item to bring new
   evidence; never "fix" a concept by writing facts.
 

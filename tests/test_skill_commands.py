@@ -101,7 +101,8 @@ def test_the_auditor_skill_covers_its_loop_and_never_curates(root) -> None:
     # 2026-11-21 (0.3.41) to 240: reason: correction convergence rule (§3.1) and single-pass narrowing (§3.4).
     # 2026-11-22 (0.3.44) to 245: align alias audit rule with curator Signals and prevent alias-only churn (§3.3).
     # 2026-12-01 (0.3.48) to 255: exclude transient process chatter and same-incident per-endpoint alert cards (§3.6).
-    assert len(text.splitlines()) <= 255
+    # 2026-12-03 (0.3.52) to 265: type: Hub derived_concept evidence and navigation audit rule (§3.2–§3.4).
+    assert len(text.splitlines()) <= 265
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert verbs == {"update", "skill", "--version", "doctor", "review begin", "review next", "review evidence",
                      "review verdict", "review submit", "review triage next", "review triage verdict",
@@ -389,3 +390,28 @@ def test_installed_triage_skills_align_process_chatter_subissues_and_active_scop
     triage_bullet = next(line for line in prompt.splitlines() if line.startswith("- 复核 skip/duplicate"))
     assert "低价值或瞬时过程噪声判 upheld" in triage_bullet
     assert "已有事故总页覆盖的同因单接口告警卡" in triage_bullet
+
+
+def test_installed_auditor_skill_documents_hub_derived_concept_rule(tmp_path: Path) -> None:
+    """2026-12-03 (0.3.52): 6 core-domain type: Hub navigation pages citing kind: derived bundle
+    concepts were all rejected unverified and permanently parked because review evidence marked
+    them external and the auditor skill lacked a Hub derived-concept rule."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    boundary = _section(auditor, "## Trust boundary", "\n## 1. Preflight")
+    assert "type: Hub" in boundary and "derived_concept" in boundary
+    assert "never substitutes for frozen `sources/`" in boundary
+
+    check_ev = _section(auditor, "### 3.2 Check the evidence", "\n### 3.3 Judge")
+    assert "`derived_concept`" in check_ev and "`unreadable`" in check_ev
+
+    judge = _section(auditor, "### 3.3 Judge every material claim", "\n### 3.4 Record a verdict")
+    assert "`type: Hub`" in judge and "`derived_concept`" in judge
+    assert "without introducing new facts" in judge
+    assert "stable" in judge and "non-Hub" in judge
+
+    verdict = _section(auditor, "### 3.4 Record a verdict", "\n### 3.5 Submit")
+    assert "`D_NO_EVIDENCE`" in verdict and "type: Hub" in verdict
+
