@@ -415,3 +415,12 @@ def test_installed_auditor_skill_documents_hub_derived_concept_rule(tmp_path: Pa
     verdict = _section(auditor, "### 3.4 Record a verdict", "\n### 3.5 Submit")
     assert "`D_NO_EVIDENCE`" in verdict and "type: Hub" in verdict
 
+    prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    ev_bullet = next(
+        line for line in prompt.splitlines() if line.startswith("- 证据只有概念引用的 `sources/` 冻结文件")
+    )
+    assert "type: Hub" in ev_bullet and "derived_concept" in ev_bullet
+    assert "至少包含 1 篇 `stable` 非 Hub 目标概念" in ev_bullet
+    assert "不能替代冻结 `sources/`" in ev_bullet
+
+
