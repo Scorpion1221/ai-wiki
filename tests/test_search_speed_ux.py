@@ -6,6 +6,8 @@ import json
 from datetime import date, timedelta
 from pathlib import Path
 
+import pytest
+
 from aiwiki.cli import main as cli
 from aiwiki.service import bundle as B
 from aiwiki.service import vectors as V
@@ -532,3 +534,178 @@ def test_hybrid_exact_phrase_hits_keep_damped_active_quality_ordering(tmp_path: 
     assert total == 3
     assert [r["path"] for r in rows] == [evergreen_rel, recent_rel, older_rel]
     assert rows[0]["score"] > rows[1]["score"] > rows[2]["score"]
+
+
+def test_cli_cat_toc_emits_1based_index_and_shell_safe_help(monkeypatch, capsys) -> None:
+    """2026-12-04 (0.3.53): --toc must emit 1-based section index and never induce double-quoted
+    --section "..." examples that trigger bash backtick/$ command substitution."""
+    sample_md = (
+        "---\n"
+        "title: Backtick Headings\n"
+        "status: stable\n"
+        "---\n\n"
+        "# 列表 `GET v1/items/list`（第 3、6 条）\n\n"
+        "Top section body " + ("x" * 200) + "\n\n"
+        "## 性能读数（Analytics `$web_vitals`，$8.99）\n\n"
+        "Metrics body.\n\n"
+        "## 用户反馈\"暂停已生效\"\n\n"
+        "Quotes body.\n"
+    )
+    doc_resp = {
+        "path": "features/demo.md",
+        "content": sample_md,
+        "metadata": {
+            "status": "stable",
+            "trust": "machine-confirmed",
+            "freshness": "fresh",
+            "verification_current": True,
+        },
+    }
+    monkeypatch.setattr(cli, "_api", lambda route, **kw: doc_resp)
+
+    # --toc TOON includes 1-based index column and shell-safe index help (no double-quoted heading)
+    assert cli.main(["cat", "features/demo.md", "--toc"]) == 0
+    toc_out = capsys.readouterr().out
+    assert "sections[3]{index,level,heading,chars}:" in toc_out
+    assert '  1,"H1","列表 `GET v1/items/list`（第 3、6 条）"' in toc_out
+    assert '  2,"H2","性能读数（Analytics `$web_vitals`，$8.99）"' in toc_out
+    assert '  3,"H2","用户反馈\\"暂停已生效\\""' in toc_out
+    assert '"ai-wiki cat features/demo.md --section 1"' in toc_out
+    assert '--section \\"' not in toc_out
+
+    # --toc JSON includes 1-based integer index on every section
+    assert cli.main(["cat", "features/demo.md", "--toc", "--json"]) == 0
+    toc_json = json.loads(capsys.readouterr().out)
+    assert [s["index"] for s in toc_json["sections"]] == [1, 2, 3]
+
+    # Preview truncation banner never teaches double-quoted --section "<heading>"
+    assert cli.main(["cat", "features/demo.md", "--max-chars", "80"]) == 0
+    trunc_out = capsys.readouterr().out
+    assert "truncated at 80 of" in trunc_out
+    assert '--section "' not in trunc_out
+    assert "--toc" in trunc_out and "--section" in trunc_out
+
+    # `cat --help` does not advertise double-quoted --section "..."
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["cat", "--help"])
+    assert exc.value.code == 0
+    help_out = capsys.readouterr().out
+    assert '--section "' not in help_out
+    assert "--section 2" in help_out or "--section 1" in help_out
+    assert "single quote" in help_out.lower()
+
+
+def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, capsys) -> None:
+    """2026-12-04 (0.3.53): --section supports 1-based N / #N index before text matching (failing
+    closed on out-of-range digits instead of substring-matching dates), plus backtick-stripped
+    and whitespace-collapsed fallback while keeping raw exact precedence."""
+    sample_md = (
+        "---\n"
+        "title: Complex Headings\n"
+        "status: stable\n"
+        "---\n\n"
+        "## Summary\n\n"
+        "Summary body.\n\n"
+        "## 诊断（api-server `50cdc258`、gateway-next `a794b4e6`）\n\n"
+        "Diag body.\n\n"
+        "## 列表 `GET v1/items/list`（第 3、6 条）\n\n"
+        "Decks body.\n\n"
+        "## 2026-12-01  生产上线（$8.99）\n\n"
+        "Prod body.\n\n"
+        "## 规则（`prd.json` 验收口径）\n\n"
+        "Rules body.\n"
+    )
+    doc_resp = {
+        "path": "features/complex.md",
+        "content": sample_md,
+        "metadata": {
+            "status": "stable",
+            "trust": "machine-confirmed",
+            "freshness": "fresh",
+            "verification_current": True,
+        },
+    }
+    monkeypatch.setattr(cli, "_api", lambda route, **kw: doc_resp)
+
+    # 1-based index: bare N, #N, whitespace-padded N, and index precedence over digit substrings
+    assert cli.main(["cat", "features/complex.md", "--section", "1"]) == 0
+    out1 = capsys.readouterr().out
+    assert "Summary body." in out1 and "Prod body." not in out1
+
+    assert cli.main(["cat", "features/complex.md", "--section", "5"]) == 0
+    out5 = capsys.readouterr().out
+    assert "Rules body." in out5 and "Diag body." not in out5
+
+    assert cli.main(["cat", "features/complex.md", "--section", "3"]) == 0
+    out3 = capsys.readouterr().out
+    assert "Decks body." in out3 and "Prod body." not in out3
+    assert "section=列表 `GET v1/items/list`（第 3、6 条）" in out3
+
+    assert cli.main(["cat", "features/complex.md", "--section", "#3", "--json"]) == 0
+    sec_json = json.loads(capsys.readouterr().out)
+    assert sec_json["index"] == 3
+    assert sec_json["section"] == "列表 `GET v1/items/list`（第 3、6 条）"
+    assert "other_matches" not in sec_json
+
+    assert cli.main(["cat", "features/complex.md", "--section", " 2 "]) == 0
+    assert "Diag body." in capsys.readouterr().out
+
+    # Out-of-range numeric selectors MUST fail closed (never accidentally match "2026-12-01")
+    for bad_idx in ("0", "#0", "6", "#99", "2026"):
+        assert cli.main(["cat", "features/complex.md", "--section", bad_idx]) == 1
+        err = capsys.readouterr().out
+        assert "not found" in err
+        assert "1: Summary" in err
+        assert "3: 列表 `GET v1/items/list`（第 3、6 条）" in err
+
+    # Normalized fallback: extra backticks, omitted backticks, collapsed spaces
+    assert cli.main([
+        "cat", "features/complex.md", "--section",
+        "诊断（api-server `50cdc258`、`gateway-next` `a794b4e6`）",
+    ]) == 0
+    assert "Diag body." in capsys.readouterr().out
+
+    assert cli.main(["cat", "features/complex.md", "--section", "规则（prd.json 验收口径）"]) == 0
+    assert "Rules body." in capsys.readouterr().out
+
+    assert cli.main(["cat", "features/complex.md", "--section", "2026-12-01 生产上线（$8.99）"]) == 0
+    assert "Prod body." in capsys.readouterr().out
+
+    assert cli.main(["cat", "features/complex.md", "--section", "列表 GET v1/items/list"]) == 0
+    assert "Decks body." in capsys.readouterr().out
+
+    # Backtick-only or whitespace-only query must NOT match via empty normalized substring
+    for emptyish in ("```", " `  ` ", "   "):
+        assert cli.main(["cat", "features/complex.md", "--section", emptyish]) == 1
+        assert "not found" in capsys.readouterr().out
+
+    # Bash-gutted heading (where shell stripped the code span completely) must stay an error
+    assert cli.main(["cat", "features/complex.md", "--section", "规则（ 验收口径）"]) == 1
+    assert "not found" in capsys.readouterr().out
+
+    # Raw exact match takes precedence over backtick-normalized match when both headings exist
+    dup_resp = {
+        "path": "features/dup.md",
+        "content": (
+            "## `foo`\n\nBacktick body.\n\n"
+            "## foo\n\nPlain body.\n\n"
+            "## `alpha` beta extra\n\nLong norm body.\n\n"
+            "## `alpha` beta\n\nExact norm body.\n"
+        ),
+        "metadata": doc_resp["metadata"],
+    }
+    monkeypatch.setattr(cli, "_api", lambda route, **kw: dup_resp)
+    assert cli.main(["cat", "features/dup.md", "--section", "foo"]) == 0
+    dup_out = capsys.readouterr().out
+    assert "Plain body." in dup_out and "Backtick body." not in dup_out
+
+    # Normalized exact match takes precedence over normalized substring match
+    assert cli.main(["cat", "features/dup.md", "--section", "alpha beta"]) == 0
+    norm_exact_out = capsys.readouterr().out
+    assert "Exact norm body." in norm_exact_out and "Long norm body." not in norm_exact_out
+
+    # Document with no markdown headings returns exit 1 cleanly for numeric index
+    no_hdr_resp = {"path": "features/plain.md", "content": "Just prose.\n", "metadata": doc_resp["metadata"]}
+    monkeypatch.setattr(cli, "_api", lambda route, **kw: no_hdr_resp)
+    assert cli.main(["cat", "features/plain.md", "--section", "1"]) == 1
+    assert "(no markdown headings)" in capsys.readouterr().out
