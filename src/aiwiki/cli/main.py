@@ -1044,7 +1044,7 @@ def main(argv=None) -> int:
     cat_size.add_argument("--toc", action="store_true",
                           help="print metadata and 1-based numbered heading outline with section sizes")
     cat_size.add_argument("--section", metavar="INDEX|HEADING",
-                          help="print one markdown section by 1-based --toc index (N or #N) or "
+                          help="print one markdown section by 1-based --toc index (N, or quoted '#N') or "
                                "case-insensitive heading substring (use single quotes if heading has backticks or $)")
     p_grep = sub.add_parser(
         "grep", help="regex search across concepts", command_path="ai-wiki grep",
@@ -1483,7 +1483,7 @@ def main(argv=None) -> int:
                 groups.append(table_lines("help", (
                     {
                         "command": f"ai-wiki cat {path} --section 1",
-                        "purpose": "read section #1 by --toc index (shell-safe; or single-quoted heading substring)",
+                        "purpose": "read section 1 by --toc index (shell-safe; or single-quoted heading substring)",
                     },
                     {"command": f"ai-wiki cat {path} --full", "purpose": "read the complete document"},
                 ), ("command", "purpose")))

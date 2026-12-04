@@ -433,6 +433,7 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
     reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
     read = _section(reader, "### 3. Read the concept, then trace one hop", "\n## Evidence gate")
     assert '--section "<hdr>"' not in read
+    assert "`#2`" not in read and "--section #" not in read
     assert "--section <index>" in read or "--section 1" in read
     assert "--section '<hdr>'" in read
     assert "backtick" in read.lower() and "$" in read

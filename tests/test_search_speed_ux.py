@@ -571,6 +571,7 @@ def test_cli_cat_toc_emits_1based_index_and_shell_safe_help(monkeypatch, capsys)
     assert '  2,"H2","性能读数（Analytics `$web_vitals`，$8.99）"' in toc_out
     assert '  3,"H2","用户反馈\\"暂停已生效\\""' in toc_out
     assert '"ai-wiki cat features/demo.md --section 1"' in toc_out
+    assert "read section 1 by --toc index" in toc_out
     assert '--section \\"' not in toc_out
 
     # --toc JSON includes 1-based integer index on every section
@@ -585,12 +586,14 @@ def test_cli_cat_toc_emits_1based_index_and_shell_safe_help(monkeypatch, capsys)
     assert '--section "' not in trunc_out
     assert "--toc" in trunc_out and "--section" in trunc_out
 
-    # `cat --help` does not advertise double-quoted --section "..."
+    # `cat --help` does not advertise double-quoted --section "..." or unquoted #N
     with pytest.raises(SystemExit) as exc:
         cli.main(["cat", "--help"])
     assert exc.value.code == 0
     help_out = capsys.readouterr().out
     assert '--section "' not in help_out
+    assert "or #N" not in help_out
+    assert "'#N'" in help_out
     assert "--section 2" in help_out or "--section 1" in help_out
     assert "single quote" in help_out.lower()
 
@@ -606,10 +609,10 @@ def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, cap
         "---\n\n"
         "## Summary\n\n"
         "Summary body.\n\n"
-        "## 诊断（api-server `50cdc258`、gateway-next `a794b4e6`）\n\n"
+        "## 诊断（api-server `11111111`、gateway-next `22222222`）\n\n"
         "Diag body.\n\n"
         "## 列表 `GET v1/items/list`（第 3、6 条）\n\n"
-        "Decks body.\n\n"
+        "Items body.\n\n"
         "## 2026-12-01  生产上线（$8.99）\n\n"
         "Prod body.\n\n"
         "## 规则（`prd.json` 验收口径）\n\n"
@@ -638,7 +641,7 @@ def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, cap
 
     assert cli.main(["cat", "features/complex.md", "--section", "3"]) == 0
     out3 = capsys.readouterr().out
-    assert "Decks body." in out3 and "Prod body." not in out3
+    assert "Items body." in out3 and "Prod body." not in out3
     assert "section=列表 `GET v1/items/list`（第 3、6 条）" in out3
 
     assert cli.main(["cat", "features/complex.md", "--section", "#3", "--json"]) == 0
@@ -661,7 +664,7 @@ def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, cap
     # Normalized fallback: extra backticks, omitted backticks, collapsed spaces
     assert cli.main([
         "cat", "features/complex.md", "--section",
-        "诊断（api-server `50cdc258`、`gateway-next` `a794b4e6`）",
+        "诊断（api-server `11111111`、`gateway-next` `22222222`）",
     ]) == 0
     assert "Diag body." in capsys.readouterr().out
 
@@ -672,7 +675,7 @@ def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, cap
     assert "Prod body." in capsys.readouterr().out
 
     assert cli.main(["cat", "features/complex.md", "--section", "列表 GET v1/items/list"]) == 0
-    assert "Decks body." in capsys.readouterr().out
+    assert "Items body." in capsys.readouterr().out
 
     # Backtick-only or whitespace-only query must NOT match via empty normalized substring
     for emptyish in ("```", " `  ` ", "   "):

@@ -106,7 +106,7 @@ ai-wiki links <dir>/<concept>.md                 # outbound + inbound relationsh
 Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing
 `<!-- ai-wiki: truncated … -->` notice; on that notice, rerun with `--full`. A preview folds the
 frontmatter's `sources:` list to one counted line; `--full` and `--json` keep it whole.
-With `--section`, prefer the 1-based `--toc` index (`--section 2` or `#2`) or single quotes
+With `--section`, prefer the 1-based `--toc` index (`--section 2`) or single quotes
 (`--section '...'`) — never double quotes when a heading contains backticks or `$`, which the
 shell executes or expands before `ai-wiki` sees it.
 Some runtimes keep only part of a long command output (Gemini's `run_command` keeps about 10 KB, its
