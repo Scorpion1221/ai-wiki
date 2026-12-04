@@ -765,21 +765,42 @@ def _parse_markdown_sections(content: str) -> list[dict]:
                 end = next_start
                 break
         text = "".join(lines[start:end])
-        sections.append({"level": level, "heading": title, "chars": len(text), "content": text})
+        sections.append({"index": pos + 1, "level": level, "heading": title, "chars": len(text), "content": text})
     return sections
 
 
+def _norm_section(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("`", "")).strip().lower()
+
+
 def _match_section(sections: list[dict], query: str) -> tuple[dict | None, list[str]]:
-    """Find best heading match (exact case-insensitive first, then substring)."""
-    needle = query.strip().lower()
-    if not needle:
+    """Find best heading match: 1-based --toc index (N or #N), then raw exact/substring,
+    then backtick-stripped and whitespace-collapsed exact/substring."""
+    raw = query.strip()
+    if not raw:
         return None, []
+    idx_match = re.fullmatch(r"#?([0-9]+)", raw)
+    if idx_match:
+        idx = int(idx_match.group(1))
+        if 1 <= idx <= len(sections):
+            return sections[idx - 1], []
+        return None, []
+    needle = raw.lower()
     exact = [s for s in sections if s["heading"].strip().lower() == needle]
     if exact:
         return exact[0], [s["heading"] for s in exact[1:]]
     sub = [s for s in sections if needle in s["heading"].strip().lower()]
     if sub:
         return sub[0], [s["heading"] for s in sub[1:]]
+    norm_needle = _norm_section(raw)
+    if not norm_needle:
+        return None, []
+    norm_exact = [s for s in sections if _norm_section(s["heading"]) == norm_needle]
+    if norm_exact:
+        return norm_exact[0], [s["heading"] for s in norm_exact[1:]]
+    norm_sub = [s for s in sections if norm_needle in _norm_section(s["heading"])]
+    if norm_sub:
+        return norm_sub[0], [s["heading"] for s in norm_sub[1:]]
     return None, []
 
 
@@ -1008,7 +1029,8 @@ def main(argv=None) -> int:
         command_path="ai-wiki cat",
         epilog=_examples("ai-wiki cat metrics/subscription-rate.md",
                          "ai-wiki cat metrics/subscription-rate.md --toc",
-                         'ai-wiki cat metrics/subscription-rate.md --section "SQL"',
+                         "ai-wiki cat metrics/subscription-rate.md --section 2",
+                         "ai-wiki cat metrics/subscription-rate.md --section 'SQL'",
                          "ai-wiki cat SCHEMA.md --full"), **common,
     )
     p_cat.set_defaults(cmd="cat")  # an alias dispatches as `cat`
@@ -1020,9 +1042,10 @@ def main(argv=None) -> int:
     cat_size.add_argument("--max-chars", type=_positive, default=_DEFAULT_CAT_CHARS,
                           help=f"preview size (default: {_DEFAULT_CAT_CHARS})")
     cat_size.add_argument("--toc", action="store_true",
-                          help="print metadata and markdown heading outline with section sizes")
-    cat_size.add_argument("--section", metavar="HEADING",
-                          help="print only the matching markdown section (case-insensitive substring match)")
+                          help="print metadata and 1-based numbered heading outline with section sizes")
+    cat_size.add_argument("--section", metavar="INDEX|HEADING",
+                          help="print one markdown section by 1-based --toc index (N, or quoted '#N') or "
+                               "case-insensitive heading substring (use single quotes if heading has backticks or $)")
     p_grep = sub.add_parser(
         "grep", help="regex search across concepts", command_path="ai-wiki grep",
         epilog=_examples("ai-wiki grep \"subscription.*rate\"", "ai-wiki grep \"metrics/x.md\" --fixed",
@@ -1430,13 +1453,19 @@ def main(argv=None) -> int:
         metadata = document.get("metadata")
         if a.toc:
             sections = _parse_markdown_sections(content)
-            toc_rows = [{"level": f"H{s['level']}", "heading": s["heading"], "chars": s["chars"]} for s in sections]
+            toc_rows = [
+                {"index": s["index"], "level": f"H{s['level']}", "heading": s["heading"], "chars": s["chars"]}
+                for s in sections
+            ]
             if a.json:
                 print(json.dumps({
                     "path": path,
                     "chars": len(content),
                     **({"metadata": metadata} if metadata is not None else {}),
-                    "sections": [{"level": s["level"], "heading": s["heading"], "chars": s["chars"]} for s in sections],
+                    "sections": [
+                        {"index": s["index"], "level": s["level"], "heading": s["heading"], "chars": s["chars"]}
+                        for s in sections
+                    ],
                 }, ensure_ascii=False, indent=2))
                 return 0
             doc_obj: dict[str, object] = {"path": path, "chars": len(content), "sections": len(sections)}
@@ -1450,12 +1479,11 @@ def main(argv=None) -> int:
                         doc_obj[key] = metadata[key]
             groups = [object_lines("document", doc_obj)]
             if toc_rows:
-                groups.append(table_lines("sections", toc_rows, ("level", "heading", "chars")))
-                sample = json.dumps(sections[0]["heading"], ensure_ascii=False)
+                groups.append(table_lines("sections", toc_rows, ("index", "level", "heading", "chars")))
                 groups.append(table_lines("help", (
                     {
-                        "command": f"ai-wiki cat {path} --section {sample}",
-                        "purpose": "read one section with OKF gate header",
+                        "command": f"ai-wiki cat {path} --section 1",
+                        "purpose": "read section 1 by --toc index (shell-safe; or single-quoted heading substring)",
                     },
                     {"command": f"ai-wiki cat {path} --full", "purpose": "read the complete document"},
                 ), ("command", "purpose")))
@@ -1465,13 +1493,17 @@ def main(argv=None) -> int:
             sections = _parse_markdown_sections(content)
             matched, others = _match_section(sections, a.section)
             if matched is None:
-                avail = ", ".join(s["heading"] for s in sections[:12]) or "(no markdown headings)"
+                avail = (
+                    ", ".join(f"{s['index']}: {s['heading']}" for s in sections[:12])
+                    or "(no markdown headings)"
+                )
                 _error(f"section {a.section!r} not found in {path}; available: {avail}",
                        kind="error", commands=[f"ai-wiki cat {path} --toc"])
                 return 1
             if a.json:
                 print(json.dumps({
                     "path": path,
+                    "index": matched["index"],
                     "section": matched["heading"],
                     "level": matched["level"],
                     "chars": matched["chars"],
@@ -1496,7 +1528,7 @@ def main(argv=None) -> int:
             preview = shown[:a.max_chars]
             print(preview, end="" if preview.endswith("\n") else "\n")
             print(f"\n<!-- ai-wiki: truncated at {a.max_chars} of {len(content)} chars; "
-                  f"run `ai-wiki cat {path} --full` (or `--toc` / `--section \"<heading>\"`) -->")
+                  f"run `ai-wiki cat {path} --full` (or `--toc` / `--section 1` / `--section '<heading>'`) -->")
     elif a.cmd == "grep":
         directory = _bundle_path(a.dir)
         hits = _api("/grep", bundle=bsel, q=a.pattern, dir=directory or None,
