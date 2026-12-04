@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.52 -->
+<!-- ai-wiki:version 0.3.53 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -95,8 +95,9 @@ is not `--limit`); a usage error (exit 2) lists the command's `valid_flags`: fix
 
 ```sh
 ai-wiki cat <dir>/<concept>.md                   # raw Markdown preview
-ai-wiki cat <dir>/<concept>.md --toc             # metadata + heading outline with section sizes
-ai-wiki cat <dir>/<concept>.md --section "<hdr>" # one section + OKF gate header (for large pages)
+ai-wiki cat <dir>/<concept>.md --toc             # metadata + 1-based heading outline with section sizes
+ai-wiki cat <dir>/<concept>.md --section <index> # one section by --toc index + OKF gate header (shell-safe)
+ai-wiki cat <dir>/<concept>.md --section '<hdr>' # or by single-quoted heading substring (for large pages)
 ai-wiki cat <dir>/<concept>.md --json            # content + derived OKF metadata for the gates
 ai-wiki cat <dir>/<concept>.md --full            # when the preview ends with a truncation notice
 ai-wiki links <dir>/<concept>.md                 # outbound + inbound relationships
@@ -105,6 +106,9 @@ ai-wiki links <dir>/<concept>.md                 # outbound + inbound relationsh
 Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing
 `<!-- ai-wiki: truncated … -->` notice; on that notice, rerun with `--full`. A preview folds the
 frontmatter's `sources:` list to one counted line; `--full` and `--json` keep it whole.
+With `--section`, prefer the 1-based `--toc` index (`--section 2`) or single quotes
+(`--section '...'`) — never double quotes when a heading contains backticks or `$`, which the
+shell executes or expands before `ai-wiki` sees it.
 Some runtimes keep only part of a long command output (Gemini's `run_command` keeps about 10 KB, its
 start and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command
 alone in its own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When

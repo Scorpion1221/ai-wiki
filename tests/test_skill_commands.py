@@ -424,3 +424,17 @@ def test_installed_auditor_skill_documents_hub_derived_concept_rule(tmp_path: Pa
     assert "不能替代冻结 `sources/`" in ev_bullet
 
 
+def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoting(tmp_path: Path) -> None:
+    """2026-12-04 (0.3.53): 14/31 Multica cat --section failures over 72h (including live /usr/bin/GET
+    execution) came from copying headings with inline backticks into double-quoted --section \"...\"."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    read = _section(reader, "### 3. Read the concept, then trace one hop", "\n## Evidence gate")
+    assert '--section "<hdr>"' not in read
+    assert "`#2`" not in read and "--section #" not in read
+    assert "--section <index>" in read or "--section 1" in read
+    assert "--section '<hdr>'" in read
+    assert "backtick" in read.lower() and "$" in read
+    assert "never double quotes" in read.lower() or "never use double quotes" in read.lower()
