@@ -637,3 +637,38 @@ def test_issue_delta_without_changes_keeps_cursor_and_fails_closed(multica: Fake
     assert failed.returncode == 2
     assert "503 Service Unavailable" in failed.stderr
     assert not output.exists()
+
+
+def test_issue_delta_exempts_ignore_description_edits_from_maintenance_metadata_exclusion(
+    multica: FakeMultica, tmp_path: Path,
+) -> None:
+    """2026-12-05 (0.3.54): opt-in `ai_wiki_ignore_description_edits` metadata marks description-only
+    refreshes as quiet in collect_issues without excluding the whole issue (comments/status stay live)."""
+    multica.save({
+        "runs": [],
+        "issues": [
+            issue("opt-true", "2026-09-10T00:00:00Z", "2026-09-21T00:00:00Z",
+                  metadata={"ai_wiki_ignore_description_edits": True}),
+            issue("opt-str", "2026-09-10T00:00:00Z", "2026-09-21T01:00:00Z",
+                  metadata={"ai_wiki_ignore_description_edits": "true"}),
+            issue("opt-false", "2026-09-10T00:00:00Z", "2026-09-21T02:00:00Z",
+                  metadata={"ai_wiki_ignore_description_edits": False}),
+            issue("mixed-maint", "2026-09-10T00:00:00Z", "2026-09-21T03:00:00Z",
+                  metadata={"ai_wiki_ignore_description_edits": True, "ai_wiki_recovery_receipt": "{}"}),
+        ],
+        "comments": {
+            "opt-true": [{"id": "c1", "author_type": "member", "content": "human note",
+                          "created_at": "2026-09-21T00:00:00Z"}],
+        },
+    })
+
+    result = script("issue_delta", "--autopilot", AUTOPILOT, "--since-updated-at", CURSOR["updated_at"],
+                    "--since-id", CURSOR["id"], "--cache-dir", str(tmp_path / "cache"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    delta = json.loads(result.stdout)
+    assert [row["id"] for row in delta["candidates"]] == ["opt-true", "opt-str", "opt-false"]
+    assert delta["counts"]["excluded_by_reason"] == {"maintenance_metadata": 1}
+    assert delta["excluded"] == [{"id": "mixed-maint", "identifier": "WAIO-mixed-maint",
+                                  "reason": "maintenance_metadata"}]
+    assert [row["id"] for row in delta["candidates"][0]["comments"]] == ["c1"]

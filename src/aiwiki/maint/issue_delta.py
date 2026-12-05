@@ -45,6 +45,9 @@ from .checkpoint import (
 )
 
 MAINTENANCE_METADATA_PREFIX = "ai_wiki_"
+# Opt-in collection behavior flags on normal work issues (not maintenance checkpoints/receipts).
+IGNORE_DESCRIPTION_EDITS_KEY = "ai_wiki_ignore_description_edits"
+BEHAVIOR_METADATA_KEYS = frozenset({IGNORE_DESCRIPTION_EDITS_KEY})
 MAX_PAGES = 1000
 
 
@@ -100,7 +103,10 @@ def exclusion(issue: dict[str, Any], *, current: str | None, run_issues: set[str
     if issue["id"] in explicit:
         return "explicit"
     metadata = issue.get("metadata")
-    if isinstance(metadata, dict) and any(str(key).startswith(MAINTENANCE_METADATA_PREFIX) for key in metadata):
+    if isinstance(metadata, dict) and any(
+        str(key).startswith(MAINTENANCE_METADATA_PREFIX) and str(key) not in BEHAVIOR_METADATA_KEYS
+        for key in metadata
+    ):
         return "maintenance_metadata"
     return None
 
