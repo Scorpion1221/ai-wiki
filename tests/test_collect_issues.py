@@ -476,3 +476,196 @@ def test_collect_requires_a_cursor(multica: Path, tmp_path: Path) -> None:
 
     assert result["status"] == "failed"
     assert result["error"] == "issues cursor {updated_at, id} is required"
+
+
+AUTO_BANNER = (
+    "> 本单由脚本自动维护（WAIO-800），每 2 小时更新一次。描述会被整体覆盖，请不要手改；讨论请写评论。\n\n"
+    "## Metrics\n\n| key | value |\n|---|---|\n| spend | $12.34 |"
+)
+
+
+def test_collect_suppresses_script_maintained_description_refreshes_and_initial_creation(
+    multica: Path, tmp_path: Path,
+) -> None:
+    """2026-12-05 (0.3.54): script-auto-maintained tracking cards (overwritten periodically by a
+    script, or carrying metadata.ai_wiki_ignore_description_edits=true) must be treated as quiet
+    on initial creation and automated description overwrites so they do not flood maintainer and
+    auditor triage queues, while advancing next_cursor normally."""
+    agent_edit = {**edit("2026-09-20T01:00:00Z", "description_updated"), "actor_type": "agent", "actor_id": ANALYST}
+    member_edit = {**edit("2026-09-20T02:00:00Z", "description_updated"), "actor_type": "member", "actor_id": MEMBER}
+    en_banner = (
+        "> This issue is auto-maintained by a script.\n"
+        "> Description is automatically overwritten every 2 hours; use comments for discussion.\n\n"
+        "## Snapshot\n\nspend: $5"
+    )
+    save(multica, {
+        "issues": [
+            # 1) Existing ZH banner card with periodic agent description_updated only -> quiet
+            issue(801, "2026-09-10T00:00:00Z", "2026-09-20T01:00:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST, assignee_type=None, assignee_id=None,
+                  description=AUTO_BANNER),
+            # 2) Brand-new ZH banner card (row["new"] == True, 0 comments, 0 edits) -> quiet
+            issue(802, "2026-09-20T01:05:00Z", "2026-09-20T01:05:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST, assignee_type=None, assignee_id=None,
+                  description=AUTO_BANNER),
+            # 3) EN auto-maintained banner with CRLF + leading blank line and agent edit -> quiet
+            issue(803, "2026-09-10T00:00:00Z", "2026-09-20T01:10:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST,
+                  description="\r\n" + en_banner.replace("\n", "\r\n")),
+            # 4) Explicit metadata flag (bool True) with script running as member token -> quiet
+            issue(804, "2026-09-10T00:00:00Z", "2026-09-20T02:00:00Z", status="in_progress",
+                  creator_type="member", creator_id=MEMBER, description="## Live metrics\n\nrow=1",
+                  metadata={"ai_wiki_ignore_description_edits": True}),
+            # 5) Explicit metadata flag (string "true") brand-new creation -> quiet
+            issue(805, "2026-09-20T02:05:00Z", "2026-09-20T02:05:00Z", status="in_progress",
+                  creator_type="member", creator_id=MEMBER, description="## Live metrics\n\nrow=2",
+                  metadata={"ai_wiki_ignore_description_edits": "true"}),
+            # 6) Explicit metadata flag False on an agent-created banner card -> overrides banner (keep)
+            issue(806, "2026-09-10T00:00:00Z", "2026-09-20T02:10:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST, description=AUTO_BANNER,
+                  metadata={"ai_wiki_ignore_description_edits": False}),
+            # 7) Explicit metadata flag "false" on an agent-created banner card -> overrides banner (keep)
+            issue(807, "2026-09-10T00:00:00Z", "2026-09-20T02:15:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST, description=AUTO_BANNER,
+                  metadata={"ai_wiki_ignore_description_edits": "false"}),
+            # 8) Latest settled issue is a quiet EN "overwritten by a script" card -> proves cursor advances past it
+            issue(808, "2026-09-10T00:00:00Z", "2026-09-20T02:20:00Z", status="in_progress",
+                  creator_type="agent", creator_id=ANALYST,
+                  description="> Description is overwritten by a script every hour.\n\n## Table"),
+        ],
+        "timelines": {
+            "issue-801": [agent_edit],
+            "issue-803": [agent_edit],
+            "issue-804": [member_edit],
+            "issue-806": [agent_edit],
+            "issue-807": [agent_edit],
+            "issue-808": [agent_edit],
+        },
+    })
+
+    result = run(tmp_path)
+
+    assert result["status"] == "ok" and result["error"] is None
+    assert [c["topic_key"] for c in result["candidates"]] == ["issue:WAIO-806", "issue:WAIO-807"]
+    assert result["counts"]["quiet"] == 6
+    assert result["counts"]["items"] == 2
+    assert result["counts"]["excluded"] == {}
+    assert result["next_cursor"] == {"updated_at": "2026-09-20T02:20:00Z", "id": "issue-808"}
+
+
+def test_collect_keeps_discussions_status_title_human_edits_and_non_banner_issues(
+    multica: Path, tmp_path: Path,
+) -> None:
+    """Comments, status changes, title changes, human edits on banner issues, member-created issues,
+    meta-issues quoting the banner phrase, recurring experiment dashboards without the banner, and
+    explicit `maint add-evidence` must all continue working without suppression."""
+    agent_edit = {**edit("2026-09-20T01:00:00Z", "description_updated"), "actor_type": "agent", "actor_id": ANALYST}
+    member_edit = {**edit("2026-09-20T01:00:00Z", "description_updated"), "actor_type": "member", "actor_id": MEMBER}
+    title_edit = {**edit("2026-09-20T01:00:00Z", "title_changed", **{"from": "old", "to": "new"}),
+                  "actor_type": "member", "actor_id": MEMBER}
+    save(multica, {
+        "issues": [
+            # Banner issue WITH member comment -> keep
+            issue(811, "2026-09-10T00:00:00Z", "2026-09-20T01:00:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=AUTO_BANNER),
+            # Banner issue WITH non-excluded agent comment -> keep
+            issue(812, "2026-09-10T00:00:00Z", "2026-09-20T01:01:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=AUTO_BANNER),
+            # Banner issue WITH status_changed -> keep
+            issue(813, "2026-09-10T00:00:00Z", "2026-09-20T01:02:00Z", status="done",
+                  creator_type="agent", creator_id=ANALYST, description=AUTO_BANNER),
+            # Banner issue WITH title_changed -> keep
+            issue(814, "2026-09-10T00:00:00Z", "2026-09-20T01:03:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=AUTO_BANNER),
+            # Banner issue WITH member-authored description_updated -> keep
+            issue(815, "2026-09-10T00:00:00Z", "2026-09-20T01:04:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=AUTO_BANNER),
+            # Metadata opt-in issue WITH member comment -> keep
+            issue(816, "2026-09-10T00:00:00Z", "2026-09-20T01:05:00Z", creator_type="member", creator_id=MEMBER,
+                  description="auto metrics", metadata={"ai_wiki_ignore_description_edits": True}),
+            # Metadata opt-in issue WITH status_changed -> keep
+            issue(817, "2026-09-10T00:00:00Z", "2026-09-20T01:06:00Z", status="done",
+                  creator_type="member", creator_id=MEMBER, description="auto metrics",
+                  metadata={"ai_wiki_ignore_description_edits": True}),
+            # Member-created issue containing banner text (no metadata) -> keep
+            issue(818, "2026-09-10T00:00:00Z", "2026-09-20T01:07:00Z", creator_type="member", creator_id=MEMBER,
+                  description=AUTO_BANNER),
+            # Agent-created bug report quoting the full banner verbatim in a second paragraph -> keep
+            issue(819, "2026-09-10T00:00:00Z", "2026-09-20T01:08:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=(
+                      "## User request\n   \n"
+                      "> 本单由脚本自动维护（WAIO-800），每 2 小时更新一次。描述会被整体覆盖，请不要手改。"
+                  )),
+            # Agent-created issue quoting the phrase mid-sentence on line 1 -> keep
+            issue(820, "2026-09-10T00:00:00Z", "2026-09-20T01:09:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="排查为什么「本单由脚本自动维护」和「描述会被整体覆盖」被跳过"),
+            # Agent-created recurring dashboard card without overwrite banner -> keep
+            issue(821, "2026-09-10T00:00:00Z", "2026-09-20T01:10:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=(
+                      "母单 WAIO-700：固定读数卡，每天 10:00 前更新到前一天 24:00。"
+                      "有问题直接在本卡评论里问。"
+                  )),
+            # Metadata opt-in issue WITH title_changed -> keep
+            issue(822, "2026-09-10T00:00:00Z", "2026-09-20T01:11:00Z", creator_type="member", creator_id=MEMBER,
+                  description="auto metrics", metadata={"ai_wiki_ignore_description_edits": True}),
+            # Agent-created issue with None description -> keep (no crash)
+            issue(823, "2026-09-10T00:00:00Z", "2026-09-20T01:12:00Z", creator_type="agent", creator_id=ANALYST,
+                  description=None),
+            # Ordinary EN bug report mentioning "description is overwritten" without automation qualifier -> keep
+            issue(824, "2026-09-10T00:00:00Z", "2026-09-20T01:13:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="Bug in editor sync. The description is overwritten when two tabs save."),
+            # ATX headings containing punctuation before banner phrases -> keep
+            issue(825, "2026-09-10T00:00:00Z", "2026-09-20T01:14:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="## 1. This issue is auto-maintained by a script"),
+            issue(826, "2026-09-10T00:00:00Z", "2026-09-20T01:15:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="# Alert! 本单由脚本自动维护触发刷屏"),
+            # Heading or plain intro immediately followed by quoted banner without blank line -> keep
+            issue(827, "2026-09-10T00:00:00Z", "2026-09-20T01:16:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="## User request\n> 本单由脚本自动维护（WAIO-800），描述会被整体覆盖。"),
+            issue(828, "2026-09-10T00:00:00Z", "2026-09-20T01:17:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="Observed banner:\n> 本单由脚本自动维护（WAIO-800），描述会被整体覆盖。"),
+            # Fenced code block quoting the banner -> keep
+            issue(829, "2026-09-10T00:00:00Z", "2026-09-20T01:18:00Z", creator_type="agent", creator_id=ANALYST,
+                  description="```markdown\n> 本单由脚本自动维护（WAIO-800），描述会被整体覆盖。\n```"),
+        ],
+        "comments": {
+            "issue-811": [comment("c-811", "2026-09-20T01:00:00Z", "Decision: pause this item.")],
+            "issue-812": [comment("c-812", "2026-09-20T01:01:00Z", "Anomaly found in readout.", author=ANALYST)],
+            "issue-816": [comment("c-816", "2026-09-20T01:05:00Z", "Confirmed root cause.")],
+        },
+        "timelines": {
+            "issue-811": [agent_edit],
+            "issue-812": [agent_edit],
+            "issue-813": [agent_edit, status_change("2026-09-20T01:02:00Z", "in_progress", "done")],
+            "issue-814": [agent_edit, title_edit],
+            "issue-815": [member_edit],
+            "issue-816": [agent_edit],
+            "issue-817": [agent_edit, status_change("2026-09-20T01:06:00Z", "in_progress", "done")],
+            "issue-818": [agent_edit],
+            "issue-819": [agent_edit],
+            "issue-820": [agent_edit],
+            "issue-821": [agent_edit],
+            "issue-822": [agent_edit, title_edit],
+            "issue-823": [agent_edit],
+            "issue-824": [agent_edit],
+            "issue-825": [agent_edit],
+            "issue-826": [agent_edit],
+            "issue-827": [agent_edit],
+            "issue-828": [agent_edit],
+            "issue-829": [agent_edit],
+        },
+    })
+
+    result = run(tmp_path)
+
+    assert result["status"] == "ok" and result["error"] is None
+    assert [c["topic_key"] for c in result["candidates"]] == [f"issue:WAIO-{n}" for n in range(811, 830)]
+    assert result["counts"]["quiet"] == 0
+
+    # Explicit `maint add-evidence` must still work on both banner and metadata opt-in issues.
+    for ident in ("WAIO-811", "WAIO-816"):
+        ev = collect_issues.issue_evidence(
+            ident, None, autopilot=AUTOPILOT, exclude_agents=[MAINTAINER, AUDITOR],
+            cache_dir=tmp_path / f"add-{ident}",
+        )
+        assert ev["origin"]["identifier"] == ident
