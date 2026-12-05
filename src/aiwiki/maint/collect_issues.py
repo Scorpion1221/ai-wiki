@@ -39,11 +39,15 @@ DECISION = re.compile(r"(?i)\bdecisions?\b|\bdecided\b|决定|决策|拍板|定�
 # periodically overwritten by a script (e.g. periodic automated metrics/tracking sub-issues).
 # Sentence/line anchors prevent false matches when another issue merely quotes these phrases.
 SCRIPT_MAINTAINED_HEADER_CHARS = 500
+_ATX_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t]|$)")
+_CODE_FENCE = re.compile(r"^[ \t]{0,3}(?:`{3,}|~{3,})")
 SCRIPT_MAINTAINED_DESCRIPTION = re.compile(
     r"(?:^|[。；;！!\n]\s*)(?:本单|此单|该单|本\s*issue|此\s*issue)[^\n]{0,80}脚本自动维护"
     r"|(?:^|[.;!\n]\s*)this\s+issue[^\n]{0,80}(?:auto(?:matically)?[- ]?maintained|maintained)\s+by\s+(?:a\s+)?script"
     r"|(?:^|[。；;！!\n]\s*)描述会被(?:整体|自动)覆盖"
-    r"|(?:^|[.;!\n]\s*)(?:the\s+)?description\s+is\s+(?:automatically\s+)?overwritten",
+    r"|(?:^|[.;!\n]\s*)(?:the\s+)?description\s+is\s+"
+    r"(?:(?:automatically|periodically)\s+overwritten"
+    r"|overwritten\s+(?:automatically|periodically|by\s+(?:a\s+)?script))",
     re.I,
 )
 
@@ -206,14 +210,33 @@ def cached_issues(cache_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def _opening_paragraph(description: Any) -> str:
-    """First non-empty paragraph (bounded) with leading blockquote/emphasis markers stripped."""
+    """First non-empty paragraph (bounded) with leading blockquote/emphasis markers stripped.
+
+    Stops at CommonMark block boundaries: ATX headings, fenced code blocks, and a blockquote
+    opening after a non-blockquote intro line without a blank line.
+    """
     if not isinstance(description, str):
         return ""
-    text = description.replace("\r\n", "\n").replace("\r", "\n").lstrip(" \t\n")
+    text = re.sub(r"^(?:[ \t]*\n)+", "", description.replace("\r\n", "\n").replace("\r", "\n"))
     if not text:
         return ""
-    para = re.split(r"\n[ \t]*\n", text, maxsplit=1)[0][:SCRIPT_MAINTAINED_HEADER_CHARS]
-    return "\n".join(line.lstrip(" \t>*_") for line in para.splitlines())
+    raw_lines = re.split(r"\n[ \t]*\n", text, maxsplit=1)[0][:SCRIPT_MAINTAINED_HEADER_CHARS].splitlines()
+    if not raw_lines:
+        return ""
+    quoted = bool(re.match(r"^[ \t]{0,3}>", raw_lines[0]))
+    kept: list[str] = []
+    for line in raw_lines:
+        if _ATX_HEADING.match(line) or _CODE_FENCE.match(line):
+            break
+        is_quote = bool(re.match(r"^[ \t]{0,3}>", line))
+        if not quoted and is_quote:
+            break
+        if quoted and is_quote:
+            inner = line.lstrip(" \t>")
+            if _ATX_HEADING.match(inner) or _CODE_FENCE.match(inner):
+                break
+        kept.append(line.lstrip(" \t>*_" if quoted else " \t*_"))
+    return "\n".join(kept)
 
 
 def ignore_description_edits_mode(issue: dict[str, Any]) -> str | None:
@@ -222,17 +245,20 @@ def ignore_description_edits_mode(issue: dict[str, Any]) -> str | None:
     - ``"metadata"``: explicit opt-in via ``metadata.ai_wiki_ignore_description_edits``
       (bool ``True`` or case-insensitive ``"true"``). Suppresses initial creation and any
       description-only edit regardless of actor type; comments, status changes, and title
-      changes still collect.
+      changes still collect. Explicit ``False`` / ``"false"`` opts out and overrides the
+      opening-paragraph banner heuristic.
     - ``"banner"``: ``creator_type == "agent"`` and the opening paragraph declares script
       auto-maintenance / automatic full-description overwrite. Suppresses initial creation and
       non-member description-only edits; comments, status/title changes, and member edits still
       collect.
     """
     metadata = issue.get("metadata")
-    if isinstance(metadata, dict):
+    if isinstance(metadata, dict) and issue_delta.IGNORE_DESCRIPTION_EDITS_KEY in metadata:
         flag = metadata.get(issue_delta.IGNORE_DESCRIPTION_EDITS_KEY)
         if flag is True or (isinstance(flag, str) and flag.strip().lower() == "true"):
             return "metadata"
+        if flag is False or (isinstance(flag, str) and flag.strip().lower() == "false"):
+            return None
     if issue.get("creator_type") == "agent" and SCRIPT_MAINTAINED_DESCRIPTION.search(
         _opening_paragraph(issue.get("description"))
     ):
