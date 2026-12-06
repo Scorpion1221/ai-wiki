@@ -21,8 +21,8 @@ evidence (`propose --upload`) or reach the human-reviewed trust tier. The mainta
 ## 1. Rules the server enforces
 
 - **One maintainer and one auditor at a time per bundle.** `maint begin` takes the bundle's
-  maintainer lease and the auditor's `review begin` its auditor lease (3 h, renewed by every
-  call of the run). Another run of the same role gets 409 naming the holder and exits `4`; it
+  maintainer lease and the auditor's `review begin` its auditor lease (45 min idle TTL, renewed by every
+  call of the run; configurable via `AIWIKI_LEASE_TTL_S`). Another run of the same role gets 409 naming the holder and exits `4`; it
   never waits or retries. Two agents of one role on one bundle therefore take turns: give them
   schedules that do not overlap.
 - **The auditor is never the generator.** A `process:` principal may not hold both `curate`

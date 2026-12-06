@@ -111,8 +111,16 @@ def _save(state_dir: Path, state: dict) -> None:
     maint._write(_folder(state_dir, state["run"]) / "review.json", state)
 
 
-def _backlog(bundle: str) -> dict:
-    return maint._call("GET", "/audit/backlog", bundle=bundle, params={"limit": 1000})[1]
+def _touch_review(state_dir: Path, run: str) -> None:
+    """Refresh ``review.json`` mtime so ``ai-wiki update`` and workspace pruning see live activity."""
+    path = _folder(state_dir, run) / "review.json"
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            os.utime(path, None)
+
+
+def _backlog(bundle: str, *, run: str | None = None) -> dict:
+    return maint._call("GET", "/audit/backlog", bundle=bundle, run=run, params={"limit": 1000})[1]
 
 
 def begin(bundle: str, *, run: str, state_dir: Path, max_reviews: int, workspace_dir: Path | None,
@@ -219,7 +227,7 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
         workspace.pull(root, state["bundle"])  # the version the writer judges
         entry = _chosen(root, path)
     else:
-        found = _backlog(state["bundle"])
+        found = _backlog(state["bundle"], run=state["run"])
         # A correction is another run's to review, from its reviewable_at (design §5.4 A4); the
         # writer judges by its own clock, so this only saves a review it would refuse.
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -227,6 +235,7 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
                       and row.get("corrected_run") != state["run"] and (row.get("reviewable_at") or "") <= now),
                      None)
         if entry is None:
+            _touch_review(state_dir, state["run"])
             return EMPTY, {"stopped": "backlog_empty", "pending": len(state["pending"]),
                            "next": f"ai-wiki -b {state['bundle']} review submit" if state["pending"] else
                            f"ai-wiki -b {state['bundle']} review end --run {state['run']}"}
@@ -847,6 +856,7 @@ def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tu
             rows.append({"source": rel, "part": part.get("ref"), "status": status, "detail": detail})
     index_path = _folder(state_dir, state["run"]) / _RELATED_INDEX
     related = _related(root, document, frozen, cited, index_path=index_path)
+    _touch_review(state_dir, state["run"])
     return OK, {"path": path, "evidence": rows, "related": related}
 
 
@@ -957,10 +967,10 @@ def _triage(state: dict, max_items: int = TRIAGE_MAX) -> dict:
     return record
 
 
-def _triage_backlog(bundle: str, limit: int = 1000) -> dict | None:
+def _triage_backlog(bundle: str, limit: int = 1000, *, run: str | None = None) -> dict | None:
     """The writer's triage backlog; None from a writer without the route (older than 0.3.6)."""
     try:
-        return maint._call("GET", "/audit/backlog/triage", bundle=bundle, params={"limit": limit})[1]
+        return maint._call("GET", "/audit/backlog/triage", bundle=bundle, run=run, params={"limit": limit})[1]
     except MaintError as exc:
         if exc.status != 404:
             raise
@@ -1004,7 +1014,7 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     while True:
         seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
         # Oldest first: the first entry this run has not seen is among the first len(seen) + 1.
-        found = _triage_backlog(state["bundle"], min(len(seen) + 1, 1000)) or {}
+        found = _triage_backlog(state["bundle"], min(len(seen) + 1, 1000), run=state["run"]) or {}
         entry = next((row for row in found.get("items") or [] if row["item"] not in seen), None)
         if entry is None:
             _save(state_dir, state)

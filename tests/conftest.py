@@ -9,6 +9,7 @@ def _no_ambient_credentials(monkeypatch):
     monkeypatch.delenv("AIWIKI_TOKEN", raising=False)
     monkeypatch.delenv("AIWIKI_PRINCIPALS", raising=False)
     monkeypatch.delenv("AIWIKI_VIZ_MIN_INTERVAL_S", raising=False)  # the tests pin the default hour
+    monkeypatch.delenv("AIWIKI_LEASE_TTL_S", raising=False)  # tests pin the 45m default lease TTL
 
 
 @pytest.fixture(autouse=True)

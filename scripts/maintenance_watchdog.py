@@ -60,7 +60,10 @@ DEFAULT_CHECKPOINT_KEY = "ai_wiki_incremental_checkpoint_v4"
 STUCK_ISSUE_STATUSES = ("todo", "in_progress")
 # The writer's run lease (service/maint_state.py): live until min(expires_at, renewed_at + TTL),
 # and a renewal stamped further ahead than the clock skew is forged.
-LEASE_TTL = timedelta(hours=3)
+DEFAULT_LEASE_TTL = timedelta(minutes=45)
+LEASE_TTL = DEFAULT_LEASE_TTL
+MIN_LEASE_TTL_S = 600
+MAX_LEASE_TTL_S = 86400
 LEASE_CLOCK_SKEW = timedelta(minutes=5)
 MAINT_ROLES = ("maintainer", "auditor")
 STATUS_TIMEOUT_S = 120  # GET /maint/status, direct to the writer (no Cloudflare 100 s limit)
@@ -139,13 +142,27 @@ def read_json(path: Path) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def lease_ttl() -> timedelta:
+    """Idle TTL for writer run leases ($AIWIKI_LEASE_TTL_S in 600..86400 s, else LEASE_TTL)."""
+    raw = os.environ.get("AIWIKI_LEASE_TTL_S", "").strip()
+    if not raw:
+        return LEASE_TTL
+    try:
+        seconds = int(raw)
+    except ValueError:
+        return LEASE_TTL
+    if not MIN_LEASE_TTL_S <= seconds <= MAX_LEASE_TTL_S:
+        return LEASE_TTL
+    return timedelta(seconds=seconds)
+
+
 def lease_until(lease: dict | None, now: datetime) -> datetime | None:
     """When a writer run lease lapses; None for no lease, a malformed one or a forged renewal."""
     if not lease:
         return None
     expires, renewed = parse_ts(lease.get("expires_at")), parse_ts(lease.get("renewed_at"))
     if expires and renewed and renewed <= now + LEASE_CLOCK_SKEW:
-        return min(expires, renewed + LEASE_TTL)
+        return min(expires, renewed + lease_ttl())
     return None
 
 
@@ -604,8 +621,8 @@ def check_maint(bundle: Path, args: argparse.Namespace, now: datetime) -> tuple[
         if until is None:
             continue  # no lease, or one the writer would not honour either
         # One condition for as long as the file names this run: `maint end` deletes it and the
-        # next `maint begin` rewrites it. A dead run's lease stays live up to 3h after its last
-        # renewal, so its lapse alone must not read as a recovery.
+        # next `maint begin` rewrites it. A dead run's lease stays live up to the lease TTL
+        # (45 m default) after its last renewal, so its lapse alone must not read as a recovery.
         run, held = lease.get("run"), age_h(now, acquired or parse_ts(lease.get("renewed_at")))
         if held > args.stuck_hours:
             state = (f"有效至 {iso(until)}，最后续期 {iso(parse_ts(lease.get('renewed_at')))}" if now < until

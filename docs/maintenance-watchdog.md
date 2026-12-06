@@ -283,7 +283,8 @@ been reassigned away from the agent. On 2026-09-23 a run made 6 calls and finish
   `{"repos": {"value": <the edited repos cursor value>}}`.
 - **`maint_lease_stuck`**: the run named in the key acquired the lease more than `--stuck-hours`
   ago and has not run `maint end`. While the lease is live, the message shows when it expires
-  and when it was last renewed. A lease stays live for up to 3 hours after the run's last
+  and when it was last renewed. A lease stays live for up to 45 minutes (the default idle TTL,
+  configurable via `AIWIKI_LEASE_TTL_S`) after the run's last
   renewal, even if the run is dead, so check that run's issue. Once the lease has lapsed, the
   next `maint begin` takes it over and returns the run's item to `ready`, which clears the
   alert. It is one key for the whole time, so the lapse alone never sends a recovery card.

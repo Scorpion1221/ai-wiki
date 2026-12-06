@@ -39,7 +39,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -49,7 +49,10 @@ from ..runtime.changeset import NON_EVIDENCE
 from ..runtime.failure import CLASSES, redact
 from . import ingest as I
 
-LEASE_TTL = timedelta(hours=3)
+DEFAULT_LEASE_TTL = timedelta(minutes=45)
+LEASE_TTL = DEFAULT_LEASE_TTL
+MIN_LEASE_TTL_S = 600   # strictly above CLOCK_SKEW (5 min)
+MAX_LEASE_TTL_S = 86400  # 24 h safety cap
 CLOCK_SKEW = timedelta(minutes=5)  # a lease renewed further in the future than this is forged
 ROLES = {"maintainer": "curate", "auditor": "audit"}  # lease role -> scope it requires
 CURSORS = ("repos", "issues")
@@ -358,12 +361,26 @@ def _spec(raw: object) -> tuple[dict, list[tuple[dict, bytes]]]:
 
 # --- leases --------------------------------------------------------------------------
 
+def lease_ttl() -> timedelta:
+    """Idle TTL for a run lease: $AIWIKI_LEASE_TTL_S (600..86400 s) when set, else LEASE_TTL (45 m)."""
+    raw = os.environ.get("AIWIKI_LEASE_TTL_S", "").strip()
+    if not raw:
+        return LEASE_TTL
+    try:
+        seconds = int(raw)
+    except ValueError:
+        return LEASE_TTL
+    if not MIN_LEASE_TTL_S <= seconds <= MAX_LEASE_TTL_S:
+        return LEASE_TTL
+    return timedelta(seconds=seconds)
+
+
 def _active(lease: dict | None, now: datetime) -> bool:
     """Live until min(expires_at, renewed_at + TTL), so no lease file outlasts one TTL."""
     if not lease:
         return False
     expires, renewed = _parse(lease.get("expires_at")), _parse(lease.get("renewed_at"))
-    return bool(expires and renewed and renewed <= now + CLOCK_SKEW and now < min(expires, renewed + LEASE_TTL))
+    return bool(expires and renewed and renewed <= now + CLOCK_SKEW and now < min(expires, renewed + lease_ttl()))
 
 
 def _holder(lease: dict) -> dict:
@@ -371,7 +388,7 @@ def _holder(lease: dict) -> dict:
 
 
 def _renew(bundle: Path, role: str, lease: dict, now: datetime) -> dict:
-    lease.update(role=role, renewed_at=_iso(now), expires_at=_iso(now + LEASE_TTL))
+    lease.update(role=role, renewed_at=_iso(now), expires_at=_iso(now + lease_ttl()))
     _write_json(_lease_path(bundle, role), lease)
     return lease
 
@@ -384,18 +401,22 @@ def _hold(bundle: Path, role: str, principal: str, run: str | None, now: datetim
     return _renew(bundle, role, lease, now)
 
 
-def _touch(bundle: Path, principal: str, run: str | None, now: datetime) -> None:
-    """Any write call carrying X-AIWiki-Run renews the live leases that run holds."""
-    for role in ROLES if run else ():
+def _touch(bundle: Path, principal: str, run: str | None, now: datetime,
+           roles: Iterable[str] = ROLES) -> None:
+    """Any write (or auditor backlog read) carrying X-AIWiki-Run renews live leases that run holds."""
+    for role in roles if run else ():
+        if role not in ROLES:
+            continue
         lease = _read_json(_lease_path(bundle, role))
         if _active(lease, now) and (lease.get("holder"), lease.get("run")) == (principal, run):
             _renew(bundle, role, lease, now)
 
 
-def renew(bundle: Path, *, principal: str, run: str | None) -> None:
-    """Renew the live leases (principal, run) holds; every write call with X-AIWiki-Run does this."""
+def renew(bundle: Path, *, principal: str, run: str | None, role: str | None = None) -> None:
+    """Renew the live leases (principal, run) holds; ``role`` limits renewal to one role."""
+    roles: Iterable[str] = (role,) if role is not None else ROLES
     with _LOCK:
-        _touch(bundle, principal, run, _now())
+        _touch(bundle, principal, run, _now(), roles=roles)
 
 
 def require_lease(bundle: Path, role: str, *, principal: str, run: str | None) -> dict:
