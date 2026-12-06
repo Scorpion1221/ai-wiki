@@ -128,9 +128,7 @@ def test_audit_backlog_and_triage_renew_only_holding_auditor_lease(tmp_path: Pat
     read_tok = "tok-read-hb-1"
     maint_tok = "tok-maint-hb-1"
     owner_tok = "tok-owner-hb-1"
-    monkeypatch.setenv("AIWIKI_TOKEN", read_tok)
-    from aiwiki.service import app as svc_app
-    from aiwiki.service import auth
+    legacy_tok = "tok-legacy-hb-1"
 
     monkeypatch.delenv("AIWIKI_LEASE_TTL_S", raising=False)
     bundle = tmp_path / "kb"
@@ -144,6 +142,14 @@ def test_audit_backlog_and_triage_renew_only_holding_auditor_lease(tmp_path: Pat
     subprocess.run(["git", "add", "."], cwd=bundle, check=True, env=env)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=bundle, check=True, env=env)
 
+    # Set AIWIKI_BUNDLE + AIWIKI_TOKEN (and clear AIWIKI_BUNDLES) before first import of app.py
+    # so this test passes standalone without relying on earlier test modules importing app.
+    monkeypatch.delenv("AIWIKI_BUNDLES", raising=False)
+    monkeypatch.setenv("AIWIKI_BUNDLE", str(bundle))
+    monkeypatch.setenv("AIWIKI_TOKEN", read_tok)
+    from aiwiki.service import app as svc_app
+    from aiwiki.service import auth
+
     principals = [
         auth.Principal(id=P_AUDIT, token_sha256=auth.token_sha256(aud_tok), scopes=frozenset({"read", "audit"})),
         auth.Principal(id="member:reader-1", token_sha256=auth.token_sha256(read_tok), scopes=frozenset({"read"})),
@@ -151,6 +157,10 @@ def test_audit_backlog_and_triage_renew_only_holding_auditor_lease(tmp_path: Pat
         auth.Principal(
             id="human:owner", token_sha256=auth.token_sha256(owner_tok),
             scopes=frozenset({"read", "curate", "audit"}),
+        ),
+        auth.Principal(
+            id=auth.LEGACY_ID, token_sha256=auth.token_sha256(legacy_tok),
+            scopes=auth.SCOPES,
         ),
     ]
     monkeypatch.setattr(svc_app, "AUTH", auth.Registry(principals))
@@ -176,7 +186,8 @@ def test_audit_backlog_and_triage_renew_only_holding_auditor_lease(tmp_path: Pat
     M.acquire_lease(bundle, "auditor", principal=P_AUDIT, run="AUD-1")
     M.acquire_lease(bundle, "maintainer", principal=P_MAINT, run="AUD-1")
 
-    # Advance 30m: missing header, wrong run, or non-audit principal must NOT renew auditor lease.
+    # Advance 30m: missing header, wrong run, read-only, curate-only, or actorless legacy token
+    # must NOT renew auditor or maintainer leases.
     clock[0] = t0 + timedelta(minutes=30)
     assert client.get("/audit/backlog", params={"bundle": "kb"},
                       headers={"Authorization": f"Bearer {aud_tok}"}).status_code == 200
@@ -184,7 +195,27 @@ def test_audit_backlog_and_triage_renew_only_holding_auditor_lease(tmp_path: Pat
                       headers={"Authorization": f"Bearer {aud_tok}", "X-AIWiki-Run": "AUD-OTHER"}).status_code == 200
     assert client.get("/audit/backlog", params={"bundle": "kb"},
                       headers={"Authorization": f"Bearer {read_tok}", "X-AIWiki-Run": "AUD-1"}).status_code == 200
+    assert client.get("/audit/backlog", params={"bundle": "kb"},
+                      headers={"Authorization": f"Bearer {maint_tok}", "X-AIWiki-Run": "AUD-1"}).status_code == 200
+    assert client.get("/audit/backlog/triage", params={"bundle": "kb"},
+                      headers={"Authorization": f"Bearer {maint_tok}", "X-AIWiki-Run": "AUD-1"}).status_code == 200
+    assert client.get("/audit/backlog", params={"bundle": "kb"},
+                      headers={"Authorization": f"Bearer {legacy_tok}", "X-AIWiki-Run": "AUD-1"}).status_code == 200
     assert M.active_lease(bundle, "auditor")["renewed_at"] == M._iso(t0)
+    assert M.active_lease(bundle, "maintainer")["renewed_at"] == M._iso(t0)
+
+    # Even if an actorless legacy token somehow had an auditor lease file on disk,
+    # _resolve_and_renew_auditor refuses to renew it because principal.actor is None.
+    M.release_lease(bundle, "auditor", principal=P_AUDIT, run="AUD-1")
+    M.acquire_lease(bundle, "auditor", principal=auth.LEGACY_ID, run="LEG-1")
+    clock[0] = t0 + timedelta(minutes=40)
+    assert client.get("/audit/backlog", params={"bundle": "kb"},
+                      headers={"Authorization": f"Bearer {legacy_tok}", "X-AIWiki-Run": "LEG-1"}).status_code == 200
+    assert M.active_lease(bundle, "auditor")["renewed_at"] == M._iso(t0 + timedelta(minutes=30))
+    M.release_lease(bundle, "auditor", principal=auth.LEGACY_ID, run="LEG-1")
+    clock[0] = t0
+    M.acquire_lease(bundle, "auditor", principal=P_AUDIT, run="AUD-1")
+    clock[0] = t0 + timedelta(minutes=30)
 
     # Matching auditor principal + X-AIWiki-Run renews ONLY the auditor lease (not maintainer).
     assert client.get("/audit/backlog", params={"bundle": "kb"},
@@ -247,15 +278,18 @@ def test_review_cli_sends_run_header_on_backlog_reads_and_touches_review_json(tm
         raise AssertionError(f"unexpected call: {method} {route}")
 
     monkeypatch.setattr(maint, "_call", fake_call)
+    rec = folder / "review.json"
+    old = time.time() - 2400
+    os.utime(rec, (old, old))
     code1, _ = review.next_concept(state_dir, "kb")
+    assert code1 == review.EMPTY
+    assert time.time() - rec.stat().st_mtime < 10  # refreshed even on EMPTY after renewing server lease
     code2, _ = review.triage_next(state_dir, "kb")
-    assert (code1, code2) == (review.EMPTY, review.EMPTY)
+    assert code2 == review.EMPTY
     assert ("GET", "/audit/backlog", run_id) in calls
     assert ("GET", "/audit/backlog/triage", run_id) in calls
 
-    # Backdate review.json and verify `review evidence` refreshes its mtime.
-    rec = folder / "review.json"
-    old = time.time() - 2400
+    # Backdate review.json again and verify `review evidence` refreshes its mtime.
     os.utime(rec, (old, old))
     assert rec.stat().st_mtime == pytest.approx(old, abs=2)
     cfg = tmp_path / "maint.json"

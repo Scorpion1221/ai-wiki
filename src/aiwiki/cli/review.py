@@ -235,6 +235,7 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
                       and row.get("corrected_run") != state["run"] and (row.get("reviewable_at") or "") <= now),
                      None)
         if entry is None:
+            _touch_review(state_dir, state["run"])
             return EMPTY, {"stopped": "backlog_empty", "pending": len(state["pending"]),
                            "next": f"ai-wiki -b {state['bundle']} review submit" if state["pending"] else
                            f"ai-wiki -b {state['bundle']} review end --run {state['run']}"}

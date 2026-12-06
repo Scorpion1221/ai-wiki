@@ -1620,6 +1620,18 @@ def maint_status(bundle: str | None = None, authorization: str | None = Header(d
     return status
 
 
+def _resolve_and_renew_auditor(bundle: str | None, principal: auth.Principal, run: str | None) -> Path:
+    """Resolve ``bundle`` and, when an auditor actor carries ``X-AIWiki-Run``, renew its live
+    auditor lease inside the short lifecycle lock so a concurrent bundle deletion never races
+    with ``.okf/maint`` writes; the slower backlog scan itself stays outside the lock."""
+    if run and "audit" in principal.scopes and principal.actor:
+        with worker.serialized_lifecycle():  # a bundle being deleted never regains .okf/maint
+            _name, path = _resolve(bundle, principal)
+            M.renew(path, principal=principal.id, run=run, role="auditor")
+        return path
+    return _resolve(bundle, principal)[1]
+
+
 @app.get("/audit/backlog")
 def audit_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | None = None,
                   x_aiwiki_run: str | None = Header(default=None),
@@ -1637,9 +1649,7 @@ def audit_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | N
     _enabled("audit")
     if not CURATE_ON:  # the review receipts live on the writer
         raise HTTPException(status_code=403, detail="/audit/backlog requires the writer (AIWIKI_CURATE enabled)")
-    _name, path = _resolve(bundle, principal)
-    if x_aiwiki_run and "audit" in principal.scopes:
-        M.renew(path, principal=principal.id, run=x_aiwiki_run, role="auditor")
+    path = _resolve_and_renew_auditor(bundle, principal, x_aiwiki_run)
     with tempfile.TemporaryDirectory(prefix="aiwiki-backlog-") as scratch:
         tree = Path(scratch) / "bundle"
         try:
@@ -1673,11 +1683,9 @@ def audit_triage_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: 
     if not CURATE_ON:  # the items and receipts live on the writer
         raise HTTPException(status_code=403, detail="/audit/backlog/triage requires the writer (AIWIKI_CURATE "
                                                     "enabled)")
-    # A read of item and receipt files, each written atomically: outside the lifecycle lock that
-    # ingest and changeset commits take, as /audit/backlog is.
-    _name, path = _resolve(bundle, principal)
-    if x_aiwiki_run and "audit" in principal.scopes:
-        M.renew(path, principal=principal.id, run=x_aiwiki_run, role="auditor")
+    # The triage scan itself reads atomic item/receipt files outside the lifecycle lock (only the
+    # optional auditor lease heartbeat takes the brief lifecycle lock, as /audit/backlog does).
+    path = _resolve_and_renew_auditor(bundle, principal, x_aiwiki_run)
     return triage.backlog(path, epoch=TRIAGE_EPOCH, limit=limit)
 
 
