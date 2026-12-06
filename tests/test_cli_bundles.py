@@ -295,7 +295,8 @@ def test_usage_errors_are_structured_on_stdout(capsys) -> None:
     assert 'kind: "usage"' in captured.out
     assert "unrecognized arguments: --stat" in captured.out
     assert '"ai-wiki search --help"' in captured.out
-    assert 'valid_flags[3]: "--fields","--json","--top-k"' in captured.out  # --limit/--top hidden, --help implied
+    # --limit/--top hidden, --help implied
+    assert 'valid_flags[6]: "--fields","--full","--json","--max-bytes","--offset","--top-k"' in captured.out
 
 
 @pytest.mark.parametrize(("argv", "flag", "help_command", "valid"), [
@@ -341,7 +342,7 @@ def test_search_top_hidden_alias(monkeypatch, capsys, tmp_path) -> None:
     assert json.loads(capsys.readouterr().out)["shown"] == 1
     assert cli.main(["search", "q"]) == 0
     capsys.readouterr()
-    assert [kw["top_k"] for route, kw in calls if route == "/search"] == [5, 7, 10]
+    assert [kw["top_k"] for route, kw in calls if route == "/search"] == [5, 7, 8]
 
     # Enforces _top_k bounds before hitting the server
     calls.clear()
@@ -399,7 +400,11 @@ def test_grep_top_k_hidden_alias(monkeypatch, capsys, tmp_path) -> None:
         cli.main(["grep", "hit", "--stat"])
     out = capsys.readouterr().out
     assert exc.value.code == 2
-    assert 'valid_flags[6]: "--fixed","--ignore-case","--json","--limit","--line-number","--recursive"' in out
+    expected_flags = (
+        'valid_flags[9]: "--fixed","--full","--ignore-case","--json",'
+        '"--limit","--line-number","--max-bytes","--offset","--recursive"'
+    )
+    assert expected_flags in out
     assert '"--top-k"' not in out
 
 
@@ -444,7 +449,7 @@ def test_fields_pick_columns_in_the_order_given_and_carry_into_the_more_hint(mon
     assert cli.main(["search", "x", "--fields", "score, path,score"]) == 0
     out = capsys.readouterr().out
     assert 'results[1]{score,path}:\n  2.5,"x.md"' in out
-    assert '"ai-wiki search \\"x\\" --top-k 3 --fields score,path"' in out
+    assert '"ai-wiki search \\"x\\" --offset 1 --fields score,path"' in out
 
 
 def test_empty_results_state_the_zero(monkeypatch, capsys) -> None:
@@ -537,10 +542,10 @@ def test_cat_json_and_read_tables_surface_okf_metadata(monkeypatch, capsys) -> N
     assert cli.main(["search", "x"]) == 0
     search_out = capsys.readouterr().out
     assert (
-        "verification_current,generated_at,verified_at,stale_on,basis,retrieval,coverage,terms,context}"
+        "verification_current,stale_on,retrieval,terms,context}"
         in search_out
     )
-    assert '"2026-08-13T10:00:00Z","2026-08-13T11:00:00Z","2026-11-11","default","lexical",1.0,"x"' in search_out
+    assert '"2026-11-11","lexical","x",""' in search_out
     assert cli.main(["search", "x", "--fields", "all"]) == 0
     search_out = capsys.readouterr().out
     assert "verification_current,generated_at,verified_at,current_verified_at,stale_on,basis,score" in search_out
@@ -614,7 +619,7 @@ def test_grep_limit_reports_total_and_escape_hatch(monkeypatch, capsys) -> None:
     out = capsys.readouterr().out
     assert "shown: 2" in out and "total: 3" in out and "truncated: true" in out
     assert "hits[2]{path,line,text}:" in out
-    assert '"ai-wiki grep \\"hit\\" --limit 0"' in out
+    assert '"ai-wiki grep \\"hit\\" --offset 2 --limit 2"' in out
 
 
 def test_ingest_title_rejects_multiple_inputs_before_api(monkeypatch, capsys) -> None:
