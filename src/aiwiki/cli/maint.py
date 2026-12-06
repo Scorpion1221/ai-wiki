@@ -209,7 +209,7 @@ def prune_workspaces(state_dir: Path, folder: str, keep: int | None = None) -> d
     day. A run a ``current-*.json`` pointer names, or one any file of which changed within the lease
     TTL, is never touched; its records (run.json, report, proposals) always stay.
     """
-    from aiwiki.service.maint_state import LEASE_TTL
+    from aiwiki.service.maint_state import lease_ttl
 
     if keep is None:
         raw = os.environ.get("AIWIKI_KEEP_WORKSPACES", "").strip()
@@ -219,7 +219,7 @@ def prune_workspaces(state_dir: Path, folder: str, keep: int | None = None) -> d
         return {"removed": 0, "freed_mb": 0}
     live = {_slug(str(current["run"])) for path in root.glob("current-*.json")
             if isinstance(current := _read(path) or {}, dict) and isinstance(current.get("run"), str)}
-    now, done = time.time(), []
+    now, ttl_s, done = time.time(), lease_ttl().total_seconds(), []
     for run in root.iterdir():
         ws = run / "ws"
         if run.name in live or not ws.is_dir() or ws.is_symlink():
@@ -228,7 +228,7 @@ def prune_workspaces(state_dir: Path, folder: str, keep: int | None = None) -> d
             touched = max(path.stat().st_mtime for path in run.iterdir())
         except (OSError, ValueError):
             continue
-        if now - touched >= LEASE_TTL.total_seconds():
+        if now - touched >= ttl_s:
             done.append((touched, run.name, ws))
     done.sort(reverse=True)
     removed, freed = 0, 0
@@ -272,6 +272,14 @@ def load_run(state_dir: Path, run: str | None = None, bundle: str | None = None)
 
 def _save_run(state_dir: Path, state: dict) -> None:
     _write(run_dir(state_dir, state["run"]) / "run.json", state)
+
+
+def _touch_run(state_dir: Path, run: str) -> None:
+    """Refresh ``run.json`` mtime so ``ai-wiki update`` and workspace pruning see live activity."""
+    path = run_dir(state_dir, run) / "run.json"
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            os.utime(path, None)
 
 
 def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
@@ -616,6 +624,8 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         if item["id"] not in state["taken"]:
             state["taken"].append(item["id"])
             _save_run(state_dir, state)
+        else:
+            _touch_run(state_dir, state["run"])
         resolution = _read_link(state, item)
         if resolution is None:
             break
@@ -710,6 +720,7 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
         if not _resolved(item, state["run"], body):
             raise
     resolution = item.get("resolution") or {}
+    _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if _held(state["bundle"], state["run"]) else _reset(state)
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
@@ -872,6 +883,7 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str, co
                          "source:sources/<file>", USAGE)
     _call("POST", f"/maint/items/{quote(item_id, safe='')}/files", bundle=state["bundle"], run=state["run"],
           body={"name": file["name"], "origin": file["origin"], "content_b64": base64.b64encode(file["data"]).decode()})
+    _touch_run(state_dir, state["run"])
     root = Path(state["workspace"])
     workspace._item_evidence(root, state["bundle"], item_id)
     result = {"item": item_id, "file": file["name"], "bytes": file["bytes"], "sha256": file["sha256"],

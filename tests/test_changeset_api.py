@@ -377,7 +377,7 @@ def test_work_items_need_the_run_that_holds_the_lease(gate) -> None:
     gate.assert_untouched(head)
     assert gate.jobs() == []
     # A changeset of the run renews its lease.
-    later = M._now() + timedelta(hours=2)
+    later = M._now() + timedelta(minutes=30)
     gate.monkeypatch.setattr(M, "_now", lambda: later)
     assert gate.post(gate.item_request(item_id), run="WAIO-1").status_code == 201
     assert M.active_lease(gate.writer, "maintainer")["expires_at"] == M._iso(later + M.LEASE_TTL)

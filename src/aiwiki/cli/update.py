@@ -70,9 +70,9 @@ def _live(state_dirs: list[Path]) -> list[dict]:
     when its lease would have expired. A legacy ``maintain`` counts while it holds ``runner.lock``.
     """
     from aiwiki.cli import maint
-    from aiwiki.service.maint_state import LEASE_TTL
+    from aiwiki.service.maint_state import lease_ttl
 
-    now, rows = time.time(), []
+    now, ttl_s, rows = time.time(), lease_ttl().total_seconds(), []
     for state_dir in state_dirs:
         for kind, folder, record in (("maint", "runs", "run.json"), ("review", "reviews", "review.json")):
             for pointer in sorted((state_dir / folder).glob("current-*.json")):
@@ -82,7 +82,7 @@ def _live(state_dirs: list[Path]) -> list[dict]:
                     run_dir = state_dir / folder / maint._slug(current["run"])
                     touched += [run_dir / record, run_dir / "proposals.jsonl"]
                 age = now - max(_mtime(path) for path in touched)
-                if age < LEASE_TTL.total_seconds():
+                if age < ttl_s:
                     rows.append({"kind": kind, "bundle": current.get("bundle"), "run": current.get("run"),
                                  "age_minutes": max(int(age // 60), 0)})
         if _held(state_dir / "runner.lock"):

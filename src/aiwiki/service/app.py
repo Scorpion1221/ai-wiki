@@ -1495,7 +1495,8 @@ def _frozen_sources(path: Path, files: object) -> None:
 @app.post("/maint/lease/{role}")
 def maint_lease_acquire(role: str, bundle: str | None = None, x_aiwiki_run: str | None = Header(default=None),
                         authorization: str | None = Header(default=None)):
-    """Take the role's run-level lease (TTL 3h); another live run gets 409 {holder, run, expires_at}.
+    """Take the role's run-level lease (idle TTL 45m, $AIWIKI_LEASE_TTL_S); another live run gets
+    409 {holder, run, expires_at}.
 
     A new maintainer run also queues the attention items due; ``attention`` counts them.
     """
@@ -1621,6 +1622,7 @@ def maint_status(bundle: str | None = None, authorization: str | None = Header(d
 
 @app.get("/audit/backlog")
 def audit_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | None = None,
+                  x_aiwiki_run: str | None = Header(default=None),
                   authorization: str | None = Header(default=None)):
     """The concepts due for an external review (design §5.3), derived from the published revision.
 
@@ -1636,6 +1638,8 @@ def audit_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | N
     if not CURATE_ON:  # the review receipts live on the writer
         raise HTTPException(status_code=403, detail="/audit/backlog requires the writer (AIWIKI_CURATE enabled)")
     _name, path = _resolve(bundle, principal)
+    if x_aiwiki_run and "audit" in principal.scopes:
+        M.renew(path, principal=principal.id, run=x_aiwiki_run, role="auditor")
     with tempfile.TemporaryDirectory(prefix="aiwiki-backlog-") as scratch:
         tree = Path(scratch) / "bundle"
         try:
@@ -1658,6 +1662,7 @@ def audit_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | N
 
 @app.get("/audit/backlog/triage")
 def audit_triage_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: str | None = None,
+                         x_aiwiki_run: str | None = Header(default=None),
                          authorization: str | None = Header(default=None)):
     """The skipped and duplicate items due for a triage review, the oldest decision first; nothing
     while AIWIKI_TRIAGE_EPOCH is unset. Each names its item, topic_key, origin, brief, status,
@@ -1671,6 +1676,8 @@ def audit_triage_backlog(limit: int = Query(default=20, ge=1, le=1000), bundle: 
     # A read of item and receipt files, each written atomically: outside the lifecycle lock that
     # ingest and changeset commits take, as /audit/backlog is.
     _name, path = _resolve(bundle, principal)
+    if x_aiwiki_run and "audit" in principal.scopes:
+        M.renew(path, principal=principal.id, run=x_aiwiki_run, role="auditor")
     return triage.backlog(path, epoch=TRIAGE_EPOCH, limit=limit)
 
 

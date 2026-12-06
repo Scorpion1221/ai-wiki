@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.54 -->
+<!-- ai-wiki:version 0.3.55 -->
 
 # AI Wiki Auditor
 
@@ -67,7 +67,7 @@ Then `ai-wiki -b "$bundle" doctor --role auditor`: exit `0`, continue. Exit `4` 
 ai-wiki -b "$bundle" review begin --run "$run" --max "$max" --triage-max "$triage_max" --json
 ```
 
-It reruns doctor, takes the auditor lease (3 h, one auditor run at a time), pulls the published
+It reruns doctor, takes the auditor lease (45 min idle TTL, renewed by every writer call of the run; one auditor run at a time), pulls the published
 bundle into `$WS` and prints the backlog sizes (`triage` too). Exit `4`: `failed` names `doctor`,
 `update_running` (an install held the CLI past 900 s; no lease was taken), `state_unwritable` (this
 shell cannot write `~/.ai-wiki`; no lease was taken), `lease` (`holder` shows who holds it) or
@@ -75,7 +75,7 @@ shell cannot write `~/.ai-wiki`; no lease was taken), `lease` (`holder` shows wh
 
 ## 3. The review loop
 
-Read `$WS/SCHEMA.md` once. Then repeat.
+Read `$WS/SCHEMA.md` once. Then repeat. **Never emit a plain-text progress summary without a tool call while the review or triage loop is still running**: an assistant message with no tool call ends the Multica run immediately, skipping `review end` and leaving the lease held. Keep invoking tools until `review next` and `review triage next` stop and §4 `review end` + issue comment/status complete.
 
 ### 3.1 Take
 

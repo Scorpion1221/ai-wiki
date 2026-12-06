@@ -127,9 +127,9 @@ def test_expired_lease_returns_its_items_to_ready(bundle, clock):
         _begin(bundle, "WAIO-2")
     assert held.value.status == 409 and held.value.code == "lease_held"
     assert {k: held.value.extra[k] for k in ("holder", "run")} == {"holder": P, "run": "WAIO-1"}
-    assert held.value.extra["expires_at"] == "2026-10-16T23:00:00Z"
+    assert held.value.extra["expires_at"] == "2026-10-16T20:45:00Z"
 
-    clock.now += timedelta(hours=3, seconds=1)
+    clock.now += timedelta(minutes=45, seconds=1)
     with pytest.raises(M.MaintError) as expired:
         _next(bundle, "WAIO-1")
     assert expired.value.code == "lease_required"
@@ -140,13 +140,13 @@ def test_expired_lease_returns_its_items_to_ready(bundle, clock):
     assert item["status"] == "ready" and item["current_run"] is None
     assert item["attempts"]["started"] == 1 and item["attempts"]["counted"] == 0
     assert item["attempts"]["history"][-1] | {"detail": ""} == {
-        "run": "WAIO-1", "class": "interrupted", "detail": "", "at": "2026-10-16T23:00:01Z", "build": "build-1"}
+        "run": "WAIO-1", "class": "interrupted", "detail": "", "at": "2026-10-16T20:45:01Z", "build": "build-1"}
 
     assert _next(bundle, "WAIO-2")["attempts"]["started"] == 2
     # Every write call carrying the run renews its lease, so a long run keeps it.
-    clock.now += timedelta(hours=2)
+    clock.now += timedelta(minutes=30)
     M.enqueue(bundle, [_item("repo:x#z")], principal=P, run="WAIO-2")
-    clock.now += timedelta(hours=2)
+    clock.now += timedelta(minutes=30)
     assert M.require_lease(bundle, "maintainer", principal=P, run="WAIO-2")["run"] == "WAIO-2"
     released = M.release_lease(bundle, "maintainer", principal=P, run="WAIO-2")
     assert released == {"released": True, "interrupted": [a["id"]]}
