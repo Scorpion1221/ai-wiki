@@ -29,6 +29,7 @@ import os
 import posixpath
 import random
 import re
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -38,9 +39,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Container, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from aiwiki.cli.toon import emit, emit_error, object_lines, table_lines
+from aiwiki.cli.toon import emit, emit_error, object_lines, scalar, table_lines
 from aiwiki.version import VERSION
 
 CONFIG = Path(os.environ.get("AIWIKI_CONFIG", str(Path.home() / ".ai-wiki" / "config.json")))
@@ -53,8 +54,14 @@ _VERSION_FLAGS = {"-v", "-V", "--version"}
 # Commands that never talk to a bundle. Agents told "every ai-wiki command carries -b <bundle>" also send it here
 # (`ai-wiki -b kb --version`, `ai-wiki update --check -b kb`; ~2-6 usage errors a day, 2026-11-06): it is dropped.
 _BUNDLELESS = {"update", "skill"}
+_DEFAULT_MAX_BYTES = 7500
+_DEFAULT_CAT_BYTES = 7500
 _DEFAULT_CAT_CHARS = 8000
-_DEFAULT_GREP_LIMIT = 100
+_DEFAULT_SEARCH_TOP_K = 8
+_DEFAULT_GREP_LIMIT = 20
+_DEFAULT_GREP_SNIPPET_CHARS = 160
+_DEFAULT_LS_LIMIT = 30
+_DEFAULT_LINKS_LIMIT = 20
 _TOP_K_MAX = 1000  # the server's top_k limit (service app.py: le=1000)
 # A read (GET) is retried through a restarting server: these statuses (Cloudflare, in front of the
 # production server, answers 520-524, or 530 for a tunnel, while its origin restarts), a timeout, a TLS
@@ -78,6 +85,7 @@ _COMMAND_HABITS = {
     "help": "--help", "status": "health", "whoami": "config show",
 }
 _STATE_DIR = Path("~/.ai-wiki/state")  # expanded when used, so help and tests never pin a home
+_CACHE_DIR = Path("~/.ai-wiki/cache")  # expanded when used for `cat --save` file handoff
 _JSON_ERRORS = False  # set per command line: under --json an error is one JSON object, not TOON
 # TOON search/ls rows: every column a command can show, in display order, and the default subset: what the
 # Skill's evidence gate reads (status, trust, freshness, current verification and its dates) plus, for search,
@@ -85,8 +93,8 @@ _JSON_ERRORS = False  # set per command line: under --json an error is one JSON 
 _SEARCH_FIELDS = ("path", "title", "status", "trust", "freshness", "verification_current", "generated_at",
                   "verified_at", "current_verified_at", "stale_on", "basis", "score", "retrieval", "phrase",
                   "coverage", "fields", "terms", "context")
-_SEARCH_DEFAULT = ("path", "title", "status", "trust", "freshness", "verification_current", "generated_at",
-                   "verified_at", "stale_on", "basis", "retrieval", "coverage", "terms", "context")
+_SEARCH_DEFAULT = ("path", "title", "status", "trust", "freshness", "verification_current", "stale_on",
+                   "retrieval", "terms", "context")
 _LS_FIELDS = ("path", "status", "trust", "freshness", "verification_current", "generated_at", "verified_at",
               "current_verified_at", "stale_on", "basis", "summary")
 _LS_DEFAULT = ("path", "status", "trust", "freshness", "verification_current", "generated_at", "verified_at",
@@ -152,6 +160,60 @@ class _AxiParser(argparse.ArgumentParser):
                     commands.insert(0, f"ai-wiki {meant}")
                 elif meant != "--help":
                     commands.insert(0, f"ai-wiki {meant.split()[0]} --help")
+        if owner.command_path == "ai-wiki cat" and message.startswith("unrecognized arguments:"):
+            raw_args = list(getattr(self, "raw_args", ()))
+            cat_paths: list[str] = []
+            bundle_arg: str | None = None
+            seen_verb = False
+            bad_flag = False
+            i = 0
+            while i < len(raw_args):
+                tok = raw_args[i]
+                if not seen_verb:
+                    if tok == "--":
+                        if i + 1 < len(raw_args) and raw_args[i + 1] in ("cat", *_CAT_ALIASES):
+                            seen_verb = True
+                            cat_paths.extend(raw_args[i + 2:])
+                        break
+                    if tok in ("-b", "--bundle"):
+                        if i + 1 < len(raw_args):
+                            bundle_arg = raw_args[i + 1]
+                        i += 2
+                        continue
+                    if tok.startswith("--bundle="):
+                        bundle_arg = tok.split("=", 1)[1]
+                        i += 1
+                        continue
+                    if tok.startswith("-"):
+                        i += 1
+                        continue
+                    if tok in ("cat", *_CAT_ALIASES):
+                        seen_verb = True
+                    i += 1
+                    continue
+                if tok == "--":
+                    cat_paths.extend(raw_args[i + 1:])
+                    break
+                if tok.startswith("-") and tok != "-":
+                    opt_name = tok.split("=", 1)[0]
+                    opt = owner._option_string_actions.get(opt_name)
+                    if opt is None:
+                        bad_flag = True
+                        break
+                    if opt.nargs != 0 and "=" not in tok:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                cat_paths.append(tok)
+                i += 1
+            if not bad_flag and len(cat_paths) >= 2:
+                prefix = f"ai-wiki -b {shlex.quote(bundle_arg)} cat" if bundle_arg else "ai-wiki cat"
+                message = (
+                    "cat takes one path per command "
+                    "(run each in its own tool call to avoid runtime output truncation)"
+                )
+                commands = [f"{prefix} {shlex.quote(p)}" for p in cat_paths] + ["ai-wiki cat --help"]
         _error(
             message,
             kind="usage",
@@ -605,13 +667,13 @@ def _ls_summary(item: dict) -> str:
     return f"{prefix} — {detail}" if detail else prefix
 
 
-def _search_context(result: dict, max_chars: int = 140) -> str:
+def _search_context(result: dict, max_chars: int = 100) -> str:
     """Compact relevance context for TOON search rows: snippet/description plus hub or supersession cue."""
     snippet = " ".join(str(result.get("snippet") or "").split())
     desc = " ".join(str(result.get("description") or "").split())
     body = snippet or desc
-    if snippet and desc and len(snippet) < 60:
-        body = f"{desc[:70]} — {snippet}"
+    if snippet and desc and len(snippet) < 48:
+        body = f"{desc[:55]} — {snippet}"
     tags: list[str] = []
     sup = result.get("superseded_by")
     if isinstance(sup, str) and sup.strip():
@@ -622,7 +684,7 @@ def _search_context(result: dict, max_chars: int = 140) -> str:
     suffix = (" " + " ".join(tags)) if tags else ""
     if not body:
         return suffix.strip()
-    budget = max(40, max_chars - len(suffix))
+    budget = max(32, max_chars - len(suffix))
     if len(body) > budget:
         body = body[:budget - 1].rstrip() + "…"
     return f"{body}{suffix}"
@@ -732,9 +794,212 @@ def _fold_sources(content: str, path: str) -> str:
     return "".join(lines[:start]) + folded + "".join(lines[end:])
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _utf8_prefix_len(text: str, max_bytes: int) -> int:
+    if not text:
+        return 0
+    if max_bytes <= 0:
+        return 1
+    prefix = text[:max_bytes].encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    return len(prefix) if prefix else 1
+
+
+def _resolve_max_bytes(cli_val: int | None, default: int = _DEFAULT_MAX_BYTES) -> int:
+    if cli_val is not None:
+        return cli_val
+    raw = os.environ.get("AIWIKI_MAX_BYTES", "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        _fail(f"AIWIKI_MAX_BYTES must be an integer >= 0 (got {raw!r})", code=2)
+    if parsed < 0:
+        _fail(f"AIWIKI_MAX_BYTES must be >= 0 (got {raw!r})", code=2)
+    return parsed
+
+
+def _chunk_body_budget(max_bytes: int) -> int:
+    """Reserve room for compact gate banner + remaining TOC / next-chunk help footer."""
+    if max_bytes <= 0:
+        return 0
+    if max_bytes < 450:
+        return max(1, max_bytes - (max_bytes // 4))
+    reserve = min(1500, max(350, max_bytes // 5))
+    return max(1, min(max_bytes, max_bytes - reserve))
+
+
+def _chunk_text(text: str, max_bytes: int) -> list[str]:
+    """Losslessly partition ``text`` into UTF-8 byte-bounded chunks along heading/paragraph/line boundaries.
+
+    Invariant: ``"".join(_chunk_text(text, max_bytes)) == text`` for every input.
+    """
+    if not text or max_bytes <= 0 or _utf8_len(text) <= max_bytes:
+        return [text]
+    lines = text.splitlines(keepends=True)
+    meta: list[tuple[str, int, bool, bool]] = []
+    fence: str | None = None
+    for line in lines:
+        raw = line.rstrip("\r\n")
+        stripped = raw.lstrip()
+        is_heading = False
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+        elif fence is None and re.match(r"^#{1,6}\s+\S", raw):
+            is_heading = True
+        meta.append((line, _utf8_len(line), is_heading, not raw.strip()))
+
+    chunks: list[str] = []
+    i = 0
+    n = len(meta)
+    min_bytes = int(max_bytes * 0.45)
+    while i < n:
+        if meta[i][1] > max_bytes:
+            rem = meta[i][0]
+            while rem:
+                if _utf8_len(rem) <= max_bytes:
+                    chunks.append(rem)
+                    break
+                cut = _utf8_prefix_len(rem, max_bytes)
+                chunks.append(rem[:cut])
+                rem = rem[cut:]
+            i += 1
+            continue
+        acc = 0
+        j = i
+        while j < n and acc + meta[j][1] <= max_bytes:
+            acc += meta[j][1]
+            j += 1
+        if j == n:
+            chunks.append("".join(m[0] for m in meta[i:j]))
+            break
+        best = j
+        running = acc
+        found_heading = False
+        for k in range(j, i, -1):
+            if k < n and meta[k][2] and running >= min_bytes:
+                best = k
+                found_heading = True
+                break
+            running -= meta[k - 1][1]
+        if not found_heading:
+            running = acc
+            for k in range(j, i, -1):
+                if meta[k - 1][3] and running >= min_bytes:
+                    best = k
+                    break
+                running -= meta[k - 1][1]
+        chunks.append("".join(m[0] for m in meta[i:best]))
+        i = best
+    return chunks
+
+
+def _trim_grep_line(text: str, pattern: str, fixed: bool, max_chars: int = _DEFAULT_GREP_SNIPPET_CHARS) -> str:
+    """Keep a match-centered window of a long grep hit line so one wide table row cannot blow the byte budget."""
+    clean = " ".join(text.splitlines())
+    if len(clean) <= max_chars:
+        return clean
+    start = 0
+    end = 0
+    if fixed:
+        idx = clean.lower().find(pattern.lower())
+        if idx >= 0:
+            start, end = idx, idx + len(pattern)
+    else:
+        try:
+            m = re.search(pattern, clean, re.IGNORECASE)
+        except re.error:
+            m = None
+        if m is not None:
+            start, end = m.start(), m.end()
+    match_len = max(1, end - start)
+    pad = max(16, (max_chars - match_len) // 2)
+    win_start = max(0, start - pad)
+    win_end = min(len(clean), win_start + max_chars)
+    if win_end - win_start < max_chars:
+        win_start = max(0, win_end - max_chars)
+    prefix = "…" if win_start > 0 else ""
+    suffix = "…" if win_end < len(clean) else ""
+    return f"{prefix}{clean[win_start:win_end].strip()}{suffix}"
+
+
+def _budget_table_rows(rows: Sequence[dict], fields: Sequence[str], name: str,
+                       max_bytes: int, reserve_bytes: int = 0, *,
+                       allow_empty: bool = False) -> tuple[list[dict], bool]:
+    """Keep as many complete TOON table rows as fit inside ``max_bytes - reserve_bytes``.
+
+    When ``allow_empty`` is False (default), keeps at least 1 row if non-empty; when True,
+    drops all rows if even the first row would exceed ``max_bytes``.
+    """
+    data = list(rows)
+    if not data or max_bytes <= 0:
+        return data, False
+    header = f"{name}[{len(data)}]{{{','.join(fields)}}}:\n"
+    used = _utf8_len(header) + reserve_bytes
+    kept: list[dict] = []
+    for row in data:
+        line = "  " + ",".join(scalar(row.get(f)) for f in fields) + "\n"
+        line_b = _utf8_len(line)
+        if (kept or allow_empty) and used + line_b > max_bytes:
+            return kept, True
+        kept.append(row)
+        used += line_b
+    return kept, False
+
+
+def _save_concept_file(content: str, path: str, bundle: str | None, out_path: str | None) -> Path:
+    """Atomically write complete raw concept content to disk for file-tool reading."""
+    if out_path:
+        dest = Path(out_path).expanduser().resolve()
+    else:
+        pure = PurePosixPath(path)
+        if (
+            pure.is_absolute()
+            or not pure.parts
+            or any(part in ("..", ".", "") or "\\" in part for part in pure.parts)
+        ):
+            _fail(f"cannot cache unsafe concept path: {path!r}", code=2)
+        bname = re.sub(r"[^A-Za-z0-9._-]+", "_", (bundle or "default").strip()) or "default"
+        if bname in (".", ".."):
+            bname = "default"
+        cache_root = (_CACHE_DIR.expanduser() / bname).resolve()
+        dest = (cache_root / Path(*pure.parts)).resolve()
+        if not dest.is_relative_to(cache_root) or dest == cache_root:
+            _fail(f"cannot cache unsafe concept path: {path!r}", code=2)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(dest)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _fail(
+            f"cannot write {dest}: {exc.strerror or exc}",
+            help_command=f"ai-wiki cat {shlex.quote(path)} --out /tmp/concept.md",
+            code=1,
+        )
+    return dest
+
+
 def _parse_markdown_sections(content: str) -> list[dict]:
     """Extract markdown ATX heading sections from a concept body (ignoring frontmatter and code fences)."""
     lines = content.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    pos = 0
+    for line in lines:
+        line_offsets.append(pos)
+        pos += len(line)
+    line_offsets.append(pos)
     body_start = 0
     if lines and lines[0].rstrip("\r\n") == "---":
         close = next((i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---"), None)
@@ -758,14 +1023,25 @@ def _parse_markdown_sections(content: str) -> list[dict]:
         if m:
             headings.append((idx, len(m.group(1)), m.group(2).strip()))
     sections: list[dict] = []
-    for pos, (start, level, title) in enumerate(headings):
+    for pos_i, (start, level, title) in enumerate(headings):
         end = len(lines)
-        for next_start, next_level, _ in headings[pos + 1:]:
+        for next_start, next_level, _ in headings[pos_i + 1:]:
             if next_level <= level:
                 end = next_start
                 break
         text = "".join(lines[start:end])
-        sections.append({"index": pos + 1, "level": level, "heading": title, "chars": len(text), "content": text})
+        sections.append({
+            "index": pos_i + 1,
+            "level": level,
+            "heading": title,
+            "bytes": _utf8_len(text),
+            "chars": len(text),
+            "start_line": start,
+            "end_line": end,
+            "start_char": line_offsets[start],
+            "end_char": line_offsets[end],
+            "content": text,
+        })
     return sections
 
 
@@ -804,27 +1080,88 @@ def _match_section(sections: list[dict], query: str) -> tuple[dict | None, list[
     return None, []
 
 
-def _cat_meta_banner(path: str, metadata: dict | None, section: str) -> str:
-    if not isinstance(metadata, dict):
-        return f"<!-- ai-wiki: {path} | section={section} -->\n"
-    parts = [
-        f"status={metadata.get('status')}",
-        f"trust={metadata.get('trust')}",
-        f"freshness={metadata.get('freshness')}",
-        f"verification_current={metadata.get('verification_current')}",
-    ]
-    if metadata.get("verified_at"):
-        parts.append(f"verified_at={metadata['verified_at']}")
-    if metadata.get("stale_on"):
-        parts.append(f"stale_on={metadata['stale_on']}")
-    return f"<!-- ai-wiki: {path} | {' | '.join(parts)} | section={section} -->\n"
+def _resolve_sections(sections: list[dict], query: str) -> tuple[list[dict], list[str]]:
+    """Resolve a --section spec: single index/heading, range (2-4), or comma list (1,3-5).
+
+    Deduplicates nested subsections already spanned by a selected parent heading.
+    Plain single indices (N / #N) fail closed when out of range; multi-part numeric specs
+    that fall outside section bounds (e.g. dated headings like '2026-12' or '1,000') fall
+    through to heading substring matching.
+    """
+    raw = query.strip()
+    if not raw:
+        return [], []
+    if re.fullmatch(r"#?[0-9]+", raw):
+        matched, others = _match_section(sections, raw)
+        return ([matched] if matched is not None else []), others
+    if re.fullmatch(r"#?[0-9]+(?:\s*-\s*#?[0-9]+)?(?:\s*,\s*#?[0-9]+(?:\s*-\s*#?[0-9]+)?)*", raw):
+        picked: list[dict] = []
+        seen_idx: set[int] = set()
+        valid_spec = True
+        for part in raw.split(","):
+            token = part.strip()
+            m_range = re.fullmatch(r"#?([0-9]+)\s*-\s*#?([0-9]+)", token)
+            if m_range:
+                lo, hi = int(m_range.group(1)), int(m_range.group(2))
+                if lo < 1 or hi < lo or hi > len(sections):
+                    valid_spec = False
+                    break
+                indices: Sequence[int] = range(lo, hi + 1)
+            else:
+                idx = int(token.lstrip("#"))
+                if idx < 1 or idx > len(sections):
+                    valid_spec = False
+                    break
+                indices = (idx,)
+            for idx in indices:
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    picked.append(sections[idx - 1])
+        if valid_spec and picked:
+            deduped: list[dict] = []
+            for s in picked:
+                if any(
+                    other is not s
+                    and other["start_line"] <= s["start_line"]
+                    and s["end_line"] <= other["end_line"]
+                    for other in picked
+                ):
+                    continue
+                deduped.append(s)
+            return deduped, []
+    matched, others = _match_section(sections, raw)
+    return ([matched] if matched is not None else []), others
 
 
-def _count_lines(shown: int, total: int | None = None) -> list[str]:
-    values = {"shown": shown}
+def _cat_meta_banner(path: str, metadata: dict | None, section: str | None = None,
+                     chunk: tuple[int, int] | None = None) -> str:
+    parts: list[str] = []
+    if isinstance(metadata, dict):
+        parts.extend([
+            f"status={metadata.get('status')}",
+            f"trust={metadata.get('trust')}",
+            f"freshness={metadata.get('freshness')}",
+            f"verification_current={metadata.get('verification_current')}",
+        ])
+        if metadata.get("verified_at"):
+            parts.append(f"verified_at={metadata['verified_at']}")
+        if metadata.get("stale_on"):
+            parts.append(f"stale_on={metadata['stale_on']}")
+    if section:
+        parts.append(f"section={section}")
+    if chunk is not None:
+        parts.append(f"chunk={chunk[0]}/{chunk[1]}")
+    tail = f" | {' | '.join(parts)}" if parts else ""
+    return f"<!-- ai-wiki: {path}{tail} -->\n"
+
+
+def _count_lines(shown: int, total: int | None = None, *, offset: int = 0) -> list[str]:
+    values: dict[str, object] = {"shown": shown}
+    if offset > 0:
+        values["offset"] = offset
     if total is not None:
         values["total"] = total
-        values["truncated"] = shown < total
+        values["truncated"] = (offset + shown) < total
     return object_lines("count", values)
 
 
@@ -1015,41 +1352,62 @@ def main(argv=None) -> int:
     p_health.add_argument("--json", action="store_true", help="emit JSON instead of TOON")
     p_ls = sub.add_parser(
         "ls", help="list a level (like ls); -R recurse, -a hidden", command_path="ai-wiki ls",
-        epilog=_examples("ai-wiki ls", "ai-wiki ls metrics", "ai-wiki ls -R -a",
+        epilog=_examples("ai-wiki ls", "ai-wiki ls metrics", "ai-wiki ls features --offset 30",
                          "ai-wiki ls metrics --fields path,status,current_verified_at"), **common,
     )
     p_ls.add_argument("dir", nargs="?")
     p_ls.add_argument("-R", "--recursive", action="store_true", help="recurse, flat (like ls -R)")
     p_ls.add_argument("-a", "--all", action="store_true", help="include dotfiles (like ls -a)")
+    p_ls.add_argument("--limit", type=_limit, default=_DEFAULT_LS_LIMIT,
+                      help=f"maximum items to print; 0 means all (default: {_DEFAULT_LS_LIMIT})")
+    p_ls.add_argument("--offset", type=_limit, default=0, help="skip the first N items (default: 0)")
+    p_ls.add_argument("--full", action="store_true", help="print all items without limit or byte cap")
+    p_ls.add_argument("--max-bytes", type=_limit, default=None,
+                      help=f"UTF-8 byte budget for TOON output; 0 disables cap "
+                           f"(default: {_DEFAULT_MAX_BYTES} or $AIWIKI_MAX_BYTES)")
     p_ls.add_argument("--json", action="store_true", help="emit the complete entry array as JSON")
     p_ls.add_argument("--fields", metavar="A,B|all",
                       help=f"concept columns (default: {','.join(_LS_DEFAULT)}; all: {','.join(_LS_FIELDS)})")
     p_cat = sub.add_parser(
-        "cat", aliases=_CAT_ALIASES, help="print a concept; large files are previewed by default",
+        "cat", aliases=_CAT_ALIASES, help="print a concept; large files use progressive chunked reads by default",
         command_path="ai-wiki cat",
         epilog=_examples("ai-wiki cat metrics/subscription-rate.md",
+                         "ai-wiki cat metrics/subscription-rate.md --chunk 2",
                          "ai-wiki cat metrics/subscription-rate.md --toc",
                          "ai-wiki cat metrics/subscription-rate.md --section 2",
+                         "ai-wiki cat metrics/subscription-rate.md --section 2-4",
                          "ai-wiki cat metrics/subscription-rate.md --section 'SQL'",
+                         "ai-wiki cat metrics/subscription-rate.md --save",
                          "ai-wiki cat SCHEMA.md --full"), **common,
     )
     p_cat.set_defaults(cmd="cat")  # an alias dispatches as `cat`
     p_cat.add_argument("path")
     p_cat.add_argument("--json", action="store_true",
                        help="emit content plus derived OKF metadata as JSON")
-    cat_size = p_cat.add_mutually_exclusive_group()
-    cat_size.add_argument("--full", action="store_true", help="print complete content")
-    cat_size.add_argument("--max-chars", type=_positive, default=_DEFAULT_CAT_CHARS,
-                          help=f"preview size (default: {_DEFAULT_CAT_CHARS})")
-    cat_size.add_argument("--toc", action="store_true",
-                          help="print metadata and 1-based numbered heading outline with section sizes")
-    cat_size.add_argument("--section", metavar="INDEX|HEADING",
-                          help="print one markdown section by 1-based --toc index (N, or quoted '#N') or "
-                               "case-insensitive heading substring (use single quotes if heading has backticks or $)")
+    p_cat.add_argument("--full", action="store_true", help="print complete content verbatim")
+    p_cat.add_argument("--max-chars", type=_positive, default=None,
+                       help="character preview cap (legacy override; "
+                            f"default uses UTF-8 byte budget {_DEFAULT_CAT_BYTES}B)")
+    p_cat.add_argument("--max-bytes", type=_limit, default=None,
+                       help="UTF-8 byte budget for progressive output; 0 disables cap "
+                            f"(default: {_DEFAULT_CAT_BYTES} or $AIWIKI_MAX_BYTES)")
+    p_cat.add_argument("--toc", action="store_true",
+                       help="print metadata and 1-based numbered heading outline with byte/char sizes")
+    p_cat.add_argument("--offset", type=_limit, default=0,
+                       help="skip the first N sections in --toc output (default: 0)")
+    p_cat.add_argument("--section", metavar="SPEC",
+                       help="print markdown section(s) by 1-based --toc index (N, N-M, N,M, or quoted '#N') or "
+                            "case-insensitive heading substring (use single quotes if heading has backticks or $)")
+    p_cat.add_argument("--chunk", type=_positive, default=None,
+                       help="read 1-based lossless sequential chunk K (works on full doc or giant --section)")
+    p_cat.add_argument("--save", action="store_true",
+                       help="save raw doc to ~/.ai-wiki/cache/ and print a compact receipt for file-read tools")
+    p_cat.add_argument("--out", metavar="FILE",
+                       help="save complete raw doc to FILE and print a compact receipt for file-read tools")
     p_grep = sub.add_parser(
         "grep", help="regex search across concepts", command_path="ai-wiki grep",
         epilog=_examples("ai-wiki grep \"subscription.*rate\"", "ai-wiki grep \"metrics/x.md\" --fixed",
-                         "ai-wiki grep gotenberg features",
+                         "ai-wiki grep gotenberg features --offset 20",
                          "ai-wiki grep -rni gotenberg   # always recursive, numbered, case-insensitive"),
         **common,
     )
@@ -1069,29 +1427,47 @@ def main(argv=None) -> int:
                              f"(default: {_DEFAULT_GREP_LIMIT}; --top-k N is the same)")
     # search habit: --top-k N is --limit N.
     p_grep.add_argument("--top-k", dest="limit", type=_limit, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    p_grep.add_argument("--offset", type=_limit, default=0, help="skip the first N hits (default: 0)")
+    p_grep.add_argument("--full", action="store_true", help="print untruncated hit lines without byte cap")
+    p_grep.add_argument("--max-bytes", type=_limit, default=None,
+                        help="UTF-8 byte budget for TOON output; 0 disables cap "
+                             f"(default: {_DEFAULT_MAX_BYTES} or $AIWIKI_MAX_BYTES)")
     p_grep.add_argument("--json", action="store_true", help="emit hits and truncation counts as JSON")
     p_search = sub.add_parser(
-        "search", help="ranked lexical search (CJK-aware)", command_path="ai-wiki search",
-        epilog=_examples("ai-wiki search \"subscription rate\"", "ai-wiki search \"订阅率\" --top-k 20",
+        "search", help="ranked lexical/hybrid search (CJK-aware)", command_path="ai-wiki search",
+        epilog=_examples("ai-wiki search \"subscription rate\"", "ai-wiki search \"订阅率\" --offset 8",
                          "ai-wiki search \"订阅率\" --fields path,title,score,phrase,context"),
         **common,
     )
     p_search.add_argument("query")
-    p_search.add_argument("--top-k", type=_top_k, default=10,
+    p_search.add_argument("--top-k", type=_top_k, default=_DEFAULT_SEARCH_TOP_K,
                           help=f"maximum results, at most {_TOP_K_MAX} "
-                               "(default: 10; --top N and --limit N are the same)")
+                               f"(default: {_DEFAULT_SEARCH_TOP_K}; --top N and --limit N are the same)")
     # head/SQL and search habits: --limit N and --top N are --top-k N.
     p_search.add_argument("--limit", dest="top_k", type=_top_k, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     p_search.add_argument("--top", dest="top_k", type=_top_k, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    p_search.add_argument("--offset", type=_limit, default=0, help="skip the first N ranked results (default: 0)")
+    p_search.add_argument("--full", action="store_true", help="disable UTF-8 byte cap on TOON search output")
+    p_search.add_argument("--max-bytes", type=_limit, default=None,
+                          help="UTF-8 byte budget for TOON output; 0 disables cap "
+                               f"(default: {_DEFAULT_MAX_BYTES} or $AIWIKI_MAX_BYTES)")
     p_search.add_argument("--json", action="store_true", help="emit results and truncation counts as JSON")
     p_search.add_argument("--fields", metavar="A,B|all",
                           help=f"result columns (default: {','.join(_SEARCH_DEFAULT)}; "
                                f"all: {','.join(_SEARCH_FIELDS)})")
     p_links = sub.add_parser(
         "links", help="link graph of a concept: outbound + inbound (backlinks)", command_path="ai-wiki links",
-        epilog=_examples("ai-wiki links metrics/subscription-rate.md"), **common,
+        epilog=_examples("ai-wiki links metrics/subscription-rate.md",
+                         "ai-wiki links hubs/ai-writing-tools-hub.md --offset 20"), **common,
     )
     p_links.add_argument("path")
+    p_links.add_argument("--limit", type=_limit, default=_DEFAULT_LINKS_LIMIT,
+                         help=f"maximum links per direction; 0 means all (default: {_DEFAULT_LINKS_LIMIT})")
+    p_links.add_argument("--offset", type=_limit, default=0, help="skip the first N links per direction (default: 0)")
+    p_links.add_argument("--full", action="store_true", help="print all links without limit or byte cap")
+    p_links.add_argument("--max-bytes", type=_limit, default=None,
+                         help="UTF-8 byte budget for TOON output; 0 disables cap "
+                              f"(default: {_DEFAULT_MAX_BYTES} or $AIWIKI_MAX_BYTES)")
     p_links.add_argument("--json", action="store_true", help="emit JSON instead of TOON")
     p_log = sub.add_parser(
         "log", help="recent change ledger", command_path="ai-wiki log",
@@ -1275,6 +1651,7 @@ def main(argv=None) -> int:
 
     ap.command_path = _command_path(args)
     ap.owner = ap.leaf(args)  # an unknown flag is reported by the root; name the subcommand's own flags
+    ap.raw_args = list(args)
     a = ap.parse_args(args)
 
     if a.cmd in ("skill", "update"):
@@ -1410,40 +1787,96 @@ def main(argv=None) -> int:
                                           ("command", "purpose")))
             emit(*groups)
         else:
-            concepts = [item for item in items if item.get("kind") == "concept"]
-            entries = [item for item in items if item.get("kind") != "concept"]
-            groups = [_count_lines(len(items), len(items))]
-            if concepts:
-                groups.append(table_lines(
-                    "concepts",
-                    ({
-                        "path": item.get("path"),
-                        "status": item.get("status"),
-                        "trust": item.get("trust"),
-                        "freshness": item.get("freshness"),
-                        "verification_current": item.get("verification_current"),
-                        "generated_at": item.get("generated_at"),
-                        "verified_at": item.get("verified_at"),
-                        "current_verified_at": item.get("current_verified_at"),
-                        "stale_on": item.get("stale_on") or "",  # an older writer sends none
-                        # declared | default | none: a table tells "stale (default)" from a declared date
-                        "basis": item.get("freshness_basis") or "",
-                        "summary": _ls_summary(item),
-                    } for item in concepts),
-                    columns,
-                ))
-            if entries:
-                groups.append(table_lines(
-                    "entries",
-                    ({
-                        "path": item.get("path"),
-                        "kind": item.get("kind"),
-                        "summary": _ls_summary(item),
-                    } for item in entries),
+            max_bytes = 0 if a.full else _resolve_max_bytes(a.max_bytes)
+            concepts_all = [item for item in items if item.get("kind") == "concept"]
+            entries_all = [item for item in items if item.get("kind") != "concept"]
+            ordered = concepts_all + entries_all
+            sliced = ordered[a.offset:]
+            if not a.full and a.limit > 0:
+                sliced = sliced[:a.limit]
+            concept_rows = [
+                {
+                    "path": item.get("path"),
+                    "status": item.get("status"),
+                    "trust": item.get("trust"),
+                    "freshness": item.get("freshness"),
+                    "verification_current": item.get("verification_current"),
+                    "generated_at": item.get("generated_at"),
+                    "verified_at": item.get("verified_at"),
+                    "current_verified_at": item.get("current_verified_at"),
+                    "stale_on": item.get("stale_on") or "",  # an older writer sends none
+                    # declared | default | none: a table tells "stale (default)" from a declared date
+                    "basis": item.get("freshness_basis") or "",
+                    "summary": _ls_summary(item),
+                }
+                for item in sliced if item.get("kind") == "concept"
+            ]
+            entry_rows = [
+                {
+                    "path": item.get("path"),
+                    "kind": item.get("kind"),
+                    "summary": _ls_summary(item),
+                }
+                for item in sliced if item.get("kind") != "concept"
+            ]
+            reserve = 340 + _utf8_len(directory or "") + _utf8_len(a.fields or "")
+            if max_bytes > 0 and concept_rows:
+                concept_rows, c_cut = _budget_table_rows(concept_rows, columns, "concepts", max_bytes, reserve)
+                if c_cut:
+                    entry_rows = []
+            if max_bytes > 0 and entry_rows:
+                used = _utf8_len("\n".join(table_lines("concepts", concept_rows, columns))) if concept_rows else 0
+                entry_rows, _ = _budget_table_rows(
+                    entry_rows,
                     ("path", "kind", "summary"),
-                ))
+                    "entries",
+                    max_bytes,
+                    reserve + used,
+                    allow_empty=bool(concept_rows),
+                )
+            shown_n = len(concept_rows) + len(entry_rows)
+            groups = [_count_lines(shown_n, len(items), offset=a.offset)]
+            if concept_rows:
+                groups.append(table_lines("concepts", concept_rows, columns))
+            if entry_rows:
+                groups.append(table_lines("entries", entry_rows, ("path", "kind", "summary")))
+            if a.offset + shown_n < len(items):
+                next_off = a.offset + shown_n
+                parts = ["ai-wiki ls"]
+                if directory:
+                    parts.append(directory)
+                if a.recursive:
+                    parts.append("-R")
+                if a.all:
+                    parts.append("-a")
+                parts.append(f"--offset {next_off}")
+                if a.limit != _DEFAULT_LS_LIMIT and a.limit > 0:
+                    parts.append(f"--limit {a.limit}")
+                if a.fields:
+                    parts.append(f"--fields {','.join(columns)}")
+                next_end = min(len(items), next_off + max(1, shown_n))
+                groups.append(table_lines("help", ({
+                    "command": " ".join(parts),
+                    "purpose": f"next page ({next_off + 1}..{next_end} of {len(items)})",
+                },), ("command", "purpose")))
             emit(*groups)
     elif a.cmd == "cat":
+        save_mode = bool(a.save or a.out)
+        if a.save and a.out:
+            _fail("use either --save or --out, not both", help_command="ai-wiki cat --help", code=2)
+        if save_mode and any((a.toc, a.full, a.section is not None, a.chunk is not None, a.max_chars is not None)):
+            _fail("--save/--out writes the complete file; drop --toc/--full/--section/--chunk/--max-chars",
+                  help_command="ai-wiki cat --help", code=2)
+        if a.toc and any((a.full, a.section is not None, a.chunk is not None, a.max_chars is not None)):
+            _fail("--toc cannot be combined with --full/--section/--chunk/--max-chars",
+                  help_command="ai-wiki cat --help", code=2)
+        if a.full and any((a.chunk is not None, a.max_chars is not None)):
+            _fail("--full cannot be combined with --chunk or --max-chars",
+                  help_command="ai-wiki cat --help", code=2)
+        if a.max_chars is not None and any((a.chunk is not None, a.section is not None)):
+            _fail("--max-chars cannot be combined with --chunk or --section",
+                  help_command="ai-wiki cat --help", code=2)
+
         path = _bundle_path(a.path) or a.path
         try:
             document = _api("/cat", bundle=bsel, path=path, raise_on=(404,))
@@ -1451,24 +1884,63 @@ def main(argv=None) -> int:
             _not_found(refused, "cat", path, bsel)
         content = document["content"]
         metadata = document.get("metadata")
+        max_bytes = 0 if a.full else _resolve_max_bytes(a.max_bytes, _DEFAULT_CAT_BYTES)
+
+        if save_mode:
+            dest = _save_concept_file(content, path, bsel, a.out)
+            saved_obj: dict[str, object] = {
+                "path": path,
+                "file": str(dest),
+                "bytes": _utf8_len(content),
+                "chars": len(content),
+                "lines": len(content.splitlines()),
+            }
+            if isinstance(metadata, dict):
+                for key in ("status", "trust", "freshness", "verification_current", "verified_at", "stale_on"):
+                    if metadata.get(key) not in (None, ""):
+                        saved_obj[key] = metadata[key]
+            if a.json:
+                print(json.dumps(saved_obj, ensure_ascii=False, indent=2))
+            else:
+                emit(object_lines("saved", saved_obj))
+            return 0
+
         if a.toc:
             sections = _parse_markdown_sections(content)
             toc_rows = [
-                {"index": s["index"], "level": f"H{s['level']}", "heading": s["heading"], "chars": s["chars"]}
+                {
+                    "index": s["index"],
+                    "level": f"H{s['level']}",
+                    "heading": s["heading"],
+                    "bytes": s["bytes"],
+                    "chars": s["chars"],
+                }
                 for s in sections
             ]
             if a.json:
                 print(json.dumps({
                     "path": path,
+                    "bytes": _utf8_len(content),
                     "chars": len(content),
                     **({"metadata": metadata} if metadata is not None else {}),
                     "sections": [
-                        {"index": s["index"], "level": s["level"], "heading": s["heading"], "chars": s["chars"]}
+                        {
+                            "index": s["index"],
+                            "level": s["level"],
+                            "heading": s["heading"],
+                            "bytes": s["bytes"],
+                            "chars": s["chars"],
+                        }
                         for s in sections
                     ],
                 }, ensure_ascii=False, indent=2))
                 return 0
-            doc_obj: dict[str, object] = {"path": path, "chars": len(content), "sections": len(sections)}
+            doc_obj: dict[str, object] = {
+                "path": path,
+                "bytes": _utf8_len(content),
+                "chars": len(content),
+                "sections": len(sections),
+            }
             if isinstance(metadata, dict):
                 meta_keys = (
                     "status", "trust", "freshness", "verification_current",
@@ -1478,21 +1950,45 @@ def main(argv=None) -> int:
                     if metadata.get(key) not in (None, ""):
                         doc_obj[key] = metadata[key]
             groups = [object_lines("document", doc_obj)]
+            sliced_toc = toc_rows[a.offset:]
+            toc_fields = ("index", "level", "heading", "bytes", "chars")
+            if max_bytes > 0 and sliced_toc:
+                # Account for document block + up to 4 help commands repeating `path`
+                reserve = _utf8_len("\n".join(groups[0])) + 520 + 4 * _utf8_len(path)
+                shown_toc, _ = _budget_table_rows(sliced_toc, toc_fields, "sections", max_bytes, reserve)
+            else:
+                shown_toc = sliced_toc
+            if shown_toc:
+                groups.append(table_lines("sections", shown_toc, toc_fields))
+            help_rows: list[dict[str, str]] = []
+            if a.offset + len(shown_toc) < len(toc_rows):
+                next_off = a.offset + len(shown_toc)
+                help_rows.append({
+                    "command": f"ai-wiki cat {path} --toc --offset {next_off}",
+                    "purpose": f"show remaining sections ({next_off + 1}..{len(toc_rows)} of {len(toc_rows)})",
+                })
             if toc_rows:
-                groups.append(table_lines("sections", toc_rows, ("index", "level", "heading", "chars")))
-                groups.append(table_lines("help", (
-                    {
-                        "command": f"ai-wiki cat {path} --section 1",
-                        "purpose": "read section 1 by --toc index (shell-safe; or single-quoted heading substring)",
-                    },
-                    {"command": f"ai-wiki cat {path} --full", "purpose": "read the complete document"},
-                ), ("command", "purpose")))
+                help_rows.append({
+                    "command": f"ai-wiki cat {path} --section 1",
+                    "purpose": "read section 1 by --toc index (supports N-M ranges or single-quoted heading)",
+                })
+                help_rows.append({
+                    "command": f"ai-wiki cat {path} --chunk 1",
+                    "purpose": "read sequentially in lossless byte-bounded chunks",
+                })
+                help_rows.append({
+                    "command": f"ai-wiki cat {path} --save",
+                    "purpose": "save full document to a file for file-read tools",
+                })
+            if help_rows:
+                groups.append(table_lines("help", help_rows, ("command", "purpose")))
             emit(*groups)
             return 0
+
         if a.section is not None:
             sections = _parse_markdown_sections(content)
-            matched, others = _match_section(sections, a.section)
-            if matched is None:
+            matched_list, others = _resolve_sections(sections, a.section)
+            if not matched_list:
                 avail = (
                     ", ".join(f"{s['index']}: {s['heading']}" for s in sections[:12])
                     or "(no markdown headings)"
@@ -1500,48 +1996,211 @@ def main(argv=None) -> int:
                 _error(f"section {a.section!r} not found in {path}; available: {avail}",
                        kind="error", commands=[f"ai-wiki cat {path} --toc"])
                 return 1
+            if len(matched_list) == 1:
+                sec_text = matched_list[0]["content"]
+                sec_label = matched_list[0]["heading"]
+            else:
+                sec_text = "\n".join(s["content"].rstrip("\n") for s in matched_list) + "\n"
+                idx_csv = ",".join(str(s["index"]) for s in matched_list)
+                sec_label = f"sections {idx_csv}"
             if a.json:
-                print(json.dumps({
+                first = matched_list[0]
+                payload: dict[str, object] = {
                     "path": path,
-                    "index": matched["index"],
-                    "section": matched["heading"],
-                    "level": matched["level"],
-                    "chars": matched["chars"],
-                    "content": matched["content"],
+                    "index": first["index"],
+                    "section": sec_label,
+                    "level": first["level"],
+                    "bytes": _utf8_len(sec_text),
+                    "chars": len(sec_text),
+                    "content": sec_text,
                     **({"metadata": metadata} if metadata is not None else {}),
                     **({"other_matches": others} if others else {}),
-                }, ensure_ascii=False, indent=2))
+                }
+                if len(matched_list) > 1:
+                    payload["sections"] = [
+                        {"index": s["index"], "level": s["level"], "heading": s["heading"],
+                         "bytes": s["bytes"], "chars": s["chars"]}
+                        for s in matched_list
+                    ]
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
-            print(_cat_meta_banner(path, metadata, matched["heading"]), end="")
-            print(matched["content"], end="" if matched["content"].endswith("\n") else "\n")
+            others_line = ""
             if others:
-                print(f"<!-- ai-wiki: also matched sections: {', '.join(others[:5])} -->")
+                others_text = ", ".join(others[:5])
+                if len(others_text) > 200:
+                    others_text = others_text[:199].rstrip() + "…"
+                others_line = f"<!-- ai-wiki: also matched sections: {others_text} -->\n"
+            banner = _cat_meta_banner(path, metadata, sec_label)
+            fits_unchunked = (
+                a.chunk is None
+                and (
+                    a.full
+                    or max_bytes == 0
+                    or (_utf8_len(banner) + _utf8_len(sec_text) + _utf8_len(others_line) <= max_bytes)
+                )
+            )
+            if fits_unchunked:
+                print(banner, end="")
+                print(sec_text, end="" if sec_text.endswith("\n") else "\n")
+                if others_line:
+                    print(others_line, end="")
+                return 0
+            spec_str = a.section.strip()
+            is_num_spec = re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", spec_str) is not None
+            safe_spec = spec_str if is_num_spec else shlex.quote(spec_str)
+            if max_bytes > 0:
+                sec_help_est = 280 + 2 * _utf8_len(path) + _utf8_len(safe_spec)
+                sec_overhead = _utf8_len(banner) + 32 + _utf8_len(others_line) + sec_help_est
+                body_budget = max(1, min(max_bytes, max_bytes - sec_overhead))
+            else:
+                body_budget = _utf8_len(sec_text)
+            sec_chunks = _chunk_text(sec_text, body_budget)
+            chunk_idx = a.chunk or 1
+            if chunk_idx > len(sec_chunks):
+                _error(f"chunk {chunk_idx} out of range for section {a.section!r} (1..{len(sec_chunks)})",
+                       kind="error",
+                       commands=[f"ai-wiki cat {path} --section {safe_spec} --chunk {len(sec_chunks)}"])
+                return 1
+            part_text = sec_chunks[chunk_idx - 1]
+            print(_cat_meta_banner(path, metadata, sec_label, chunk=(chunk_idx, len(sec_chunks))), end="")
+            print(part_text, end="" if part_text.endswith("\n") else "\n")
+            if chunk_idx < len(sec_chunks):
+                print(f"<!-- ai-wiki: section chunk {chunk_idx}/{len(sec_chunks)} "
+                      f"({_utf8_len(part_text)} of {_utf8_len(sec_text)} bytes) -->")
+                emit(table_lines("help", (
+                    {
+                        "command": f"ai-wiki cat {path} --section {safe_spec} --chunk {chunk_idx + 1}",
+                        "purpose": f"read next section chunk ({chunk_idx + 1}/{len(sec_chunks)})",
+                    },
+                    {"command": f"ai-wiki cat {path} --save", "purpose": "save full document to file for read_file"},
+                ), ("command", "purpose")))
+            else:
+                print(f"<!-- ai-wiki: end of section (chunk {chunk_idx}/{len(sec_chunks)}, "
+                      f"{_utf8_len(sec_text)} bytes) -->")
+            if others_line:
+                print(others_line, end="")
             return 0
+
         if a.json:
             print(json.dumps(document, ensure_ascii=False, indent=2))
             return 0
-        if a.full or len(content) <= a.max_chars:
+        if a.full:
             print(content, end="")
-        else:
-            # A concept's sources list would eat the budget; the preview counts it instead.
-            shown = _fold_sources(content, path) if metadata is not None else content
-            preview = shown[:a.max_chars]
-            print(preview, end="" if preview.endswith("\n") else "\n")
-            print(f"\n<!-- ai-wiki: truncated at {a.max_chars} of {len(content)} chars; "
-                  f"run `ai-wiki cat {path} --full` (or `--toc` / `--section 1` / `--section '<heading>'`) -->")
+            return 0
+        if a.max_chars is not None:
+            if len(content) <= a.max_chars:
+                print(content, end="")
+            else:
+                shown = _fold_sources(content, path) if metadata is not None else content
+                preview = shown[:a.max_chars]
+                print(preview, end="" if preview.endswith("\n") else "\n")
+                print(f"\n<!-- ai-wiki: truncated at {a.max_chars} of {len(content)} chars; "
+                      f"run `ai-wiki cat {path} --full` (or `--chunk 2` / `--toc` / `--section 1`) -->")
+            return 0
+
+        # Progressive byte-bounded reading: always fold sources: in non---full text reads.
+        folded = _fold_sources(content, path) if metadata is not None else content
+        total_bytes = _utf8_len(folded)
+        if a.chunk is None and (max_bytes == 0 or total_bytes <= max_bytes):
+            print(folded, end="")
+            return 0
+
+        body_budget = _chunk_body_budget(max_bytes) if max_bytes > 0 else total_bytes
+        chunks = _chunk_text(folded, body_budget)
+        total_chunks = len(chunks)
+        if a.chunk is not None:
+            if a.chunk > total_chunks:
+                _error(f"chunk {a.chunk} out of range for {path} (1..{total_chunks})",
+                       kind="error", commands=[f"ai-wiki cat {path} --chunk {total_chunks}"])
+                return 1
+            chunk_body = chunks[a.chunk - 1]
+            print(_cat_meta_banner(path, metadata, chunk=(a.chunk, total_chunks)), end="")
+            print(chunk_body, end="" if chunk_body.endswith("\n") else "\n")
+            if a.chunk < total_chunks:
+                print(f"<!-- ai-wiki: chunk {a.chunk}/{total_chunks} "
+                      f"({_utf8_len(chunk_body)} of {total_bytes} bytes) -->")
+                emit(table_lines("help", (
+                    {
+                        "command": f"ai-wiki cat {path} --chunk {a.chunk + 1}",
+                        "purpose": f"read chunk {a.chunk + 1}/{total_chunks} sequentially (lossless)",
+                    },
+                    {"command": f"ai-wiki cat {path} --toc", "purpose": "full section outline"},
+                    {"command": f"ai-wiki cat {path} --save", "purpose": "save full document to file for read_file"},
+                ), ("command", "purpose")))
+            else:
+                print(f"<!-- ai-wiki: end of document (chunk {a.chunk}/{total_chunks}, {total_bytes} bytes) -->")
+            return 0
+
+        # Default progressive output for long docs: Chunk 1 + Remaining Sections TOC + shell-safe next steps.
+        chunk1 = chunks[0]
+        c1_chars = len(chunk1)
+        c1_bytes = _utf8_len(chunk1)
+        folded_sections = _parse_markdown_sections(folded)
+        rem_sections: list[dict[str, object]] = []
+        for s in folded_sections:
+            if s["end_char"] > c1_chars:
+                heading = s["heading"]
+                if s["start_char"] < c1_chars:
+                    heading = f"{heading} (continued)"
+                rem_sections.append({
+                    "index": s["index"],
+                    "level": f"H{s['level']}",
+                    "heading": heading,
+                    "bytes": s["bytes"],
+                })
+        help_rows = [
+            {
+                "command": f"ai-wiki cat {path} --chunk 2",
+                "purpose": f"read chunk 2/{total_chunks} sequentially (lossless)",
+            },
+        ]
+        if rem_sections:
+            first_idx = rem_sections[0]["index"]
+            help_rows.append({
+                "command": f"ai-wiki cat {path} --section {first_idx}",
+                "purpose": f"jump to section {first_idx} (supports N-M ranges)",
+            })
+        help_rows.extend([
+            {"command": f"ai-wiki cat {path} --toc", "purpose": "full section outline"},
+            {"command": f"ai-wiki cat {path} --save", "purpose": "save full document to file for read_file"},
+        ])
+        help_block = table_lines("help", help_rows, ("command", "purpose"))
+        help_bytes = _utf8_len("\n".join(help_block)) + 160
+        rem_fields = ("index", "level", "heading", "bytes")
+        shown_rem: list[dict[str, object]] = []
+        if rem_sections and max_bytes > 0:
+            rem_room = max_bytes - c1_bytes - help_bytes
+            if rem_room >= 120:
+                shown_rem, _ = _budget_table_rows(
+                    rem_sections, rem_fields, "remaining_sections", rem_room, allow_empty=True
+                )
+        elif rem_sections:
+            shown_rem = rem_sections
+        omitted = len(rem_sections) - len(shown_rem)
+        more_note = f"; +{omitted} more sections in --toc" if omitted > 0 else ""
+        print(chunk1, end="" if chunk1.endswith("\n") else "\n")
+        print(f"<!-- ai-wiki: chunk 1/{total_chunks} ({c1_bytes} of {total_bytes} bytes; "
+              f"{len(rem_sections)} remaining sections{more_note}) -->")
+        footer_groups: list[list[str]] = []
+        if shown_rem:
+            footer_groups.append(table_lines("remaining_sections", shown_rem, rem_fields))
+        footer_groups.append(help_block)
+        emit(*footer_groups)
     elif a.cmd == "grep":
         directory = _bundle_path(a.dir)
         hits = _api("/grep", bundle=bsel, q=a.pattern, dir=directory or None,
                     fixed=("true" if a.fixed else None)).get("hits") or []
         if not hits and directory:  # the server greps a missing directory as empty
             _require_dir(directory, bsel)
-        shown = hits if a.limit == 0 else hits[:a.limit]
+        sliced = hits[a.offset:]
+        page = sliced if (a.full or a.limit == 0) else sliced[:a.limit]
         if a.json:
             print(json.dumps({
-                "hits": shown,
-                "shown": len(shown),
+                "hits": page,
+                "shown": len(page),
+                **({"offset": a.offset} if a.offset > 0 else {}),
                 "total": len(hits),
-                "truncated": len(shown) < len(hits),
+                "truncated": (a.offset + len(page)) < len(hits),
             }, ensure_ascii=False, indent=2))
         elif not hits:
             scope = f" under {directory}" if directory else ""
@@ -1549,50 +2208,114 @@ def main(argv=None) -> int:
                  table_lines("help", ({"command": 'ai-wiki search "<words>"',
                                        "purpose": "ranked search tolerates other wording"},), ("command", "purpose")))
         else:
-            groups = [_count_lines(len(shown), len(hits)), table_lines("hits", shown, ("path", "line", "text"))]
-            if len(shown) < len(hits):
+            max_bytes = 0 if a.full else _resolve_max_bytes(a.max_bytes)
+            display_rows = [
+                {
+                    "path": h.get("path"),
+                    "line": h.get("line"),
+                    "text": (
+                        h.get("text", "") if a.full
+                        else _trim_grep_line(str(h.get("text", "")), a.pattern, a.fixed)
+                    ),
+                }
+                for h in page
+            ]
+            if max_bytes > 0 and display_rows:
+                grep_reserve = 320 + _utf8_len(a.pattern) + _utf8_len(directory or "")
+                display_rows, _ = _budget_table_rows(
+                    display_rows, ("path", "line", "text"), "hits", max_bytes, grep_reserve
+                )
+            groups = [_count_lines(len(display_rows), len(hits), offset=a.offset),
+                      table_lines("hits", display_rows, ("path", "line", "text"))]
+            if a.offset + len(display_rows) < len(hits):
+                next_off = a.offset + len(display_rows)
+                parts = ["ai-wiki grep", json.dumps(a.pattern, ensure_ascii=False)]
+                if directory:
+                    parts.append(directory)
+                if a.fixed:
+                    parts.append("--fixed")
+                parts.append(f"--offset {next_off}")
+                if a.limit != _DEFAULT_GREP_LIMIT and a.limit > 0:
+                    parts.append(f"--limit {a.limit}")
+                next_end = min(len(hits), next_off + max(1, len(display_rows)))
                 groups.append(table_lines("help", ({
-                    "command": f'ai-wiki grep {json.dumps(a.pattern, ensure_ascii=False)} --limit 0',
-                    "purpose": f"show all {len(hits)} hits",
+                    "command": " ".join(parts),
+                    "purpose": f"next page ({next_off + 1}..{next_end} of {len(hits)} hits)",
                 },), ("command", "purpose")))
             emit(*groups)
     elif a.cmd == "search":
         columns = _fields(a.fields, _SEARCH_DEFAULT, _SEARCH_FIELDS, "ai-wiki search", a.json)
-        d = _api("/search", bundle=bsel, q=a.query, top_k=a.top_k)
-        results = d.get("results") or []
-        total = d.get("total") if isinstance(d.get("total"), int) else len(results)
+        if a.offset >= _TOP_K_MAX:
+            _fail(
+                f"--offset must be < {_TOP_K_MAX}, the server's maximum search window",
+                help_command="ai-wiki search --help",
+                code=2,
+            )
+        fetch_k = min(a.offset + a.top_k, _TOP_K_MAX)
+        d = _api("/search", bundle=bsel, q=a.query, top_k=fetch_k)
+        all_results = d.get("results") or []
+        page = all_results[a.offset : a.offset + a.top_k]
+        total = d.get("total") if isinstance(d.get("total"), int) else len(all_results)
         if a.json:
             print(json.dumps({
-                "results": results,
-                "shown": len(results),
+                "results": page,
+                "shown": len(page),
+                **({"offset": a.offset} if a.offset > 0 else {}),
                 "total": total,
-                "truncated": len(results) < total,
+                "truncated": (a.offset + len(page)) < total,
                 **({"retrieval": d["retrieval"]} if isinstance(d.get("retrieval"), dict) else {}),
             }, ensure_ascii=False, indent=2))
         else:
+            max_bytes = 0 if a.full else _resolve_max_bytes(a.max_bytes)
             query = json.dumps(a.query, ensure_ascii=False)
-            groups = [object_lines("search", {"result": f"0 concepts match {query}"})] if not results \
-                else [_count_lines(len(results), total)]
             retrieval = d.get("retrieval") if isinstance(d.get("retrieval"), dict) else None
+            if not page:
+                if a.offset > 0 and isinstance(total, int) and total > 0:
+                    groups = [_count_lines(0, total, offset=a.offset)]
+                    if retrieval and (retrieval.get("mode") == "hybrid" or retrieval.get("reason")):
+                        mode = {"mode": retrieval.get("mode")}
+                        if retrieval.get("reason"):
+                            mode["reason"] = retrieval["reason"]
+                        groups.append(object_lines("retrieval", mode))
+                    groups.append(table_lines("help", (
+                        {
+                            "command": f"ai-wiki search {query} --offset 0",
+                            "purpose": f"offset {a.offset} is past the {total} available matches; restart from page 1",
+                        },
+                    ), ("command", "purpose")))
+                    emit(*groups)
+                    return 0
+                groups = [object_lines("search", {"result": f"0 concepts match {query}"})]
+                if retrieval and (retrieval.get("mode") == "hybrid" or retrieval.get("reason")):
+                    mode = {"mode": retrieval.get("mode")}
+                    if retrieval.get("reason"):
+                        mode["reason"] = retrieval["reason"]
+                    groups.append(object_lines("retrieval", mode))
+                groups.append(table_lines("help", (
+                    {"command": 'ai-wiki search "<other wording or language>"', "purpose": "rewrite the query once"},
+                    {"command": 'ai-wiki grep "<table, event or field name>" --fixed', "purpose": "an exact name"},
+                ), ("command", "purpose")))
+                emit(*groups)
+                return 0
+            rendered_rows = [_search_row(result) for result in page]
+            if max_bytes > 0:
+                search_reserve = 380 + _utf8_len(query) + _utf8_len(",".join(columns) if a.fields else "")
+                rendered_rows, _ = _budget_table_rows(rendered_rows, columns, "results", max_bytes, search_reserve)
+            groups = [_count_lines(len(rendered_rows), total, offset=a.offset)]
             if retrieval and (retrieval.get("mode") == "hybrid" or retrieval.get("reason")):
                 mode = {"mode": retrieval.get("mode")}
                 if retrieval.get("reason"):
                     mode["reason"] = retrieval["reason"]
                 groups.append(object_lines("retrieval", mode))
-            if not results:
-                groups.append(table_lines("help", (
-                    {"command": 'ai-wiki search "<other wording or language>"', "purpose": "rewrite the query once"},
-                    {"command": 'ai-wiki grep "<table, event or field name>" --fixed', "purpose": "an exact name"},
-                ), ("command", "purpose")))
-            else:
-                groups.append(table_lines("results", (_search_row(result) for result in results), columns))
-            if results and isinstance(total, int) and len(results) < total:
-                top = min(total, _TOP_K_MAX)
+            groups.append(table_lines("results", rendered_rows, columns))
+            next_off = a.offset + len(rendered_rows)
+            if isinstance(total, int) and next_off < total and next_off < _TOP_K_MAX:
+                top_part = f" --top-k {a.top_k}" if a.top_k != _DEFAULT_SEARCH_TOP_K else ""
                 more = f" --fields {','.join(columns)}" if a.fields else ""
+                next_end = min(total, _TOP_K_MAX, next_off + a.top_k)
                 groups.append(table_lines("help", ({
-                    "command": f'ai-wiki search {query} --top-k {top}{more}',
-                    "purpose": f"show all {total} matches" if top == total
-                    else f"show the top {top} of {total} matches",
+                    "command": f'ai-wiki search {query} --offset {next_off}{top_part}{more}',
+                    "purpose": f"next page ({next_off + 1}..{next_end} of {total} matches)",
                 },), ("command", "purpose")))
             emit(*groups)
     elif a.cmd == "links":
@@ -1604,11 +2327,49 @@ def main(argv=None) -> int:
         if a.json:
             print(json.dumps(d, ensure_ascii=False, indent=2))
         else:
-            emit(
-                object_lines("concept", {"path": d.get("path"), "title": d.get("title")}),
-                table_lines("outbound", d.get("outbound") or [], ("path", "title", "type")),
-                table_lines("inbound", d.get("inbound") or [], ("path", "title", "type")),
-            )
+            max_bytes = 0 if a.full else _resolve_max_bytes(a.max_bytes)
+            out_all = d.get("outbound") or []
+            in_all = d.get("inbound") or []
+            out_page = out_all[a.offset:] if (a.full or a.limit == 0) else out_all[a.offset : a.offset + a.limit]
+            in_page = in_all[a.offset:] if (a.full or a.limit == 0) else in_all[a.offset : a.offset + a.limit]
+            link_fields = ("path", "title", "type")
+            concept_block = object_lines("concept", {"path": d.get("path"), "title": d.get("title")})
+            if max_bytes > 0:
+                base_reserve = _utf8_len("\n".join(concept_block)) + 360 + _utf8_len(path)
+                avail = max(0, max_bytes - base_reserve)
+                out_budget = avail // 2 if in_page else avail
+                if out_page:
+                    out_page, _ = _budget_table_rows(out_page, link_fields, "outbound", out_budget)
+                used_out = _utf8_len("\n".join(table_lines("outbound", out_page, link_fields))) if out_page else 0
+                in_budget = max(0, avail - used_out)
+                if in_page:
+                    in_page, _ = _budget_table_rows(
+                        in_page, link_fields, "inbound", in_budget, allow_empty=bool(out_page)
+                    )
+            out_more = (a.offset + len(out_page)) < len(out_all)
+            in_more = (a.offset + len(in_page)) < len(in_all)
+            groups = [concept_block]
+            if out_more or in_more or a.offset > 0:
+                groups.append(object_lines("count", {
+                    "outbound_shown": len(out_page),
+                    "outbound_total": len(out_all),
+                    "inbound_shown": len(in_page),
+                    "inbound_total": len(in_all),
+                    **({"offset": a.offset} if a.offset > 0 else {}),
+                    "truncated": out_more or in_more,
+                }))
+            groups.append(table_lines("outbound", out_page, link_fields))
+            groups.append(table_lines("inbound", in_page, link_fields))
+            if out_more or in_more:
+                steps = [n for n, more in ((len(out_page), out_more), (len(in_page), in_more)) if more and n > 0]
+                step = min(steps) if steps else 1
+                next_off = a.offset + step
+                lim_part = f" --limit {a.limit}" if (a.limit != _DEFAULT_LINKS_LIMIT and a.limit > 0) else ""
+                groups.append(table_lines("help", ({
+                    "command": f"ai-wiki links {path} --offset {next_off}{lim_part}",
+                    "purpose": "next page of outbound/inbound links",
+                },), ("command", "purpose")))
+            emit(*groups)
     elif a.cmd == "log":
         d = _api("/log", bundle=bsel, tail=a.tail)
         lines = d.get("lines") or []
