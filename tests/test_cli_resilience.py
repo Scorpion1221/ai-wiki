@@ -620,7 +620,7 @@ def test_top_k_above_the_server_maximum_is_a_usage_error_and_limit_is_top_k(serv
     assert run(capsys, "search", "x", "--limit", "3")[0] == 0
     assert run(capsys, "search", "x", "--top", "4")[0] == 0
     assert run(capsys, "search", "x")[0] == 0
-    assert [query["top_k"] for _method, _path, query in server.requests] == ["3", "4", "10"]
+    assert [query["top_k"] for _method, _path, query in server.requests] == ["3", "4", "8"]
 
 
 @pytest.mark.parametrize("word,first", [

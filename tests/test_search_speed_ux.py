@@ -566,7 +566,7 @@ def test_cli_cat_toc_emits_1based_index_and_shell_safe_help(monkeypatch, capsys)
     # --toc TOON includes 1-based index column and shell-safe index help (no double-quoted heading)
     assert cli.main(["cat", "features/demo.md", "--toc"]) == 0
     toc_out = capsys.readouterr().out
-    assert "sections[3]{index,level,heading,chars}:" in toc_out
+    assert "sections[3]{index,level,heading,bytes,chars}:" in toc_out
     assert '  1,"H1","列表 `GET v1/items/list`（第 3、6 条）"' in toc_out
     assert '  2,"H2","性能读数（Analytics `$web_vitals`，$8.99）"' in toc_out
     assert '  3,"H2","用户反馈\\"暂停已生效\\""' in toc_out

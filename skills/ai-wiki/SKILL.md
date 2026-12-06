@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.55 -->
+<!-- ai-wiki:version 0.3.56 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -60,20 +60,23 @@ ai-wiki ls                  # directory map
 ### 2. Choose the cheapest retrieval primitive
 
 ```sh
-ai-wiki ls <dir>                         # known directory
-ai-wiki grep "<exact term>" --fixed      # exact event, field, table, path, price, symbol
+ai-wiki ls <dir>                         # known directory (paginated with --offset)
+ai-wiki grep "<exact term>" --fixed      # exact event, field, table, path, price, symbol (windowed, --offset)
 ai-wiki grep "<regex>"                   # regex across concepts (always case-insensitive)
-ai-wiki search "<fuzzy keywords>"        # ranked, CJK-aware discovery
+ai-wiki search "<fuzzy keywords>"        # ranked, CJK-aware discovery (compact L0 top-8, --offset)
 ```
 
 TOON list output separates semantic `concepts` from structural `entries`; only concepts carry
-`status`, `trust`, `freshness`, `generated_at`, `verified_at`, `verification_current`, `stale_on`
-and `basis` (`freshness_basis` in JSON). These gate columns (plus `context` on search, showing
-the matched snippet and any `[hub: …]` / `[superseded_by: …]` cue) are in the default rows;
-`--fields a,b` or `--fields all` adds `current_verified_at`, and for search `score`, `phrase` and
-`fields`. `ls --json` returns the complete raw entry array. Search covers every concept at any
-depth and ranks active exact phrases first, then by score (rare terms, compound identifiers,
-and lifecycle/evergreen multipliers). To check 3+ exact event, field, or table names, use `grep --fixed` rather than cramming them into one `search`. Apply the evidence
+`status`, `trust`, `freshness`, `verification_current`, `stale_on` (and on `ls`, `generated_at`,
+`verified_at`, `basis`). Default `search` rows use a compact progressive L0 schema (`path`,
+`title`, `status`, `trust`, `freshness`, `verification_current`, `stale_on`, `retrieval`, `terms`,
+`context` with any `[hub: …]` / `[superseded_by: …]` cue) bounded to a safe UTF-8 byte budget;
+`--fields a,b` or `--fields all` adds `generated_at`, `verified_at`, `current_verified_at`,
+`basis`, `score`, `phrase`, `coverage` and `fields`. Paginate with `--offset <N>` instead of
+requesting huge `--top-k` / `--limit` dumps. `ls --json` returns the complete raw entry array.
+Search covers every concept at any depth and ranks active exact phrases first, then by score (rare
+terms, compound identifiers, and lifecycle/evergreen multipliers). To check 3+ exact event, field,
+or table names, use `grep --fixed` rather than cramming them into one `search`. Apply the evidence
 gate after retrieval. When the server runs hybrid search, a row with `retrieval: vector` was found
 by meaning, not by words: it has no `score` and no `terms`, and that alone is no reason to rewrite
 the query.
@@ -94,18 +97,26 @@ is not `--limit`); a usage error (exit 2) lists the command's `valid_flags`: fix
 ### 3. Read the concept, then trace one hop
 
 ```sh
-ai-wiki cat <dir>/<concept>.md                   # raw Markdown preview
-ai-wiki cat <dir>/<concept>.md --toc             # metadata + 1-based heading outline with section sizes
-ai-wiki cat <dir>/<concept>.md --section <index> # one section by --toc index + OKF gate header (shell-safe)
-ai-wiki cat <dir>/<concept>.md --section '<hdr>' # or by single-quoted heading substring (for large pages)
-ai-wiki cat <dir>/<concept>.md --json            # content + derived OKF metadata for the gates
-ai-wiki cat <dir>/<concept>.md --full            # when the preview ends with a truncation notice
-ai-wiki links <dir>/<concept>.md                 # outbound + inbound relationships
+ai-wiki cat <dir>/<concept>.md                    # progressive read: full if <=7.5 KB, else Chunk 1 + remaining TOC
+ai-wiki cat <dir>/<concept>.md --chunk <K>        # lossless sequential chunk K/N (exact continuation of default cat)
+ai-wiki cat <dir>/<concept>.md --toc              # metadata + 1-based heading outline with byte/char sizes
+ai-wiki cat <dir>/<concept>.md --section <index>  # section(s) by --toc index (N, N-M, N,M) + OKF gate header
+ai-wiki cat <dir>/<concept>.md --section '<hdr>'  # or by single-quoted heading substring (giant sections auto-chunk)
+ai-wiki cat <dir>/<concept>.md --save             # save complete raw file to ~/.ai-wiki/cache/ for file-read tools
+ai-wiki cat <dir>/<concept>.md --json             # content + derived OKF metadata for the gates
+ai-wiki cat <dir>/<concept>.md --full             # complete raw stdout (avoid on ~10 KB-capped shell runtimes)
+ai-wiki links <dir>/<concept>.md                  # outbound + inbound relationships (paginated with --offset)
 ```
 
-Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing
-`<!-- ai-wiki: truncated … -->` notice; on that notice, rerun with `--full`. A preview folds the
-frontmatter's `sources:` list to one counted line; `--full` and `--json` keep it whole.
+Never pipe `cat` through `head`, `grep` or `tail`: that hides the closing navigation footer and
+remaining-sections TOC (follow `--chunk 2`, `--section <N>`, or `--save`, or on uncapped runtimes
+rerun with `--full`). All non-`--full` text reads fold frontmatter `sources:` to one counted line
+and stay within a ~7.5 KB UTF-8 budget (`$AIWIKI_MAX_BYTES` / `--max-bytes`) so every runtime
+(Claude, Codex, and Antigravity/Gemini) receives complete, uncorrupted output. For pages longer than
+one chunk, follow the footer's `--chunk 2` (lossless sequential reading) or `--section <N>` /
+`--section N-M` (direct section jump); for giant single sections, continue with
+`--section <N> --chunk 2`. To read a very large concept end-to-end with your file-read tool, run
+`ai-wiki cat <path> --save` and open the saved path in line ranges.
 With `--section`, prefer the 1-based `--toc` index (`--section 2`) or single quotes
 (`--section '...'`) — never double quotes when a heading contains backticks or `$`, which the
 shell executes or expands before `ai-wiki` sees it.
