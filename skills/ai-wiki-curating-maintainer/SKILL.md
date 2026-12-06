@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.54 -->
+<!-- ai-wiki:version 0.3.55 -->
 
 # AI Wiki Curating Maintainer
 
@@ -48,7 +48,7 @@ Then `ai-wiki -b "$bundle" doctor --role curator`:
 ai-wiki -b "$bundle" maint begin --run "$run" --max-items "$max_items" --deadline "$deadline" --config "$cfg" --json
 ```
 
-`begin` reruns doctor, takes the maintainer lease (3 h, renewed by every call of the run), sweeps
+`begin` reruns doctor, takes the maintainer lease (45 min idle TTL, renewed by every call of the run), sweeps
 the last run's leftovers (in-progress items return as `interrupted`, parked ones become ready),
 queues at most 40 new attention items (§3.2; its `attention` row never blocks the run), pulls the
 workspace, runs the repos and issues collectors, freezes their evidence (never a credential store:
@@ -65,7 +65,7 @@ judge none of this. Run `begin` and `propose` with a 600 s tool timeout; rerun a
 
 ## 3. The serial loop
 
-Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 says stop.
+Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 says stop. **Never emit a plain-text progress summary or status update without a tool call while the loop is running**: an assistant message with no tool call ends the Multica run immediately, skipping `maint end` and leaving the lease held. Keep invoking tools until `maint next` exits `10`/`11` (or a §4/§5 failure stop) and `maint end` + the final issue comment/status update complete.
 
 ### 3.1 Claim: `ai-wiki -b "$bundle" maint next --json`
 
@@ -245,15 +245,15 @@ ai-wiki -b "$bundle" maint park <item> --class model_output --detail "<codes, wh
 Parking reverts the item's edits; the item returns at the next run's `begin`. `model_output`,
 `context` and `internal` count: the third counted park sends the item to needs_human, which alerts
 a person and blocks nothing else. Give an item about 20 minutes and at most 3 proposals; out of
-time, park it `--class context`. The run ends only at exit `10`/`11` (§3.1), never because the
-conversation is long: the writer and `$WS` hold all state, and §4 resumes a run that dies.
+time, park it `--class context`. The run ends only at exit `10`/`11` (§3.1) followed by §5 `maint end`, never because the
+conversation is long and never with a mid-loop plain-text progress update without a tool call: the writer and `$WS` hold all state, and §4 resumes a run that dies.
 
 ## 4. Failures and resuming
 
 - Progress lives on the writer (items, cursors, receipts); this host keeps only the run directory
   under `~/.ai-wiki/state`, `$WS` included: edit only concept files in `$WS`. Any attempt with the
   same run id resumes: rerun the §2 `begin`, then §3. A run that dies needs no cleanup: the lease
-  expires within 3 h and the next `begin` returns its item uncounted and resets the workspace.
+  expires within 45 min of its last call and the next `begin` returns its item uncounted and resets the workspace.
 - A resumed item with edits: inspect them with `ai-wiki -b "$bundle" workspace status --dir "$WS"`
   and `ai-wiki -b "$bundle" workspace diff --dir "$WS"`, then finish or park it.
 - A verb exits `1` (writer unreachable, unexpected answer): retry it once after a minute; a second

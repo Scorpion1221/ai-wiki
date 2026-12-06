@@ -393,10 +393,10 @@ def test_writer_reports_queue_depth_and_stuck_jobs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("lease_ago", "renewed_in", "stuck"), [
     (None, None, True),  # no run holds the lease: 5h queued is stuck
-    (timedelta(hours=1), None, False),  # held back by a live run
-    (timedelta(hours=5), None, True),  # the run died 2h ago: waiting since, still past 1h
-    (timedelta(hours=3, minutes=30), None, False),  # lapsed only 30m ago
-    (timedelta(hours=1), timedelta(hours=10), True),  # a renewal from the future is forged
+    (timedelta(minutes=20), None, False),  # held back by a live run
+    (timedelta(hours=2), None, True),  # the run died 1h15m ago: waiting since, still past 1h
+    (timedelta(minutes=75), None, False),  # lapsed only 30m ago
+    (timedelta(minutes=20), timedelta(hours=10), True),  # a renewal from the future is forged
 ])
 def test_a_queued_audit_waits_out_the_maintainer_lease(tmp_path: Path, lease_ago, renewed_in, stuck) -> None:
     now = datetime(2026, 9, 23, 19, 0, tzinfo=UTC)
@@ -404,12 +404,12 @@ def test_a_queued_audit_waits_out_the_maintainer_lease(tmp_path: Path, lease_ago
              "created": iso(now - timedelta(hours=5))},
             {"id": "ingest000001", "kind": "ingest", "status": "queued", "created": iso(now - timedelta(hours=5))}]
     bundle = make_bundle(tmp_path, iso(now - timedelta(hours=1)), jobs)
-    if lease_ago is not None:  # last renewed then, so it lives 3h from there
+    if lease_ago is not None:  # last renewed then, so it lives 45m from there
         renewed = now + renewed_in if renewed_in else now - lease_ago
         (bundle / ".okf" / "maint").mkdir()
         (bundle / ".okf" / "maint" / "lease-maintainer.json").write_text(json.dumps({
             "holder": "process:ai-wiki-maintainer", "run": "WAIO-1", "renewed_at": iso(renewed),
-            "expires_at": iso(renewed + timedelta(hours=3))}))
+            "expires_at": iso(renewed + timedelta(minutes=45))}))
 
     code, result = run("--bundle", str(bundle), "--now", iso(now), "--stuck-hours", "1")
 
@@ -473,8 +473,9 @@ def test_maint_queue_alerts_follow_the_design_slos(tmp_path: Path, monkeypatch) 
     assert M.next_item(bundle, principal=MAINTAINER, run="WAIO-1")["item"]["id"] == a
     M.resolve(bundle, a, {"outcome": "parked", "class": "input", "reason": "binary evidence"},
               principal=MAINTAINER, run="WAIO-1")  # not retryable: needs_human at once
-    clock[0] = t0 + timedelta(hours=2)
-    M.renew(bundle, principal=MAINTAINER, run="WAIO-1")  # live until +5h, held since +0h; then it dies
+    for mins in (30, 60, 90, 120):
+        clock[0] = t0 + timedelta(minutes=mins)
+        M.renew(bundle, principal=MAINTAINER, run="WAIO-1")  # renewed up to +2h, live until +2h45m
 
     def at(hours: float) -> dict:
         _code, result = run("--bundle", str(bundle), "--now", iso(t0 + timedelta(hours=hours)))
@@ -485,9 +486,12 @@ def test_maint_queue_alerts_follow_the_design_slos(tmp_path: Path, monkeypatch) 
     lease = "maint_lease_stuck:solvely-wiki:maintainer:WAIO-1"
     cursor_stale = "maint_cursor_stale:solvely-wiki:repos"  # never issues: that cursor does not exist
     assert maint_keys(at(2.5)) == {human}
+    for mins in (150, 180, 210):
+        clock[0] = t0 + timedelta(minutes=mins)
+        M.renew(bundle, principal=MAINTAINER, run="WAIO-1")  # live until +4h15m, held since +0h; then it dies
     held = at(4)
     assert maint_keys(held) == {human, lease}
-    # Its lapse at +5h fixed nothing: the same key stays, so no recovery card goes out.
+    # Its lapse at +4h15m fixed nothing: the same key stays, so no recovery card goes out.
     assert maint_keys(at(7)) == {human, lease}
     assert maint_keys(at(31)) == {human, lease, cursor_stale}
     stale = at(73)
@@ -499,11 +503,11 @@ def test_maint_queue_alerts_follow_the_design_slos(tmp_path: Path, monkeypatch) 
     assert facts["cursors"]["repos"] == {"updated_at": iso(t0), "age_hours": 73.0, "stale_repos": []}
 
     script = load_script()
-    assert "有效至 10-17 09:00，最后续期 10-17 06:00" in card_text_of(script.render_card("alert", "w", held, {}))
+    assert "有效至 10-17 08:15，最后续期 10-17 07:30" in card_text_of(script.render_card("alert", "w", held, {}))
     text = card_text_of(script.render_card("alert", "aliyun-jp-writer", stale, {}))
     assert "**🧭 Maintainer 队列**" in text and "POST /admin/items/<id>/retry" in text
     assert "`ai-wiki maint status --json`" in text
-    assert "lease 已 73.0h（阈值 3h），于 10-17 09:00 过期，没有 maint end" in text  # +5h in Beijing time
+    assert "lease 已 73.0h（阈值 3h），于 10-17 08:15 过期，没有 maint end" in text  # +4h15m in Beijing time
 
     # The next run takes over the lapsed lease, collects and closes b; the owner reopens a.
     clock[0] = t0 + timedelta(hours=80)
