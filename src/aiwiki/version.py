@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-VERSION = "0.3.56"
+VERSION = "0.3.57"
 
 _BUILD: list[str | None] = []
 

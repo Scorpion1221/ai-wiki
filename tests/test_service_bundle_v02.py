@@ -270,29 +270,58 @@ def test_search_ranks_an_exact_phrase_first_and_explains_coverage_without_rankin
 
 
 def test_search_ranks_an_exact_phrase_above_a_higher_scoring_hit_without_it(tmp_path: Path) -> None:
-    """The phrase is a ranking tier, not only a score bonus: a concept holding the exact
-    multi-term phrase once in a long body ranks above one that scores higher by repeating
-    every term in its title and body without ever forming the phrase."""
-    for n in range(20):  # unrelated concepts make both terms rare, so the lexical score counts
+    """Identity-field exact phrase (path/title/aliases) is a ranking tier, not only a score bonus:
+    a concept holding the exact multi-term phrase in an identity field ranks above one that scores
+    higher by repeating every term without forming the phrase, whereas a body-only phrase keeps
+    ``match.phrase=True`` and its score bonus without overriding a higher-scoring concept."""
+    for n in range(40):  # unrelated concepts make all three terms rare, so the lexical score counts
         _concept(tmp_path, f"background-{n}")
     _concept(tmp_path, "phrase")
-    _concept(tmp_path, "scattered")
+    _concept(tmp_path, "body-phrase")
+    _concept(tmp_path, "ai-copy-and-remove")
+    filler_aliases = ", ".join(f"filler-entry-{i}" for i in range(40))
     phrase = tmp_path / "topics" / "phrase.md"
-    phrase.write_text(phrase.read_text(encoding="utf-8").replace(
-        "needle", "Named remove-AI action. " + "Other notes follow. " * 20), encoding="utf-8")
-    scattered = tmp_path / "topics" / "scattered.md"
+    phrase.write_text(
+        phrase.read_text(encoding="utf-8")
+        .replace(
+            "tags: [test]",
+            f'aliases: [{filler_aliases}, "Named remove-AI copy"]\ntags: [test]',
+        )
+        .replace("needle", "Other notes follow. " * 20),
+        encoding="utf-8",
+    )
+    body_phrase = tmp_path / "topics" / "body-phrase.md"
+    body_phrase.write_text(
+        body_phrase.read_text(encoding="utf-8").replace(
+            "needle", "Named remove-AI copy. " + "Other notes follow. " * 20,
+        ),
+        encoding="utf-8",
+    )
+    scattered = tmp_path / "topics" / "ai-copy-and-remove.md"
     scattered.write_text(
         scattered.read_text(encoding="utf-8")
-        .replace("title: scattered", "title: AI cleanup and remove")
-        .replace("needle", "Remove the AI copy. " * 5),
+        .replace("title: ai-copy-and-remove", "title: AI copy and remove")
+        .replace("description: Test concept", "description: AI copy and remove")
+        .replace(
+            "tags: [test]",
+            'aliases: ["AI copy and remove"]\ntags: [ai, copy, remove]',
+        )
+        .replace("needle", "Copy the AI text to remove it. " * 10),
         encoding="utf-8",
     )
 
-    results = B.search(tmp_path, "remove ai", top_k=None)
+    results = B.search(tmp_path, "remove ai copy", top_k=None)
 
-    assert [result["path"] for result in results] == ["topics/phrase.md", "topics/scattered.md"]
+    assert [result["path"] for result in results] == [
+        "topics/phrase.md",
+        "topics/ai-copy-and-remove.md",
+        "topics/body-phrase.md",
+    ]
     assert [(result["match"]["phrase"], result["match"]["coverage"]) for result in results] == [
-        (True, 1.0), (False, 1.0)]
+        (True, 1.0),
+        (False, 1.0),
+        (True, 1.0),
+    ]
     assert results[0]["score"] < results[1]["score"]
 
 

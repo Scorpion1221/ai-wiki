@@ -4,8 +4,8 @@ Search stays lexical first. With ``AIWIKI_EMBED_URL``, ``AIWIKI_EMBED_MODEL`` an
 (``AIWIKI_EMBED_KEY``) set, every concept is cut into chunks, each chunk is embedded once and
 cached on disk by the sha256 of its exact input, and a query is embedded per request; a concept
 scores by its best chunk. ``fuse`` merges that list with the lexical one (reciprocal rank fusion),
-so a question asked in one language finds a concept written in another, while an exact phrase
-keeps the first places. Nothing here ever blocks or fails a search: chunk vectors are built by a
+so a question asked in one language finds a concept written in another, while an exact
+identity-field phrase keeps the first places. Nothing here ever blocks or fails a search: chunk vectors are built by a
 background thread, and a query whose embedding is missing, slow or malformed is answered by the
 lexical ranking alone, with the reason.
 """
@@ -431,7 +431,7 @@ def fuse(
     """Reciprocal rank fusion of the two lists, scaled by each concept's lifecycle/freshness
     multiplier (full demotion for inactive concepts <= RRF_INACTIVE_CAP; damped for active
     concepts so quality breaks ties without overriding strong RRF relevance leads); active
-    concepts with an exact lexical phrase stay first, in their lexical order."""
+    concepts with an exact identity-field lexical phrase stay first, in their lexical order."""
     w_lex, w_vec = weights(query)
     mults = multipliers or {}
     score: dict[str, float] = {}
