@@ -998,10 +998,11 @@ class _SearchIndex:
 
 
 def search(root: Path, query: str, top_k: int | None = 10) -> list[dict]:
-    """Explainable multi-field BM25-style retrieval with exact-phrase priority.
+    """Explainable multi-field BM25-style retrieval with identity-field exact-phrase priority.
 
     Directory depth is irrelevant: every valid concept is searched.  The scoring is
-    domain-agnostic: an exact phrase ranks first, then the score, in which each term
+    domain-agnostic: an active exact phrase in an identity field (path, title, aliases)
+    ranks first, then the score, in which each term
     counts by its rarity and a CJK bigram also by how word-like it is in the bundle, so
     a long document matching the filler bigrams of a natural question does not outrank
     one matching its distinctive terms.  Coverage explains a hit but no longer ranks it.
@@ -1218,7 +1219,7 @@ def _lexical_search_page(root: Path, query: str, top_k: int | None = 10) -> tupl
     return rows, len(ranked)
 
 
-_LEXICAL_ACTIVE_DAMP = 0.15  # active quality spread (~±3-4%) for pure lexical & hybrid exact-phrase hits
+_LEXICAL_ACTIVE_DAMP = 0.15  # active quality spread (~±3-4%) for pure lexical & hybrid identity-phrase hits
 
 
 def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:

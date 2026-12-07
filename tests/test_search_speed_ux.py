@@ -905,7 +905,7 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
         _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated filler text.")
 
     today = date.today()
-    # Identical dated unverified docs (mult < 1.0) differing only in contiguous vs separated phrase in body
+    # Identical dated unverified docs (mult < 1.0, active > RRF_INACTIVE_CAP) differing only in contiguous phrase
     body_phrase = f"experiments/doc-a-{(today - timedelta(days=40)).isoformat()}.md"
     body_split = f"experiments/doc-b-{(today - timedelta(days=40)).isoformat()}.md"
     _write_concept(
@@ -915,7 +915,7 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
         "Exact canary delta marker word appears here.",
         description="Unrelated summary.",
         verified=False,
-        stale_after=None,
+        stale_after="2099-01-01",
     )
     _write_concept(
         tmp_path,
@@ -924,7 +924,7 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
         "Exact canary marker delta word appears here.",
         description="Unrelated summary.",
         verified=False,
-        stale_after=None,
+        stale_after="2099-01-01",
     )
 
     desc_phrase = "references/doc-c-desc.md"
@@ -972,12 +972,75 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
     hyb_by_path = {r["path"]: r for r in hyb_rows}
     lex_by_path = {r["path"]: r for r in lex_rows}
 
-    # Exact w*2.0 BM25 phrase_score bonus preserved for body (+2.0), description (+4.0), and tags (+4.0)
+    # Exact w*2.0 BM25 phrase_score bonus preserved across both hybrid and pure-lexical modes
     assert hyb_by_path[body_phrase]["match"]["phrase"] is True
     assert hyb_by_path[body_split]["match"]["phrase"] is False
     assert hyb_by_path[body_phrase]["score"] - hyb_by_path[body_split]["score"] >= 1.9
     assert hyb_by_path[desc_phrase]["score"] - hyb_by_path[desc_split]["score"] >= 3.9
     assert hyb_by_path[tags_phrase]["score"] - hyb_by_path[tags_split]["score"] >= 3.9
+    assert lex_by_path[body_phrase]["score"] - lex_by_path[body_split]["score"] >= 1.9
+    assert lex_by_path[desc_phrase]["score"] - lex_by_path[desc_split]["score"] >= 3.9
+    assert lex_by_path[tags_phrase]["score"] - lex_by_path[tags_split]["score"] >= 3.9
 
-    # Non-identity phrase hit is NOT pre-damped in hybrid lexical ranking (eff=1.0), unlike pure lexical (eff<1.0)
+    # Non-identity phrase hits are NOT pre-damped in hybrid lexical ranking (eff=1.0), unlike pure lexical:
+    # mult < 1.0 (body_phrase) has hyb > lex; mult > 1.0 (desc_phrase, tags_phrase) has hyb < lex.
     assert hyb_by_path[body_phrase]["score"] > lex_by_path[body_phrase]["score"]
+    assert hyb_by_path[desc_phrase]["score"] < lex_by_path[desc_phrase]["score"]
+    assert hyb_by_path[tags_phrase]["score"] < lex_by_path[tags_phrase]["score"]
+
+
+def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-07 (0.3.57): only deprecated concepts are excluded from active_phrase; stale and
+    draft concepts with exact identity-field phrase matches stay pinned (e.g. exact error-message
+    alias lookups), while deprecated identity-field hits stay excluded."""
+    stale_doc = "risks/empty-provider-output-2026-09.md"
+    draft_doc = "features/winter-pause-draft.md"
+    dep_doc = "risks/empty-provider-deprecated.md"
+    other_doc = "risks/unrelated-gemini-note.md"
+
+    _write_concept(
+        tmp_path,
+        stale_doc,
+        "Provider Output Gap",
+        "Semantic empty provider output details.",
+        stale_after="2020-01-01",
+        aliases=["gemini MAX_TOKENS"],
+    )
+    _write_concept(
+        tmp_path,
+        draft_doc,
+        "Gemini MAX_TOKENS Draft",
+        "Draft note on retry handling.",
+        status="draft",
+    )
+    _write_concept(
+        tmp_path,
+        dep_doc,
+        "Gemini MAX_TOKENS Deprecated",
+        "Superseded note.",
+        status="deprecated",
+        aliases=["gemini MAX_TOKENS"],
+    )
+    _write_concept(
+        tmp_path,
+        other_doc,
+        "Gemini Retry Overview",
+        "Handles gemini retries and max tokens caps across providers.",
+    )
+
+    seen_phrase: list[set[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        seen_phrase.append(set(phrase))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    vec_order = [other_doc, dep_doc, draft_doc, stale_doc]
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+
+    rows, _, retrieval = B.hybrid_search_page(tmp_path, "gemini MAX_TOKENS", top_k=5)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert seen_phrase == [{stale_doc, draft_doc}]
+    assert set(r["path"] for r in rows[:2]) == {stale_doc, draft_doc}
+    assert rows[-1]["path"] == dep_doc
