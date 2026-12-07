@@ -193,14 +193,28 @@ def test_rows_found_both_ways_keep_their_lexical_score_and_terms(tmp_path, embed
     assert isinstance(top["score"], float) and top["match"]["terms"] and top["vector_rank"] == 1
 
 
-def test_an_exact_phrase_hit_stays_first(tmp_path, embedder) -> None:
+def test_an_exact_phrase_hit_stays_first(tmp_path, embedder, monkeypatch) -> None:
     root = _bundle(tmp_path / "kb")
+    pricing = root / "experiments" / "pricing-v2.md"
+    pricing.write_text(
+        pricing.read_text(encoding="utf-8").replace("tags: [test]", 'aliases: ["定价 实验"]\ntags: [test]'),
+        encoding="utf-8",
+    )
     _ready(root)
     lexical = B._lexical_search_page(root, "定价 实验", 10)[0]
     assert lexical[0]["match"]["phrase"]
 
+    seen_phrase: list[set[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical_paths, phrase, vector, query, multipliers=None):
+        seen_phrase.append(set(phrase))
+        return real_fuse(lexical_paths, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
     rows = B.hybrid_search_page(root, "定价 实验", 10)[0]
 
+    assert seen_phrase == [{"experiments/pricing-v2.md"}]
     assert rows[0]["path"] == lexical[0]["path"]
 
 
