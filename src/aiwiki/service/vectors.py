@@ -431,7 +431,7 @@ def fuse(
     """Reciprocal rank fusion of the two lists, scaled by each concept's lifecycle/freshness
     multiplier (full demotion for inactive concepts <= RRF_INACTIVE_CAP; damped for active
     concepts so quality breaks ties without overriding strong RRF relevance leads); active
-    concepts with an exact lexical phrase stay first, in their lexical order."""
+    concepts with an exact identity-field lexical phrase stay first, in their lexical order."""
     w_lex, w_vec = weights(query)
     mults = multipliers or {}
     score: dict[str, float] = {}

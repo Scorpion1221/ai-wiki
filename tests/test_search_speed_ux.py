@@ -24,6 +24,8 @@ def _write_concept(
     verified: bool = True,
     superseded_by: str | None = None,
     description: str = "",
+    aliases: list[str] | None = None,
+    tags: list[str] | None = None,
 ) -> Path:
     if not (root / "index.md").is_file():
         (root / "index.md").write_text('---\nokf_version: "0.2"\n---\n\n# Test bundle\n', encoding="utf-8")
@@ -34,12 +36,14 @@ def _write_concept(
         "type: Reference",
         f"title: {json.dumps(title, ensure_ascii=False)}",
         f"description: {json.dumps(description or title, ensure_ascii=False)}",
-        "tags: [test]",
+        f"tags: {json.dumps(tags if tags is not None else ['test'], ensure_ascii=False)}",
         f"status: {status}",
         "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
         "sources:",
         "  - {id: src-1, resource: /sources/seed.md.source}",
     ]
+    if aliases:
+        fm.append(f"aliases: {json.dumps(aliases, ensure_ascii=False)}")
     if verified:
         fm.append("verified: {by: process:audit, at: '2026-11-21T00:00:00Z'}")
     if stale_after is not None:
@@ -712,3 +716,268 @@ def test_cli_cat_section_index_and_backtick_normalized_matching(monkeypatch, cap
     monkeypatch.setattr(cli, "_api", lambda route, **kw: no_hdr_resp)
     assert cli.main(["cat", "features/plain.md", "--section", "1"]) == 1
     assert "(no markdown headings)" in capsys.readouterr().out
+
+
+def _make_fake_vector_store(vector_ranking: list[str]):
+    class _FakeIndex:
+        pending = False
+        owners = list(vector_ranking)
+
+    class _FakeStore:
+        def ensure(self, snapshot, inputs, restart=True):
+            return _FakeIndex()
+
+        def retry(self) -> None:
+            pass
+
+        def state(self, index) -> dict:
+            return {"model": "fake", "chunks": len(vector_ranking), "embedded": len(vector_ranking), "ready": True}
+
+        def rank(self, index, query: str) -> tuple[list[str], str | None]:
+            return list(vector_ranking), None
+
+    return _FakeStore()
+
+
+def test_body_description_tags_phrase_do_not_pin_above_canonical_hybrid_or_lexical(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """2026-12-07 (0.3.57): exact-phrase hard pinning applies only to identity fields
+    (path, title, aliases). Peripheral pages matching the query phrase only in body
+    (# Related concepts backlinks), description ('split from X'), or tags must keep
+    truthful match.phrase=True and BM25 phrase_score bonus without hijacking top ranks."""
+    for i in range(40):
+        _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated operational note.")
+
+    canonical = "analytics/whiteboard-tutor-frontend-telemetry-contract.md"
+    body_link = "playbooks/whiteboard-tutor-export.md"
+    desc_split = "references/whiteboard-tutor-split-2026-08.md"
+    tags_hit = "references/whiteboard-tutor-tagged-2026-08.md"
+
+    _write_concept(
+        tmp_path,
+        canonical,
+        "Whiteboard Tutor 前端监控埋点契约（tutor_schema_version=3）",
+        "Whiteboard Tutor 前端监控埋点契约定义客户端事件字段、schema 与上报规则。" * 3,
+        description="Whiteboard Tutor 前端监控埋点契约规范主页。",
+        aliases=["Whiteboard Tutor 前端监控埋点契约"],
+        tags=["whiteboard", "tutor", "前端", "埋点", "契约"],
+    )
+    _write_concept(
+        tmp_path,
+        body_link,
+        "Whiteboard Tutor 导出流程",
+        "上传导出操作说明。\n\n# Related concepts\n"
+        "- [Whiteboard Tutor 前端埋点契约](../analytics/whiteboard-tutor-frontend-telemetry-contract.md)",
+        description="导出与上传排障。",
+    )
+    _write_concept(
+        tmp_path,
+        desc_split,
+        "旧埋点拆分页",
+        "历史字段迁移记录。",
+        description="从 Whiteboard Tutor 前端埋点契约 拆出的历史迁移页。",
+        verified=False,
+    )
+    _write_concept(
+        tmp_path,
+        tags_hit,
+        "标签归档页",
+        "一般归档记录。",
+        description="标签索引记录。",
+        tags=["Whiteboard Tutor 前端埋点契约"],
+    )
+
+    seen_calls: list[tuple[list[str], set[str]]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        seen_calls.append((list(lexical), set(phrase)))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(
+        B._vectors,
+        "store",
+        lambda _root: _make_fake_vector_store([canonical, body_link, desc_split, tags_hit]),
+    )
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+
+    query = "Whiteboard Tutor 前端埋点契约"
+    rows, total, retrieval = B.hybrid_search_page(tmp_path, query, top_k=10)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert total >= 4
+    assert rows[0]["path"] == canonical
+    assert seen_calls and seen_calls[0][1] == set()
+    # Canonical must not be pushed behind body/description/tags phrase hits in hybrid lexical input either.
+    assert seen_calls[0][0][0] == canonical
+
+    by_path = {r["path"]: r for r in rows}
+    for non_id_path in (body_link, desc_split, tags_hit):
+        assert by_path[non_id_path]["match"]["phrase"] is True
+
+    # Pure lexical mode (and embedding fallback) also keeps canonical #1 while reporting phrase=True.
+    lex_rows, _ = B._lexical_search_page(tmp_path, query, top_k=10)
+    assert lex_rows[0]["path"] == canonical
+    lex_by_path = {r["path"]: r for r in lex_rows}
+    for non_id_path in (body_link, desc_split, tags_hit):
+        assert lex_by_path[non_id_path]["match"]["phrase"] is True
+
+
+@pytest.mark.parametrize(
+    ("field_kind", "rel", "title", "aliases"),
+    [
+        ("path", "features/waio-982-billing-note.md", "Billing note", None),
+        ("title", "features/billing-overview.md", "WAIO 982 Billing Flow", None),
+        ("aliases", "features/billing-alias.md", "Generic Billing Page", ["WAIO-982"]),
+    ],
+)
+def test_identity_fields_path_title_aliases_pin_first_when_active(
+    tmp_path: Path,
+    monkeypatch,
+    field_kind: str,
+    rel: str,
+    title: str,
+    aliases: list[str] | None,
+) -> None:
+    """2026-12-07 (0.3.57): active non-deprecated concepts with an exact phrase match in
+    path, title, or aliases stay pinned ahead of vector/RRF results and higher-BM25 scattered hits."""
+    for i in range(15):
+        _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated filler note.")
+
+    target = rel
+    distractor = "features/scattered-high-score.md"
+    deprecated = "features/waio-982-deprecated.md"
+    _write_concept(
+        tmp_path,
+        target,
+        title,
+        "Short canonical entry. " + ("Extra context sentence. " * 25),
+        description="Canonical entry.",
+        aliases=aliases,
+    )
+    _write_concept(
+        tmp_path,
+        distractor,
+        "982 tracking for WAIO workflows",
+        "WAIO workflow note 982. " * 10,
+        description="WAIO tracking and 982 summary.",
+    )
+    _write_concept(
+        tmp_path,
+        deprecated,
+        "Deprecated Note",
+        "Historical entry.",
+        description="Deprecated note.",
+        status="deprecated",
+        aliases=["WAIO-982"],
+    )
+
+    seen_phrase: list[set[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        seen_phrase.append(set(phrase))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store([distractor, deprecated, target]))
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+
+    rows, _total, retrieval = B.hybrid_search_page(tmp_path, "WAIO-982", top_k=5)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert seen_phrase == [{target}], f"{field_kind}: expected only active identity hit pinned"
+    assert rows[0]["path"] == target
+    assert rows[-1]["path"] == deprecated
+
+    lex_rows, _ = B._lexical_search_page(tmp_path, "WAIO-982", top_k=5)
+    assert lex_rows[0]["path"] == target
+    assert lex_rows[-1]["path"] == deprecated
+
+
+def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """2026-12-07 (0.3.57): non-identity exact phrases (tags/description/body) retain their
+    w*2.0 BM25 phrase_score bonus and are NOT pre-damped in hybrid lexical ranking (so
+    vectors.fuse applies _fuse_multiplier once, matching non-phrase active concepts)."""
+    for i in range(12):
+        _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated filler text.")
+
+    today = date.today()
+    # Identical dated unverified docs (mult < 1.0) differing only in contiguous vs separated phrase in body
+    body_phrase = f"experiments/doc-a-{(today - timedelta(days=40)).isoformat()}.md"
+    body_split = f"experiments/doc-b-{(today - timedelta(days=40)).isoformat()}.md"
+    _write_concept(
+        tmp_path,
+        body_phrase,
+        "Experiment A",
+        "Exact canary delta marker word appears here.",
+        description="Unrelated summary.",
+        verified=False,
+        stale_after=None,
+    )
+    _write_concept(
+        tmp_path,
+        body_split,
+        "Experiment B",
+        "Exact canary marker delta word appears here.",
+        description="Unrelated summary.",
+        verified=False,
+        stale_after=None,
+    )
+
+    desc_phrase = "references/doc-c-desc.md"
+    desc_split = "references/doc-d-desc.md"
+    _write_concept(
+        tmp_path,
+        desc_phrase,
+        "Reference C",
+        "General text.",
+        description="Mentions canary delta marker once.",
+    )
+    _write_concept(
+        tmp_path,
+        desc_split,
+        "Reference D",
+        "General text.",
+        description="Mentions canary marker delta once.",
+    )
+
+    tags_phrase = "references/doc-e-tags.md"
+    tags_split = "references/doc-f-tags.md"
+    _write_concept(
+        tmp_path,
+        tags_phrase,
+        "Reference E",
+        "General text.",
+        description="General summary.",
+        tags=["canary delta", "other"],
+    )
+    _write_concept(
+        tmp_path,
+        tags_split,
+        "Reference F",
+        "General text.",
+        description="General summary.",
+        tags=["canary", "other", "delta"],
+    )
+
+    vec_order = [body_phrase, body_split, desc_phrase, desc_split, tags_phrase, tags_split]
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
+    hyb_rows, _, retrieval = B.hybrid_search_page(tmp_path, "canary delta", top_k=10)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    lex_rows, _ = B._lexical_search_page(tmp_path, "canary delta", top_k=10)
+
+    hyb_by_path = {r["path"]: r for r in hyb_rows}
+    lex_by_path = {r["path"]: r for r in lex_rows}
+
+    # Exact w*2.0 BM25 phrase_score bonus preserved for body (+2.0), description (+4.0), and tags (+4.0)
+    assert hyb_by_path[body_phrase]["match"]["phrase"] is True
+    assert hyb_by_path[body_split]["match"]["phrase"] is False
+    assert hyb_by_path[body_phrase]["score"] - hyb_by_path[body_split]["score"] >= 1.9
+    assert hyb_by_path[desc_phrase]["score"] - hyb_by_path[desc_split]["score"] >= 3.9
+    assert hyb_by_path[tags_phrase]["score"] - hyb_by_path[tags_split]["score"] >= 3.9
+
+    # Non-identity phrase hit is NOT pre-damped in hybrid lexical ranking (eff=1.0), unlike pure lexical (eff<1.0)
+    assert hyb_by_path[body_phrase]["score"] > lex_by_path[body_phrase]["score"]

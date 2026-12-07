@@ -834,6 +834,7 @@ def _snippet(body: str, phrase: str, terms: tuple[str, ...], width: int = 160) -
 
 
 _SEARCH_WEIGHTS = {"path": 4.0, "title": 4.0, "aliases": 4.0, "tags": 2.0, "description": 2.0, "body": 1.0}
+_IDENTITY_PHRASE_FIELDS = frozenset(("path", "title", "aliases"))
 _POSTINGS_MEMO = 4096  # queried terms kept per snapshot, about 13 bytes per matching concept each
 _MEMO_TERM_CHARS = 64  # a longer term, which no word is, is scored per request: the memo's keys stay small
 
@@ -1065,8 +1066,9 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         for row in rows:
             row["retrieval"] = "lexical"
         return rows, len(ranked), {"mode": "lexical", "reason": why, **state}
-    # Hybrid path applies damped active quality only to exact-phrase hits (which fuse() keeps in
-    # lexical order without scaling); non-phrase active hits stay at 1.0 and are scaled once in fuse().
+    # Hybrid path applies damped active quality only to active identity-field exact-phrase hits
+    # (which fuse() keeps in lexical order without scaling); all other active hits stay at 1.0 and
+    # are scaled once in fuse().
     ranked = _rank_lexical_scored(raw_scored, apply_active_quality=False)
     lexical_paths = [entry[4][0] for entry in ranked]
     by_path = {entry[4][0]: entry for entry in ranked}
@@ -1261,6 +1263,7 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
     padded_subs = tuple((sub, _phrase_needle(sub)) for sub in subphrases)
     weights = tuple(_SEARCH_WEIGHTS.values())
     field_names = tuple(_SEARCH_WEIGHTS.keys())
+    identity_fields = tuple(name in _IDENTITY_PHRASE_FIELDS for name in field_names)
     fields_all = index.fields
     records = index.records
 
@@ -1271,11 +1274,14 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
         dfields = fields_all[doc]
         phrase_score = 0.0
         has_phrase = False
+        has_identity_phrase = False
         if check_phrase and len(mterms) == n_terms:
-            for w, text in zip(weights, dfields, strict=True):
+            for is_identity, w, text in zip(identity_fields, weights, dfields, strict=True):
                 if padded_phrase in text:
                     phrase_score += w * 2.0
                     has_phrase = True
+                    if is_identity:
+                        has_identity_phrase = True
         sub_score = 0.0
         if padded_subs and len(mterms) >= 2:
             for _sub, needle in padded_subs:
@@ -1291,7 +1297,10 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
         meta = metas[doc]
         raw_score = base_lex + phrase_score + sub_score
         knowledge_rank = ranks[doc]
-        active_phrase = has_phrase and meta["status"] != "deprecated"
+        # Hard exact-phrase pinning applies only to identity fields (path, title, aliases) so
+        # body backlinks (# Related concepts) and split descriptions retain BM25 phrase_score
+        # and truthful match["phrase"] without bypassing RRF/vector ranking.
+        active_phrase = has_identity_phrase and meta["status"] != "deprecated"
         mask = matched_fields[doc]
         match = {
             "phrase": has_phrase,
@@ -1306,8 +1315,8 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
 
 def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> list[tuple]:
     """Scale raw lexical scores once: full demotion for inactive concepts (<= RRF_INACTIVE_CAP),
-    damped active quality for pure lexical search and exact-phrase hits (which fuse() preserves
-    in lexical order), or 1.0 for non-phrase active concepts before hybrid RRF."""
+    damped active quality for pure lexical search and active identity-field exact-phrase hits
+    (which fuse() preserves in lexical order), or 1.0 for remaining active concepts before RRF."""
     ranked = []
     for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload in scored:
         if mult <= _vectors.RRF_INACTIVE_CAP:
@@ -1317,7 +1326,7 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> 
         else:
             eff = 1.0
         ranked.append((active_phrase, round(raw_score * eff, 4), knowledge_rank, generated_at, payload))
-    # Active exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
+    # Active identity-field exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
     ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
     return ranked
 
