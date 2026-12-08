@@ -962,12 +962,18 @@ SEED_PER_DAY = 10
 _SERVICE_TRAILER = re.compile(r"^(?:Changeset|Revert|Intake): \S", re.MULTILINE)
 _SERVICE_SUBJECT = re.compile(r"ingest: sources/\S.*|audit: ingest [0-9a-f]{12}|bundle: create \S+")
 # A6: the URLs, backticked names, numbers (a word that starts with a digit: dates, percentages,
-# versions, 5k) and snake_case or camelCase identifiers a correction writes must already be words
-# of the concept or of the sources it cites. A digit inside a hash or a longer word is not one.
+# versions, 5k) and underscore or mixed-case identifiers a correction writes must already be whole
+# words of the concept or of the sources it cites. Every word-like branch enforces _WORD boundaries
+# so it agrees with _known() and _counter() (preventing partial-substring self-poisoning on names
+# like _TABLE_SUFFIX, web_tutor_*, DOMContentLoaded, AIDetectorSentence, server5xxSpikes, GPT5Pro).
 _WORD = "A-Za-z0-9_"
 _TOKEN = re.compile(
-    rf"https?://[^\s)\]>\"'`]+|`([^`\n]+)`|(?<![{_WORD}])\d[{_WORD}.,:/-]*"
-    r"|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*"
+    rf"(?<![{_WORD}])https?://[^\s)\]>\"'`]+"
+    r"|`([^`\n]+)`"
+    rf"|(?<![{_WORD}])\d[{_WORD}.,:/-]*"
+    rf"|(?<![{_WORD}])(?:_+[A-Za-z0-9][{_WORD}]*|[A-Za-z][A-Za-z0-9]*_[{_WORD}]*)(?![{_WORD}])"
+    rf"|(?<![{_WORD}])(?:[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[A-Z]+[a-z0-9]+[A-Z][A-Za-z0-9]*"
+    rf"|[A-Z]{{2,}}[a-z]{{2,}}[A-Za-z0-9]*)(?![{_WORD}])"
 )
 _LINK = re.compile(r"\]\(\s*<?([^)\s>]+)|\[\[([^\]|#]+)")
 MAX_GROWTH = 1.2  # a correction's body, and each text value, grows by at most 20%
