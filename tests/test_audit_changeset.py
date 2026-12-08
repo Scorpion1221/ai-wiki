@@ -678,6 +678,113 @@ def test_a6_whole_words_decide_what_a_correction_adds() -> None:
     assert audit._narrowing(before, before.replace("seats", "`seat_count`"), known) == "D_NOVEL_TOKEN"
 
 
+def test_a6_identifier_word_boundaries_never_self_poison() -> None:
+    """Every identifier token _TOKEN extracts must match _known()'s _WORD boundary contract so a
+    zero-edit or narrowing correction never self-poisons with D_NOVEL_TOKEN."""
+    samples = [
+        "_TABLE_SUFFIX",
+        "__FAMILY_PHASE__",
+        "web_tutor_*",
+        "_mergeGuestPerson",
+        "__expSdkPreload",
+        "foo__bar",
+        "DOMContentLoaded",
+        "AIDetectorSentence",
+        "SPCheckoutStarted",
+        "ANDtoAPP",
+        "server5xxSpikes",
+        "h5ReturnPath",
+        "gpt41MiniOCR",
+        "GPT5Pro",
+        "CRC32C",
+        "WKWebView",
+        "SKAdNetwork",
+        "AFormModal",
+        "AIParaphrase",
+        "UFDbWAyc",
+        "ZXgIgh1y",
+        "barhttps://example.com/glued",
+    ]
+    for sample in samples:
+        before = f"---\ntype: Risk\ntitle: T\n---\n# Summary\n\nObserved {sample} in production logs.\n"
+        assert audit._narrowing(before, before, before) is None, sample
+        narrowed = before.replace("in production logs.", "in reported logs.")
+        assert audit._narrowing(before, narrowed, before) is None, sample
+
+
+@pytest.mark.parametrize("novel", [
+    "_NEW_TABLE_SUFFIX",
+    "__NEW_PHASE__",
+    "new_prefix_",
+    "_newHelperFn",
+    "foo_bar",
+    "foo__baz",
+    "camelCaseNew",
+    "server5xxNewSpike",
+    "h5NewReturnPath",
+    "PascalCaseNew",
+    "DOMNewLoaded",
+    "AIDetectorNew",
+    "SPNewCheckout",
+    "NEWtoAPP",
+    "GPT6Pro",
+    "CRC64C",
+    "AIParaphrase",
+    "AModal",
+    "12.5%",
+    "`fresh_metric`",
+    "https://novel.example/path",
+])
+def test_a6_novel_identifiers_still_trigger_d_novel_token(novel: str) -> None:
+    before = "---\ntype: Risk\ntitle: T\n---\n# Summary\n\nObserved baseline metric in staging.\n"
+    assert audit._narrowing(before, before, before) is None
+    after = before.replace("in staging.", f"with {novel}.")
+    assert audit._narrowing(before, after, before) == "D_NOVEL_TOKEN", novel
+
+
+def test_a6_substring_of_existing_identifier_still_triggers_d_novel_token() -> None:
+    before = "---\ntype: Risk\ntitle: T\n---\n# Summary\n\nObserved server5xxSpikes in staging.\n"
+    assert audit._narrowing(before, before, before) is None
+    after = before.replace("in staging.", "with xxSpikes.")
+    assert audit._narrowing(before, after, before) == "D_NOVEL_TOKEN"
+
+
+def test_a6_ordinary_words_dividers_and_acronyms_do_not_falsely_trigger() -> None:
+    before = "---\ntype: Risk\ntitle: T\n---\n# Summary\n\nRelease v2 API shipped via PR.\n"
+    for old, new in (
+        ("shipped", "reported"),
+        ("v2", "v3"),
+        ("v2", "V3"),
+        ("API", "SDK"),
+        ("API", "APIs"),
+        ("PR", "PRs"),
+        ("PR", "URLs"),
+        ("PR", "IDs"),
+        ("PR.", "PR.\n\n___"),
+    ):
+        after = before.replace(old, new)
+        assert audit._narrowing(before, after, before) is None, f"{old} -> {new}"
+
+
+def test_a6_caveat_removed_tracks_whole_word_underscored_and_acronym_identifiers() -> None:
+    for ident in ("_TABLE_SUFFIX", "DOMContentLoaded", "server5xxSpikes", "GPT5Pro"):
+        before = (
+            "---\ntype: Risk\ntitle: T\n---\n# Summary\n\n"
+            f"- 初步观测显示 {ident} 存在延迟，尚不能据此判定根因。\n"
+            "- 其余指标不变。\n"
+        )
+        dropped_hedge = before.replace(
+            f"- 初步观测显示 {ident} 存在延迟，尚不能据此判定根因。\n",
+            f"- {ident} 存在延迟。\n",
+        )
+        dropped_whole = before.replace(
+            f"- 初步观测显示 {ident} 存在延迟，尚不能据此判定根因。\n",
+            "",
+        )
+        assert audit._narrowing(before, dropped_hedge, before) == "D_CAVEAT_REMOVED", ident
+        assert audit._narrowing(before, dropped_whole, before) is None, ident
+
+
 def test_a6_content_keys_narrow_like_the_body() -> None:
     before = ("---\ntype: Metric\ntitle: T\ndescription: Released to all users and won\ntags: [a, b]\n"
               "confidence: medium\ncontradictions: [x.md]\ncontested: true\n---\n# Summary\n\nBody.\n")
