@@ -1,4 +1,4 @@
-"""Tests for deterministic superseded readout & rolling ops snapshot retirement."""
+"""Tests for deterministic superseded readout, rolling ops, and periodic report retirement."""
 from __future__ import annotations
 
 import importlib.util
@@ -41,7 +41,7 @@ def test_retires_older_cumulative_readouts_and_rolling_ops_but_keeps_periodic_re
     # Rolling ops snapshot -> retire older 1, keep latest
     _doc(tmp_path / "references" / "daily-model-patrol-2026-11-09.md")
     _doc(tmp_path / "references" / "daily-model-patrol-2026-11-23.md")
-    # Periodic weekly/daily business reports -> NEVER auto-retired
+    # Periodic weekly/daily business reports within retention window (4 weekly / 7 daily) -> stay stable
     _doc(tmp_path / "references" / "solvely-product-weekly-2026-03-06.md")
     _doc(tmp_path / "references" / "solvely-product-weekly-2026-11-27.md")
     _doc(tmp_path / "references" / "ai-writing-daily-report-la-2026-11-15.md")
@@ -64,9 +64,221 @@ def test_retires_older_cumulative_readouts_and_rolling_ops_but_keeps_periodic_re
                         .read_text(encoding="utf-8")).frontmatter
     assert fm["status"] == "deprecated"
     assert fm["superseded_by"] == "experiments/web-lp-interactive-readout-269h-2026-12-01.md"
-    # Latest stays stable; periodic reports stay stable; second run is an idempotent no-op.
+    # Latest stays stable; periodic reports within window stay stable; second run is an idempotent no-op.
     assert parse_document((tmp_path / "experiments" / "web-lp-interactive-readout-269h-2026-12-01.md")
                           .read_text(encoding="utf-8")).frontmatter["status"] == "stable"
     assert parse_document((tmp_path / "references" / "solvely-product-weekly-2026-03-06.md")
                           .read_text(encoding="utf-8")).frontmatter["status"] == "stable"
     assert MOD.find_superseded(tmp_path) == []
+
+
+def test_metrics_dir_and_expanded_a_class_rolling_ops_chains(tmp_path: Path) -> None:
+    # 1. experiments/web-non-writing-experiments-patrol-*
+    _doc(tmp_path / "experiments" / "web-non-writing-experiments-patrol-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "web-non-writing-experiments-patrol-2026-12-08.md")
+    # 2. references/exam-prep-sat-act-sem-daily-*
+    _doc(tmp_path / "references" / "exam-prep-sat-act-sem-daily-2026-11-22.md")
+    _doc(tmp_path / "references" / "exam-prep-sat-act-sem-daily-2026-12-07.md")
+    # 3. metrics/android-google-play-daily-paid-and-trials-14d-waio-5192-*
+    _doc(tmp_path / "metrics" / "android-google-play-daily-paid-and-trials-14d-waio-5192-2026-11-30.md")
+    _doc(tmp_path / "metrics" / "android-google-play-daily-paid-and-trials-14d-waio-5192-2026-12-08.md")
+    # 4. references/ios-cpa-dashboard-daily-*
+    _doc(tmp_path / "references" / "ios-cpa-dashboard-daily-2026-11-30.md")
+    _doc(tmp_path / "references" / "ios-cpa-dashboard-daily-2026-12-07.md")
+    # 5. references/ai-writing-models-dataset-lineage-map-* (including 7-char commit SHA)
+    _doc(tmp_path / "references" / "ai-writing-models-dataset-lineage-map-2026-11-28.md")
+    _doc(tmp_path / "references" / "ai-writing-models-dataset-lineage-map-2026-12-03.md")
+    _doc(tmp_path / "references" / "ai-writing-models-dataset-lineage-map-28c3f2d-2026-12-07.md")
+    # Guard: a 7-letter all-alpha word (no digit) must NOT be stripped as a commit SHA
+    _doc(tmp_path / "references" / "ai-writing-models-dataset-lineage-map-deafbed-2026-12-09.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/web-non-writing-experiments-patrol-2026-12-01.md",
+         "experiments/web-non-writing-experiments-patrol-2026-12-08.md"),
+        ("metrics/android-google-play-daily-paid-and-trials-14d-waio-5192-2026-11-30.md",
+         "metrics/android-google-play-daily-paid-and-trials-14d-waio-5192-2026-12-08.md"),
+        ("references/ai-writing-models-dataset-lineage-map-2026-11-28.md",
+         "references/ai-writing-models-dataset-lineage-map-28c3f2d-2026-12-07.md"),
+        ("references/ai-writing-models-dataset-lineage-map-2026-12-03.md",
+         "references/ai-writing-models-dataset-lineage-map-28c3f2d-2026-12-07.md"),
+        ("references/exam-prep-sat-act-sem-daily-2026-11-22.md",
+         "references/exam-prep-sat-act-sem-daily-2026-12-07.md"),
+        ("references/ios-cpa-dashboard-daily-2026-11-30.md",
+         "references/ios-cpa-dashboard-daily-2026-12-07.md"),
+    ]
+
+
+def test_periodic_report_retention_windows_and_floor_semantics(tmp_path: Path) -> None:
+    # Weekly report: keep_latest=4 (6 files -> retire oldest 2)
+    for d in ("2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20", "2026-11-27", "2026-12-04"):
+        _doc(tmp_path / "references" / f"solvely-product-weekly-{d}.md")
+    # Daily report chains: keep_latest=7 (9 files -> retire oldest 2; 8 files -> retire oldest 1)
+    for day in range(1, 10):
+        _doc(tmp_path / "references" / f"ai-writing-daily-report-la-2026-12-0{day}.md")
+    for day in range(1, 9):
+        _doc(tmp_path / "references" / f"web-sem-solver-aio-daily-2026-11-1{day}.md")
+    for day in range(1, 10):
+        _doc(tmp_path / "metrics" / f"sem-next-day-vs-7day-reading-2026-11-1{day}-cohort.md")
+    # Non-cohort sibling must NOT join the -cohort chain
+    _doc(tmp_path / "metrics" / "sem-next-day-vs-7day-reading-2026-11-29.md")
+    for day in range(1, 9):
+        _doc(tmp_path / "references" / f"ios-meta-feed-ads-daily-2026-11-1{day}.md")
+    # Unconfigured periodic report chain -> NEVER retired
+    for day in range(1, 10):
+        _doc(tmp_path / "references" / f"other-periodic-digest-2026-11-1{day}.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("metrics/sem-next-day-vs-7day-reading-2026-11-11-cohort.md",
+         "metrics/sem-next-day-vs-7day-reading-2026-11-19-cohort.md"),
+        ("metrics/sem-next-day-vs-7day-reading-2026-11-12-cohort.md",
+         "metrics/sem-next-day-vs-7day-reading-2026-11-19-cohort.md"),
+        ("references/ai-writing-daily-report-la-2026-12-01.md",
+         "references/ai-writing-daily-report-la-2026-12-09.md"),
+        ("references/ai-writing-daily-report-la-2026-12-02.md",
+         "references/ai-writing-daily-report-la-2026-12-09.md"),
+        ("references/ios-meta-feed-ads-daily-2026-11-11.md",
+         "references/ios-meta-feed-ads-daily-2026-11-18.md"),
+        ("references/solvely-product-weekly-2026-10-30.md",
+         "references/solvely-product-weekly-2026-12-04.md"),
+        ("references/solvely-product-weekly-2026-11-06.md",
+         "references/solvely-product-weekly-2026-12-04.md"),
+        ("references/web-sem-solver-aio-daily-2026-11-11.md",
+         "references/web-sem-solver-aio-daily-2026-11-18.md"),
+    ]
+
+    # Explicit keep_latest=0/1 never shrinks periodic retention below configured window
+    assert MOD.find_superseded(tmp_path, keep_latest=0) == plan
+    assert MOD.find_superseded(tmp_path, keep_latest=1) == plan
+    # Explicit keep_latest=5 expands weekly retention to 5 while keeping daily floor at 7
+    plan_k5 = MOD.find_superseded(tmp_path, keep_latest=5)
+    weekly_retired = [p["path"] for p in plan_k5 if p["chain"] == "references/solvely-product-weekly"]
+    daily_retired = [p["path"] for p in plan_k5 if p["chain"] == "references/ai-writing-daily-report-la"]
+    assert weekly_retired == ["references/solvely-product-weekly-2026-10-30.md"]
+    assert len(daily_retired) == 2
+
+
+def test_cutoff_boundary_same_day_tie_not_retired(tmp_path: Path) -> None:
+    # Weekly keep_latest=4 with 6 files where rows[-4] and rows[-5] share end date 2026-11-13
+    for stem in (
+        "solvely-product-weekly-2026-11-06",
+        "solvely-product-weekly-2026-11-10-to-13",
+        "solvely-product-weekly-2026-11-13",
+        "solvely-product-weekly-2026-11-20",
+        "solvely-product-weekly-2026-11-27",
+        "solvely-product-weekly-2026-12-04",
+    ):
+        _doc(tmp_path / "references" / f"{stem}.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    # Only 2026-11-06 (< cutoff 2026-11-13) is retired; neither 2026-11-13 sibling is arbitrarily retired.
+    assert [p["path"] for p in plan] == ["references/solvely-product-weekly-2026-11-06.md"]
+
+
+def test_date_ranges_resolution_and_validation(tmp_path: Path) -> None:
+    # -to-DD range superseded by newer single-day snapshot
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-18-to-20.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-23.md")
+    # -to-MM-DD range across month boundary
+    _doc(tmp_path / "references" / "solvely-test-release-sync-2026-11-28-to-12-02.md")
+    _doc(tmp_path / "references" / "solvely-test-release-sync-2026-12-07.md")
+    # Cross-year -to-MM-DD rollover: 2026-12-28-to-01-03 ends 2027-01-03 > 2026-12-30
+    _doc(tmp_path / "references" / "web-production-deploy-manifest-2026-12-30.md")
+    _doc(tmp_path / "references" / "web-production-deploy-manifest-2026-12-28-to-01-03.md")
+    # Same end-date tie: 2026-11-18-to-20 vs 2026-11-20 -> neither retired
+    _doc(tmp_path / "risks" / "solver-gemini-proxy-daily-2026-11-18-to-20.md")
+    _doc(tmp_path / "risks" / "solver-gemini-proxy-daily-2026-11-20.md")
+    # Invalid / inverted dates must be ignored
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-31.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-20-to-18.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-20-to-2026-11-18.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"], p["date"], p["latest_date"]) for p in plan] == [
+        ("references/daily-model-patrol-2026-11-18-to-20.md",
+         "references/daily-model-patrol-2026-11-23.md",
+         "2026-11-20", "2026-11-23"),
+        ("references/solvely-test-release-sync-2026-11-28-to-12-02.md",
+         "references/solvely-test-release-sync-2026-12-07.md",
+         "2026-12-02", "2026-12-07"),
+        ("references/web-production-deploy-manifest-2026-12-30.md",
+         "references/web-production-deploy-manifest-2026-12-28-to-01-03.md",
+         "2026-12-30", "2027-01-03"),
+    ]
+    assert MOD.chain_key("references", "daily-model-patrol-2026-11-31") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-18") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-11-18") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-10-18") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-2026-11-18") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2026-12-28-to-02-29") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2027-12-28-to-02-29") == (
+        "references", "daily-model-patrol", "2028-02-29"
+    )
+    assert MOD.chain_key("references", "daily-model-patrol-2026-12-28-to-2027-01-03") == (
+        "references", "daily-model-patrol", "2027-01-03"
+    )
+
+
+def test_readout_pre_post_durations_and_same_day_comparison(tmp_path: Path) -> None:
+    # Pre-readout duration matches post-readout duration in same chain
+    _doc(tmp_path / "experiments" / "web-whiteboard-topic-45h-readout-2026-11-11.md")
+    _doc(tmp_path / "experiments" / "web-whiteboard-topic-readout-410h-2026-11-27.md")
+    # Same-day readout: 20h supersedes 12h, and 0h is handled as an explicit duration (not None)
+    _doc(tmp_path / "experiments" / "humanizer-en-writehuman-v21-v5-readout-12h-2026-11-25.md")
+    _doc(tmp_path / "experiments" / "humanizer-en-writehuman-v21-v5-readout-20h-2026-11-25.md")
+    _doc(tmp_path / "experiments" / "zero-hour-exp-readout-0h-2026-12-03.md")
+    _doc(tmp_path / "experiments" / "zero-hour-exp-readout-12h-2026-12-03.md")
+    # Same-day mixed unit: 1d (24h) supersedes 12h, but 24h vs 1d ties (neither retired)
+    _doc(tmp_path / "experiments" / "mixed-unit-exp-readout-12h-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "mixed-unit-exp-readout-1d-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "tied-unit-exp-readout-24h-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "tied-unit-exp-readout-1d-2026-12-01.md")
+    # Same-day missing duration: 12h retires to 20h, while durationless sibling stays stable
+    _doc(tmp_path / "experiments" / "partial-dur-exp-readout-2026-12-02.md")
+    _doc(tmp_path / "experiments" / "partial-dur-exp-readout-12h-2026-12-02.md")
+    _doc(tmp_path / "experiments" / "partial-dur-exp-readout-20h-2026-12-02.md")
+    # Pre-readout with -waio- suffix
+    _doc(tmp_path / "experiments" / "foo-exp-24h-readout-waio-1234-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "foo-exp-readout-72h-waio-1234-2026-12-03.md")
+    # Negative guards: non-adjacent tokens (-3d-model-, -7d-cancel, -24h-pay-rate-, fractional -2-2d) must NOT collide
+    _doc(tmp_path / "experiments" / "web-wt-3d-model-readout-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "web-wt-model-readout-2026-12-05.md")
+    _doc(tmp_path / "experiments" / "detector-readout-7d-cancel-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "detector-readout-2026-12-05.md")
+    _doc(tmp_path / "experiments" / "ios-24h-pay-rate-readout-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "ios-pay-rate-readout-2026-12-05.md")
+    _doc(tmp_path / "experiments" / "web-checkout-readout-2-2d-2026-11-16.md")
+    _doc(tmp_path / "experiments" / "web-checkout-readout-24d-2026-12-08.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/foo-exp-24h-readout-waio-1234-2026-12-01.md",
+         "experiments/foo-exp-readout-72h-waio-1234-2026-12-03.md"),
+        ("experiments/humanizer-en-writehuman-v21-v5-readout-12h-2026-11-25.md",
+         "experiments/humanizer-en-writehuman-v21-v5-readout-20h-2026-11-25.md"),
+        ("experiments/mixed-unit-exp-readout-12h-2026-12-01.md",
+         "experiments/mixed-unit-exp-readout-1d-2026-12-01.md"),
+        ("experiments/partial-dur-exp-readout-12h-2026-12-02.md",
+         "experiments/partial-dur-exp-readout-20h-2026-12-02.md"),
+        ("experiments/web-whiteboard-topic-45h-readout-2026-11-11.md",
+         "experiments/web-whiteboard-topic-readout-410h-2026-11-27.md"),
+        ("experiments/zero-hour-exp-readout-0h-2026-12-03.md",
+         "experiments/zero-hour-exp-readout-12h-2026-12-03.md"),
+    ]
+
+
+def test_chain_key_backwards_compatible_three_tuple() -> None:
+    assert MOD.chain_key("metrics", "android-google-play-daily-paid-and-trials-14d-waio-5192-2026-12-08") == (
+        "metrics", "android-google-play-daily-paid-and-trials", "2026-12-08"
+    )
+    assert MOD.chain_key("metrics", "sem-next-day-vs-7day-reading-2026-11-29-cohort") == (
+        "metrics", "sem-next-day-vs-7day-reading-cohort", "2026-11-29"
+    )
+    assert MOD.chain_key("references", "solvely-product-weekly-2026-12-04") == (
+        "references", "solvely-product-weekly", "2026-12-04"
+    )
+    assert MOD.chain_key("experiments", "web-whiteboard-topic-45h-readout-2026-11-11") == (
+        "experiments", "web-whiteboard-topic-readout", "2026-11-11"
+    )
+    assert MOD.chain_key("references", "unconfigured-weekly-2026-12-04") is None

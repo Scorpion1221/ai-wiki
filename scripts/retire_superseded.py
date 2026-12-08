@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministically deprecate older intermediate snapshots in cumulative readout and rolling ops chains.
+"""Deterministically deprecate older intermediate snapshots in readout, rolling ops, and periodic report chains.
 
-Runs with stdlib only (no LLM). Scans a bundle's ``experiments/``, ``references/``, and ``risks/``
-for exact dated chains of:
-  1. Cumulative experiment readouts (``experiments/*-readout-*-YYYY-MM-DD.md``), and
-  2. Rolling operational status/manifest snapshots (``daily-model-patrol``,
-     ``solvely-test-release-sync``, ``web-production-deploy-manifest``,
-     ``solver-gemini-proxy-daily``).
+Runs with stdlib only (no LLM). Scans a bundle's ``experiments/``, ``references/``, ``risks/``,
+and ``metrics/`` for dated chains of:
+  1. Cumulative experiment readouts (``experiments/*readout*`` with optional pre-/post-readout
+     ``-Nh``/``-Nd`` durations; same-day readouts compare extracted hours so e.g. ``20h`` supersedes
+     ``12h`` while equal or durationless siblings stay untouched),
+  2. Rolling operational / cumulative status snapshots (``keep_latest=1``), and
+  3. Configured periodic daily/weekly business reports with explicit retention windows
+     (``keep_latest=4`` weekly, ``keep_latest=7`` daily; unconfigured periodic reports are never
+     auto-retired).
 
-When a chain has two or more ``status: stable`` concepts on different dates, every older snapshot
-is marked ``status: deprecated`` with ``superseded_by: <latest>`` so current-fact search stays
-focused on the latest reading while keeping full historical recall (at the deprecated ranking tier).
+Supports single dates (``-YYYY-MM-DD``), date ranges (``-YYYY-MM-DD-to-[YYYY-][MM-]DD``, sorted
+by resolved end date), and ``-cohort`` tails. Every retired snapshot is marked ``status: deprecated``
+with ``superseded_by: <latest>`` so current-fact search stays focused on the latest reading while
+keeping full historical recall at the deprecated ranking tier.
 
 Usage:
     python3 scripts/retire_superseded.py --bundle /home/admin/solvely-wiki            # dry-run
@@ -20,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import glob
 import json
 import re
@@ -27,32 +32,156 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
-DATE_RE = re.compile(r"^(.*?)-(20\d{2}-\d{2}-\d{2})$")
+SCAN_DIRS = ("experiments", "references", "risks", "metrics")
+
+DATE_RE = re.compile(
+    r"^(.+?)-(20\d{2}-\d{2}-\d{2})"
+    r"(?:-to-((?:20\d{2}-)?\d{2}(?:-\d{2})?))?"
+    r"(-cohort)?$"
+)
 FM_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 STATUS_RE = re.compile(r"^(status:\s*)(\S+)(.*)$", re.M)
 SUPERSEDED_RE = re.compile(r"^superseded_by:.*$", re.M)
+
+WAIO_TAIL_RE = re.compile(r"-waio-\d+$")
+TRAILING_DUR_RE = re.compile(r"-\d+[hd]$")
+POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(\d+)([hd])$")
+PRE_READOUT_DUR_RE = re.compile(r"-(\d+)([hd])(?=-readout(?:$|-))")
+SHA_TAIL_RE = re.compile(r"-([0-9a-f]{7})$")
+
+# A-class rolling/cumulative status chains: keep latest 1 stable snapshot.
 ROLLING_OPS_BASES = frozenset({
     "daily-model-patrol",
     "solvely-test-release-sync",
     "web-production-deploy-manifest",
     "solver-gemini-proxy-daily",
+    "web-non-writing-experiments-patrol",
+    "exam-prep-sat-act-sem-daily",
+    "android-google-play-daily-paid-and-trials",
+    "ios-cpa-dashboard-daily",
+    "ai-writing-models-dataset-lineage-map",
 })
+
+# B-class periodic business reports with owner-approved rolling retention windows.
+PERIODIC_REPORT_KEEP: dict[str, int] = {
+    "solvely-product-weekly": 4,
+    "ai-writing-daily-report-la": 7,
+    "web-sem-solver-aio-daily": 7,
+    "sem-next-day-vs-7day-reading-cohort": 7,
+    "ios-meta-feed-ads-daily": 7,
+}
+
+# Max calendar span allowed when rolling a cross-year -to-MM-DD end date into start.year + 1.
+_MAX_CROSS_YEAR_ROLLOVER_DAYS = 120
+
+
+class _ChainEntry(NamedTuple):
+    directory: str
+    base: str
+    end_date: str
+    duration_hours: int | None
+    keep_latest: int
+
+
+def _resolve_end_date(start_str: str, end_part: str | None) -> str | None:
+    """Validate and resolve a single date or ``-to-...`` range to its ISO ``YYYY-MM-DD`` end date."""
+    try:
+        start = datetime.date.fromisoformat(start_str)
+    except ValueError:
+        return None
+    if not end_part:
+        return start_str
+
+    if len(end_part) == 2:
+        try:
+            end = datetime.date.fromisoformat(f"{start.year:04d}-{start.month:02d}-{end_part}")
+        except ValueError:
+            return None
+        return end.isoformat() if end >= start else None
+
+    if len(end_part) == 5:
+        try:
+            end = datetime.date.fromisoformat(f"{start.year:04d}-{end_part}")
+        except ValueError:
+            if end_part != "02-29":
+                return None
+            try:
+                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+            except ValueError:
+                return None
+        if end < start:
+            try:
+                rolled = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+            except ValueError:
+                return None
+            if (rolled - start).days <= _MAX_CROSS_YEAR_ROLLOVER_DAYS:
+                return rolled.isoformat()
+            return None
+        return end.isoformat()
+
+    if len(end_part) == 10:
+        try:
+            end = datetime.date.fromisoformat(end_part)
+        except ValueError:
+            return None
+        return end.isoformat() if end >= start else None
+
+    return None
+
+
+def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
+    """Parse ``stem`` into a retirable chain entry, or return ``None`` if not eligible."""
+    match = DATE_RE.match(stem)
+    if not match:
+        return None
+    base, start_str, end_part, cohort_tail = match.groups()
+    end_date = _resolve_end_date(start_str, end_part)
+    if not end_date:
+        return None
+
+    base_norm = WAIO_TAIL_RE.sub("", base + (cohort_tail or ""))
+    duration_hours: int | None = None
+
+    if directory == "experiments" and "readout" in base_norm:
+        post = POST_READOUT_DUR_RE.match(base_norm)
+        if post:
+            base_norm = post.group(1)
+            val, unit = int(post.group(2)), post.group(3)
+            duration_hours = val * 24 if unit == "d" else val
+        else:
+            pre = PRE_READOUT_DUR_RE.search(base_norm)
+            if pre:
+                base_norm = base_norm[:pre.start()] + base_norm[pre.end():]
+                val, unit = int(pre.group(1)), pre.group(2)
+                duration_hours = val * 24 if unit == "d" else val
+        base_norm = WAIO_TAIL_RE.sub("", base_norm)
+    else:
+        base_norm = TRAILING_DUR_RE.sub("", base_norm)
+        base_norm = WAIO_TAIL_RE.sub("", base_norm)
+        if base_norm not in ROLLING_OPS_BASES:
+            sha_match = SHA_TAIL_RE.search(base_norm)
+            if sha_match and any(ch.isdigit() for ch in sha_match.group(1)):
+                candidate = base_norm[:sha_match.start()]
+                if candidate in ROLLING_OPS_BASES:
+                    base_norm = candidate
+
+    if base_norm in ROLLING_OPS_BASES:
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, 1)
+    if base_norm in PERIODIC_REPORT_KEEP:
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, PERIODIC_REPORT_KEEP[base_norm])
+    if directory == "experiments" and "readout" in base_norm:
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, 1)
+    return None
 
 
 def chain_key(directory: str, stem: str) -> tuple[str, str, str] | None:
     """Return ``(directory, normalized_base, YYYY-MM-DD)`` if ``stem`` belongs to a retirable chain."""
-    match = DATE_RE.match(stem)
-    if not match:
+    entry = _parse_chain(directory, stem)
+    if entry is None:
         return None
-    base, stamped = match.group(1), match.group(2)
-    base_norm = re.sub(r"-waio-\d+$", "", base)
-    base_norm = re.sub(r"-\d+[hd]$", "", base_norm)
-    is_exp_readout = directory == "experiments" and "readout" in base_norm
-    is_rolling_ops = base_norm in ROLLING_OPS_BASES
-    if is_exp_readout or is_rolling_ops:
-        return directory, base_norm, stamped
-    return None
+    return entry.directory, entry.base, entry.end_date
 
 
 def _frontmatter_status(text: str) -> str | None:
@@ -64,15 +193,22 @@ def _frontmatter_status(text: str) -> str | None:
 
 
 def find_superseded(bundle: Path, *, keep_latest: int = 1) -> list[dict[str, str]]:
-    """Find ``status: stable`` concepts superseded by a newer ``stable`` concept in the same chain."""
-    chains: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-    for directory in ("experiments", "references", "risks"):
+    """Find ``status: stable`` concepts superseded by a newer ``stable`` concept in the same chain.
+
+    ``keep_latest`` sets the minimum number of newest snapshots to keep stable per chain; chains
+    in ``PERIODIC_REPORT_KEEP`` never keep fewer than their configured retention window.
+    """
+    min_keep = max(1, keep_latest)
+    chains: dict[tuple[str, str], list[tuple[str, int | None, str]]] = defaultdict(list)
+    chain_keeps: dict[tuple[str, str], int] = {}
+
+    for directory in SCAN_DIRS:
         folder = bundle / directory
         if not folder.is_dir():
             continue
         for path in sorted(folder.glob("*.md")):
-            key = chain_key(directory, path.stem)
-            if key is None:
+            entry = _parse_chain(directory, path.stem)
+            if entry is None:
                 continue
             try:
                 text = path.read_text(encoding="utf-8")
@@ -80,17 +216,25 @@ def find_superseded(bundle: Path, *, keep_latest: int = 1) -> list[dict[str, str
                 continue
             if _frontmatter_status(text) != "stable":
                 continue
-            chains[(key[0], key[1])].append((key[2], f"{directory}/{path.name}"))
+            key = (entry.directory, entry.base)
+            chains[key].append((entry.end_date, entry.duration_hours, f"{directory}/{path.name}"))
+            chain_keeps[key] = entry.keep_latest
 
     plan: list[dict[str, str]] = []
     for (directory, base), rows in sorted(chains.items()):
-        rows.sort()
-        if len(rows) <= keep_latest:
+        effective_keep = max(min_keep, chain_keeps[(directory, base)])
+        rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1], row[2]))
+        if len(rows) <= effective_keep:
             continue
-        latest_date, latest_rel = rows[-1]
-        for old_date, old_rel in rows[:-keep_latest]:
-            if old_date == latest_date:
-                continue  # never retire same-day sibling arbitrarily
+        latest_date, _, latest_rel = rows[-1]
+        cutoff_date, cutoff_dur, _ = rows[-effective_keep]
+        for old_date, old_dur, old_rel in rows[:-effective_keep]:
+            if old_date > cutoff_date:
+                continue
+            if old_date == cutoff_date:
+                # Same-day tie at cutoff: retire only when both carry explicit durations and old < cutoff.
+                if old_dur is None or cutoff_dur is None or old_dur >= cutoff_dur:
+                    continue
             plan.append({
                 "path": old_rel,
                 "superseded_by": latest_rel,
@@ -132,7 +276,12 @@ def _active_jobs(bundle: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--bundle", required=True, help="path to OKF v0.2 bundle root")
-    parser.add_argument("--keep-latest", type=int, default=1, help="newest snapshots to keep stable per chain")
+    parser.add_argument(
+        "--keep-latest",
+        type=int,
+        default=1,
+        help="minimum newest snapshots to keep stable per chain (periodic chains keep their configured window)",
+    )
     parser.add_argument("--apply", action="store_true", help="write deprecation changes to disk (default: dry-run)")
     parser.add_argument("--commit", action="store_true", help="commit changes to the bundle git repository")
     parser.add_argument("--push", action="store_true", help="push after committing (requires --commit)")
