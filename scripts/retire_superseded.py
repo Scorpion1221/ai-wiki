@@ -47,6 +47,7 @@ SUPERSEDED_RE = re.compile(r"^superseded_by:.*$", re.M)
 
 WAIO_TAIL_RE = re.compile(r"-waio-\d+$")
 TRAILING_DUR_RE = re.compile(r"-\d+[hd]$")
+TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
 POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(\d+)([hd])$")
 PRE_READOUT_DUR_RE = re.compile(r"-(\d+)([hd])(?=-readout(?:$|-))")
 SHA_TAIL_RE = re.compile(r"-([0-9a-f]{7})$")
@@ -108,17 +109,16 @@ def _resolve_end_date(start_str: str, end_part: str | None) -> str | None:
             if end_part != "02-29":
                 return None
             try:
-                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+                rolled = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
             except ValueError:
                 return None
+            return rolled.isoformat() if (rolled - start).days <= _MAX_CROSS_YEAR_ROLLOVER_DAYS else None
         if end < start:
             try:
                 rolled = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
             except ValueError:
                 return None
-            if (rolled - start).days <= _MAX_CROSS_YEAR_ROLLOVER_DAYS:
-                return rolled.isoformat()
-            return None
+            return rolled.isoformat() if (rolled - start).days <= _MAX_CROSS_YEAR_ROLLOVER_DAYS else None
         return end.isoformat()
 
     if len(end_part) == 10:
@@ -152,11 +152,10 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
             duration_hours = val * 24 if unit == "d" else val
         else:
             pre = PRE_READOUT_DUR_RE.search(base_norm)
-            if pre:
+            if pre and not TRAILING_INT_RE.search(base_norm[:pre.start()]):
                 base_norm = base_norm[:pre.start()] + base_norm[pre.end():]
                 val, unit = int(pre.group(1)), pre.group(2)
                 duration_hours = val * 24 if unit == "d" else val
-        base_norm = WAIO_TAIL_RE.sub("", base_norm)
     else:
         base_norm = TRAILING_DUR_RE.sub("", base_norm)
         base_norm = WAIO_TAIL_RE.sub("", base_norm)
@@ -229,8 +228,6 @@ def find_superseded(bundle: Path, *, keep_latest: int = 1) -> list[dict[str, str
         latest_date, _, latest_rel = rows[-1]
         cutoff_date, cutoff_dur, _ = rows[-effective_keep]
         for old_date, old_dur, old_rel in rows[:-effective_keep]:
-            if old_date > cutoff_date:
-                continue
             if old_date == cutoff_date:
                 # Same-day tie at cutoff: retire only when both carry explicit durations and old < cutoff.
                 if old_dur is None or cutoff_dur is None or old_dur >= cutoff_dur:

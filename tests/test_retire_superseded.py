@@ -212,6 +212,12 @@ def test_date_ranges_resolution_and_validation(tmp_path: Path) -> None:
     assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-10-18") is None
     assert MOD.chain_key("references", "daily-model-patrol-2026-11-20-to-2026-11-18") is None
     assert MOD.chain_key("references", "daily-model-patrol-2026-12-28-to-02-29") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2027-02-25-to-02-29") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2027-03-05-to-02-29") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2027-10-31-to-02-29") is None
+    assert MOD.chain_key("references", "daily-model-patrol-2027-11-01-to-02-29") == (
+        "references", "daily-model-patrol", "2028-02-29"
+    )
     assert MOD.chain_key("references", "daily-model-patrol-2027-12-28-to-02-29") == (
         "references", "daily-model-patrol", "2028-02-29"
     )
@@ -250,6 +256,9 @@ def test_readout_pre_post_durations_and_same_day_comparison(tmp_path: Path) -> N
     _doc(tmp_path / "experiments" / "ios-pay-rate-readout-2026-12-05.md")
     _doc(tmp_path / "experiments" / "web-checkout-readout-2-2d-2026-11-16.md")
     _doc(tmp_path / "experiments" / "web-checkout-readout-24d-2026-12-08.md")
+    _doc(tmp_path / "experiments" / "web-checkout-2-2d-readout-2026-11-16.md")
+    _doc(tmp_path / "experiments" / "web-checkout-2-5d-readout-2026-11-16.md")
+    _doc(tmp_path / "experiments" / "web-checkout-2-readout-2026-11-20.md")
 
     plan = MOD.find_superseded(tmp_path)
     assert [(p["path"], p["superseded_by"]) for p in plan] == [
