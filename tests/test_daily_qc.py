@@ -70,10 +70,15 @@ class Bundle:
                  created=at(hours), finished=at(hours - 0.01),
                  reviews=[{"path": p, "verdict": v, "outcome": v} for p, v in zip(paths, verdicts, strict=True)])
 
-    def triage(self, review_id: str, hours: float, verdict: str, claims: int = 0, item: str | None = None) -> None:
-        (self.root / ".okf" / "triage" / f"tr_{review_id}.json").write_text(json.dumps({
+    def triage(self, review_id: str, hours: float, verdict: str, claims: int = 0, item: str | None = None,
+               *, judged_status: str | None = None) -> None:
+        rec: dict = {
             "id": f"tr_{review_id}", "verdict": verdict, "missed": [{"claim": "c"}] * claims, "principal": AUDITOR,
-            "run": AUDIT_RUN, "status": "done", "at": at(hours), **({"item": item} if item else {})}))
+            "run": AUDIT_RUN, "status": "done", "at": at(hours), **({"item": item} if item else {}),
+        }
+        if judged_status is not None:
+            rec["judged"] = {"status": judged_status, "by": MAINTAINER, "at": at(hours + 1), "run": RUN}
+        (self.root / ".okf" / "triage" / f"tr_{review_id}.json").write_text(json.dumps(rec))
 
 
 def full_day(bundle: Bundle) -> None:
@@ -122,6 +127,7 @@ def test_a_full_run_meets_the_bar_and_the_misses_are_flagged(bundle: Bundle) -> 
     assert a["concepts"] == 100 and a["verdicts"]["verified"] == 35 and a["triage_verdicts"] == {"missed": 18,
                                                                                                 "upheld": 2}
     assert a["triage_by_origin"] == {"issue": {"missed": 18, "upheld": 2}}
+    assert a["triage_by_outcome"] == {"skipped": {"missed": 18, "upheld": 2}}
     assert a["first_reviews"] == {"verified": 35, "corrected": 40, "unverified": 25} and a["re_reviews"] == {}
     assert grades(result) == {"运行时长": "ok", "处理条目": "ok", "首次过 gate": "ok", "跳过+合并占比": "ok",
                               "概念审查": "ok", "首审通过率": "ok", "重审通过率": "ok",
@@ -345,7 +351,7 @@ def test_the_card_is_one_message_coloured_by_the_worst_row(bundle: Bundle) -> No
     assert card["header"]["template"] == "yellow" and "有偏离" in card["header"]["title"]["content"]
     text = "\n".join(e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown")
     assert "⚠️ **triage 全局漏判率**：18/150（12.0%，18 处遗漏）" in text and "（预期 ≤ 10%" in text
-    assert "✅ **triage 复核抽查**：18/20（90.0% · issue 18/20 90.0%）" in text
+    assert "✅ **triage 复核抽查**：18/20（90.0% · skipped 18/20 90.0% · issue 18/20 90.0%）" in text
     assert "10-29 10:30 → 10-30 10:30" in text
 
 
@@ -363,16 +369,68 @@ def test_a_missing_bundle_is_an_error_not_a_clean_day(tmp_path: Path) -> None:
 
 
 def test_a_run_that_spends_its_item_budget_stopped_on_purpose(bundle: Bundle, monkeypatch) -> None:
-    # 11-03: 200 items in 162 minutes, stopped on max_items, 20 new items still ready.
+    # Default --run-items matches the live 200-item budget: 100 items in a short span is still bad,
+    # while 200 items in a short span stopped by design on its budget.
     monkeypatch.setitem(globals(), "NOW", datetime.now(UTC).replace(microsecond=0))
     for i in range(100):
-        bundle.close("curated", 7.9 - i * 0.02)
-        bundle.changeset(f"c{i:011d}", 7.9 - i * 0.02)
+        bundle.close("curated", 7.9 - i * 0.01)
+        bundle.changeset(f"c{i:011d}", 7.9 - i * 0.01)
     for _i in range(20):
         bundle.item("ready", created=at(1))
+    assert {row["check"]: row["grade"] for row in qc(bundle)[1]["rows"]}["运行时长"] == "bad"
+    for i in range(100, 200):
+        bundle.close("curated", 6.9 - (i - 100) * 0.01)
+        bundle.changeset(f"c{i:011d}", 6.9 - (i - 100) * 0.01)
     by = {row["check"]: row for row in qc(bundle)[1]["rows"]}
     assert by["运行时长"]["grade"] == "ok" and "额度用完" in by["运行时长"]["value"], by["运行时长"]
-    assert {row["check"]: row["grade"] for row in qc(bundle, "--run-items", "200")[1]["rows"]}["运行时长"] == "bad"
+    assert {row["check"]: row["grade"] for row in qc(bundle, "--run-items", "250")[1]["rows"]}["运行时长"] == "bad"
+
+
+def test_triage_review_splits_duplicate_and_skipped_and_uses_6x_schedule_copy(bundle: Bundle) -> None:
+    """2026-12-09 (0.3.59): split triage 复核抽查 into duplicate vs skipped using receipt judged.status
+    (even after missed items are reopened and later curated), with item fallback, and update empty-run copy."""
+    # Empty bundle: schedule copy reflects 6x/day rather than legacy once-daily 02:00 / 07:00.
+    _code, empty_res = qc(bundle, "--now", iso(NOW))
+    by_area = {(r["area"], r["check"]): r for r in empty_res["rows"]}
+    assert "02:00" not in by_area[("维护", "运行")]["expect"] and "6 轮" in by_area[("维护", "运行")]["expect"]
+    assert "07:00" not in by_area[("审计", "运行")]["expect"] and "6 轮" in by_area[("审计", "运行")]["expect"]
+
+    # Mixed duplicate/skipped triage receipts:
+    # 1) A duplicate item missed by triage, later reopened and re-closed as curated (or without matching
+    #    reopened metadata): receipt judged.status='duplicate' must win over current item.status.
+    dup_reopened = bundle.item(
+        "curated", created=at(40), kind="repo",
+        resolution={"outcome": "curated", "reason": None, "by": MAINTAINER, "run": RUN, "at": at(2)},
+    )
+    # 2) A duplicate item upheld whose item was later replaced/re-closed as skipped: judged.status='duplicate' wins.
+    dup_upheld = bundle.close("skipped", 6.0, reason="no_durable_knowledge")
+    # 3) A skipped item missed with NO judged field on receipt, resolved via item.reopened fallback
+    skip_fallback = bundle.item(
+        "ready", created=at(40), kind="issue",
+        reopened=[{"by": AUDITOR, "at": at(3), "from": "skipped", "review": "tr_100000000003",
+                   "resolution": {"outcome": "skipped", "reason": "no_durable_knowledge", "by": MAINTAINER,
+                                  "run": RUN, "at": at(5)}, "reason": "triage_missed"}],
+    )
+    # 4) A skipped item upheld (judged.status='skipped')
+    skip_upheld = bundle.close("skipped", 5.0, reason="no_durable_knowledge")
+
+    bundle.triage("100000000001", 4.0, "missed", claims=1, item=dup_reopened, judged_status="duplicate")
+    bundle.triage("100000000002", 3.5, "upheld", claims=0, item=dup_upheld, judged_status="duplicate")
+    bundle.triage("100000000003", 3.0, "missed", claims=2, item=skip_fallback)  # no judged field -> reopened fallback
+    bundle.triage("100000000004", 2.5, "upheld", claims=0, item=skip_upheld, judged_status="skipped")
+
+    code, res = qc(bundle, "--now", iso(NOW))
+    assert code == 0 and res["errors"] == []
+    a = res["facts"]["auditor"]
+    assert a["triage_by_outcome"] == {
+        "duplicate": {"missed": 1, "upheld": 1},
+        "skipped": {"missed": 1, "upheld": 1},
+    }
+    row_triage = next(r for r in res["rows"] if r["check"] == "triage 复核抽查")
+    assert "duplicate 1/2 50.0%" in row_triage["value"]
+    assert "skipped 1/2 50.0%" in row_triage["value"]
+    assert "issue 1/3 33.3%" in row_triage["value"]
+    assert "repo 1/1 100.0%" in row_triage["value"]
 
 
 def test_a_re_review_is_graded_apart_from_first_reviews(bundle: Bundle) -> None:

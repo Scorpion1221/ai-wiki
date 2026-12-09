@@ -16,7 +16,8 @@ work of one day against what the owner expects, from the writer's own receipts o
   wiki         the published concepts' trust split and the mirror serving the writer's head.
 
 "The day" is a window of --hours (24) ending at the run time (default: now), so a 10:30 CST
-run covers the 02:00 maintainer and the 07:00 auditor of that morning. --now replays a past
+run covers the past 24 hours of scheduled maintainer and auditor rounds (6 runs/day at 04:00,
+10:00, 13:00, 16:00, 19:00, 22:00 CST, each followed by an auditor round). --now replays a past
 window from the receipts' timestamps; the queue and wiki rows describe the present, so a replay
 leaves them out. Each expectation is a
 row: ok, warn or bad, with the number it read and the threshold. Thresholds are flags, so the
@@ -264,6 +265,28 @@ def maintainer_facts(items: list[dict], jobs: list[dict], start: datetime, end: 
     }
 
 
+def _triage_close_outcome(receipt: dict, item_by_id: dict[str, dict]) -> str | None:
+    """Resolve whether a triage receipt reviewed a ``duplicate`` or ``skipped`` close.
+
+    Production receipts always carry ``judged.status`` (written by service/triage.py), which remains
+    accurate even after a missed item is reopened and later curated. Fall back to the item's
+    reopened history or current status for synthetic/legacy receipts lacking ``judged``.
+    """
+    judged = receipt.get("judged")
+    if isinstance(judged, dict) and judged.get("status") in ("duplicate", "skipped"):
+        return judged["status"]
+    item = item_by_id.get(receipt.get("item"))
+    if not item:
+        return None
+    rid = receipt.get("id")
+    for entry in item.get("reopened") or []:
+        if isinstance(entry, dict) and entry.get("review") == rid and entry.get("from") in ("duplicate", "skipped"):
+            return entry["from"]
+    if item.get("status") in ("duplicate", "skipped"):
+        return item["status"]
+    return None
+
+
 def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: datetime,
                   items: list[dict] | None = None) -> dict:
     audits = [job for job in jobs if job.get("kind") == "audit" and job.get("principal") == AUDITOR
@@ -288,19 +311,24 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
     reviews = [r for r in triage if r.get("principal") == AUDITOR and r.get("status") == "done"
                and within(parse_ts(r.get("at")), start, end)]
     triage_verdicts = Counter(r.get("verdict") for r in reviews)
-    origin_by_item = {it["id"]: (it.get("origin") or {}).get("kind")
-                      for it in (items or []) if isinstance(it, dict) and isinstance(it.get("id"), str)}
+    item_by_id = {it["id"]: it for it in (items or []) if isinstance(it, dict) and isinstance(it.get("id"), str)}
     by_origin: dict[str, Counter] = {}
+    by_outcome: dict[str, Counter] = {}
     for r in reviews:
-        kind = origin_by_item.get(r.get("item"))
+        it = item_by_id.get(r.get("item"))
+        kind = (it.get("origin") or {}).get("kind") if it else None
         if kind:
             by_origin.setdefault(kind, Counter())[r.get("verdict")] += 1
+        closed_as = _triage_close_outcome(r, item_by_id)
+        if closed_as:
+            by_outcome.setdefault(closed_as, Counter())[r.get("verdict")] += 1
     return {
         "runs": sorted({job.get("run") for job in audits} | {r.get("run") for r in reviews} - {None}),
         "audit_changesets": len(audits), "audit_failed": sum(job.get("status") == "failed" for job in audits),
         "concepts": sum(verdicts.values()), "verdicts": dict(verdicts),
         "first_reviews": dict(first), "re_reviews": dict(again),
         "triage": sum(triage_verdicts.values()), "triage_verdicts": dict(triage_verdicts),
+        "triage_by_outcome": {k: dict(v) for k, v in sorted(by_outcome.items())},
         "triage_by_origin": {k: dict(v) for k, v in sorted(by_origin.items())},
         "triage_claims": sum(len(r.get("missed") or []) for r in reviews if r.get("verdict") == "missed"),
     }
@@ -341,7 +369,7 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
     rows = []
     # The maintainer: it ran, used its time, and its work passed the gate.
     if not m["runs"]:
-        rows.append(row("维护", "运行", "bad", "窗口内没有任何写入", "每天 02:00 一次"))
+        rows.append(row("维护", "运行", "bad", "窗口内没有任何写入", "每天 6 轮（04:00 起，白天每 3 小时一次）"))
     else:
         span = m["span_minutes"]
         # A run that took its whole item budget stopped by design, not early (maint end: "budget").
@@ -367,7 +395,7 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
                         f"≤ {args.max_skip_pct:g}%（漏判风险，由 triage 抽查）"))
     # The auditor: it ran, and what it found.
     if not a["runs"]:
-        rows.append(row("审计", "运行", "bad", "窗口内没有任何审计回执", "每天 07:00 一次"))
+        rows.append(row("审计", "运行", "bad", "窗口内没有任何审计回执", "每天 6 轮（每轮维护后自动触发）"))
     else:
         concepts = a["concepts"]
         verified = a["verdicts"].get("verified", 0)
@@ -403,19 +431,27 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
                          if global_miss is not None else "—"),
                         f"≤ {args.max_global_miss_pct:g}%（missed / 处理总条目，达标后才启动历史补扫）"))
         miss = pct(missed, judged)
+        detail_parts = []
+        by_outcome = a.get("triage_by_outcome") or {}
+        for outcome in ("duplicate", "skipped"):
+            counts = by_outcome.get(outcome)
+            if counts:
+                om = counts.get("missed", 0)
+                ot = om + counts.get("upheld", 0)
+                if ot:
+                    detail_parts.append(f"{outcome} {om}/{ot} {pct(om, ot)}%")
         by_origin = a.get("triage_by_origin") or {}
-        origin_parts = []
         for kind in ("issue", "repo", "attention", "member"):
             counts = by_origin.get(kind)
             if counts:
                 km = counts.get("missed", 0)
                 kt = km + counts.get("upheld", 0)
                 if kt:
-                    origin_parts.append(f"{kind} {km}/{kt} {pct(km, kt)}%")
-        origin_suffix = (" · " + " · ".join(origin_parts)) if origin_parts else ""
+                    detail_parts.append(f"{kind} {km}/{kt} {pct(km, kt)}%")
+        detail_suffix = (" · " + " · ".join(detail_parts)) if detail_parts else ""
         rows.append(row("审计", "triage 复核抽查", "ok",
-                        f"{missed}/{judged}" + (f"（{miss}%{origin_suffix}）" if miss is not None else ""),
-                        "仅参考（missed / 跳过+合并）"))
+                        f"{missed}/{judged}" + (f"（{miss}%{detail_suffix}）" if miss is not None else ""),
+                        "仅参考（missed / 跳过+合并，拆 duplicate/skipped 与来源）"))
     if facts.get("replay"):
         return rows
     if facts.get("auditor_running"):
@@ -556,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
     t = p.add_argument_group("expectations")
     t.add_argument("--min-run-minutes", type=int, default=180, help="maintainer busy time (deadline 240m)")
     t.add_argument("--min-items", type=int, default=60, help="items the maintainer closes")
-    t.add_argument("--run-items", type=int, default=100,
+    t.add_argument("--run-items", type=int, default=200,
                    help="the maintainer prompt's max_items: a run that closed this many stopped on its budget")
     t.add_argument("--min-gate-pct", type=float, default=90, help="changesets accepted on first proposal")
     t.add_argument("--max-skip-pct", type=float, default=60, help="items closed as skipped or duplicate")

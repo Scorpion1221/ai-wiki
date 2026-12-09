@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.58 -->
+<!-- ai-wiki:version 0.3.59 -->
 
 # AI Wiki Auditor
 
@@ -211,9 +211,10 @@ sources. `missed` needs a claim of medium or higher value that a file states and
 caveat that changes how a reader acts. Low-value or transient process omissions are `upheld`:
 wording, tooling noise, a restated fact, temporary CI/release build-number drift or re-approval
 chatter, demo branch/commit SHAs, intermediate dev-coordination or unit-test fix chatter that does
-not change the product or data contract, single-machine local runtime checks, and per-endpoint alert
-cards of an already-documented incident unless they introduce a distinct root cause, error-code
-contract, or alerting/degradation rule. Never write the concept yourself: `missed` reopens the item
+not change the product or data contract, Stage 0 pre-review open questions already superseded by a
+later round's ruling or R2+ incremental re-review receipts that add no new boundaries,
+single-machine local runtime checks, and per-endpoint alert cards of an already-documented incident
+unless they introduce a distinct root cause, error-code contract, or alerting/degradation rule. Never write the concept yourself: `missed` reopens the item
 for the maintainer.
 `ai-wiki -b "$bundle" review triage verdict <item> upheld --note "<why>"`, or write 1 to 10 claims
 as a JSON list of `{"claim": "<one line>", "evidence": {"file": "<name>", "lines": [<first>,

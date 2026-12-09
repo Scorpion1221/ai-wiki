@@ -86,7 +86,8 @@ def test_the_skill_covers_the_whole_loop(root) -> None:
     # 2026-11-21 (0.3.41) to 280: capped-target sibling triage, pre-skip check, no backlog skip loosening, title bounds.
     # 2026-11-30 (0.3.46) to 300: repo behavior boundaries are durable; narrow attention items instead of parking.
     # 2026-12-01 (0.3.48) to 305: sub-issue triage durability and active-topic out_of_scope alignment.
-    assert len(text.splitlines()) <= 305
+    # 2026-12-09 (0.3.59) to 310: multi-file repo duplicate_of full-coverage and >=12 cap new-boundary sibling rule.
+    assert len(text.splitlines()) <= 310
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert {"doctor", "maint begin", "maint next", "maint skip", "maint split", "maint add-evidence",
             "concept new", "validate", "propose", "workspace pull", "maint park", "maint end"} <= verbs
@@ -171,9 +172,11 @@ def test_the_production_prompt_keeps_the_legacy_parameters_and_leaves_audits_to_
     assert config["audits"] == {"resubmit": False}  # the external auditor owns audits
     assert config["issues"]["autopilot"] == shadow["issues"]["autopilot"]  # updated in place, same id
     # Neither maintainer, the auditor nor the retired shadow is ever a source.
-    assert {"1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "c10a1e06-8255-42ce-9b52-266aef42f2a6",
-            "<Auditor agent id>"} == set(config["issues"]["exclude_agents"])
-    assert re.search(r"^bundle=solvely-wiki\b", production, re.M) and re.search(r"^max_items=\d+", production, re.M)
+    assert {"1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "8e0c0dce-e7e7-4ac0-a0fc-2461bc7aa9e3",
+            "c10a1e06-8255-42ce-9b52-266aef42f2a6"} == set(config["issues"]["exclude_agents"])
+    assert config["issues"]["exclude_parent_issues"] == ["01a236ea-3606-72b7-a33e-8a8d529ff57c"]
+    assert re.search(r"^bundle=solvely-wiki\b", production, re.M) and re.search(r"^max_items=200\b", production, re.M)
+    assert "共 6 轮" in production and "04:00" in production and "22:00" in production
     assert "--format md" in SKILL.read_text(encoding="utf-8")  # the verbatim report opens the comment
 
 
@@ -438,3 +441,32 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
     assert "--section '<hdr>'" in read
     assert "backtick" in read.lower() and "$" in read
     assert "never double quotes" in read.lower() or "never use double quotes" in read.lower()
+
+
+def test_installed_p4_triage_skills_and_prompts_align_multifile_repo_cap_and_stage0_r2(tmp_path: Path) -> None:
+    """2026-12-09 (0.3.59, owner-approved weekly-2026-12-06 P4): duplicate triage overturns sat at
+    37.1% (48.0% on >=12-source targets; 100% of repo duplicate misses were multi-file batches).
+    Align Maintainer §3.2, Auditor §3.6, and both live Multica autopilot prompts."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    skip_bullet = _section(maint, "### 3.2 Triage", "\n- Too large for one pass")
+    assert "multi-file `repo` batch" in skip_bullet
+    assert "every frozen file (including commit messages)" in skip_bullet
+    capped_clause = _section(skip_bullet, "When the evidence adds durable knowledge it lacks", "A changed value")
+    assert "new boundary" in capped_clause
+    assert "always write a dated sibling concept" in capped_clause
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    triage = _section(auditor, "### 3.6 Triage review", "\n## 4. End")
+    assert "Stage 0 pre-review open questions already superseded by a later round's ruling" in triage
+    assert "R2+ incremental re-review receipts that add no new boundaries" in triage
+
+    audit_prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    assert "## 第 0 步：等本轮 Maintainer 结束" in audit_prompt
+    assert re.search(r"^triage_max=150\b", audit_prompt, re.M)
+    assert 'cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"' in audit_prompt
+    assert "共 6 轮" in audit_prompt and "04:02" in audit_prompt and "22:02" in audit_prompt
+    triage_bullet = next(line for line in audit_prompt.splitlines() if line.startswith("- 复核 skip/duplicate"))
+    assert "已被后续轮次裁决覆盖的 Stage 0 预审开放问题或无新边界的 R2+ 增量复审回执" in triage_bullet

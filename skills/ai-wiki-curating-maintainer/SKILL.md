@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.58 -->
+<!-- ai-wiki:version 0.3.59 -->
 
 # AI Wiki Curating Maintainer
 
@@ -92,11 +92,13 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   `no_durable_knowledge`, `insufficient_evidence`, `out_of_scope` or `duplicate_of:<path>`;
   `--note "<why>"` names the files read. Judge every frozen file, not the brief or commit titles.
   `duplicate_of` only when that concept already states every number, status, date, decision,
-  identifier and caveat of the evidence; otherwise update it. When the evidence adds durable
-  knowledge it lacks and it already cites 12 or more sources (`too_many_sources`) or its body is
-  past 20000 characters (`body_too_long`), write a dated sibling concept (`<topic>-<reading>-<date>`)
-  linking it instead of marking `duplicate_of` — including a later Code Review or QA round adding
-  new P1/P2 findings, boundaries, error codes, telemetry caveats or acceptance results. A changed
+  identifier and caveat of the evidence — for a multi-file `repo` batch, only when every frozen
+  file (including commit messages) is covered by that target concept; otherwise update it. When
+  the evidence adds durable knowledge it lacks (including any new boundary) and it already cites
+  12 or more sources (`too_many_sources`) or its body is past 20000 characters (`body_too_long`),
+  always write a dated sibling concept (`<topic>-<reading>-<date>`) linking it instead of marking
+  `duplicate_of` — including a later Code Review or QA round adding new P1/P2 findings, boundaries,
+  error codes, telemetry caveats or acceptance results. A changed
   value (image, flag, route, model, status) of something a concept states is a dated update, not
   `out_of_scope`. Never mark an item `out_of_scope` when the bundle already holds an active concept
   for that topic: update it (or write a dated sibling at the cap). A behavior boundary a frozen
