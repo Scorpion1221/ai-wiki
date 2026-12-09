@@ -95,13 +95,23 @@ def changed_at(issue: dict[str, Any]) -> datetime:
     return max(updated, parse_time(activity, "last_activity_at")) if activity else updated
 
 
-def exclusion(issue: dict[str, Any], *, current: str | None, run_issues: set[str], explicit: set[str]) -> str | None:
+def exclusion(
+    issue: dict[str, Any],
+    *,
+    current: str | None,
+    run_issues: set[str],
+    explicit: set[str],
+    excluded_parents: set[str] | frozenset[str] = frozenset(),
+) -> str | None:
     if issue["id"] == current:
         return "current_issue"
     if issue["id"] in run_issues:
         return "autopilot_run"
     if issue["id"] in explicit:
         return "explicit"
+    parent_id = issue.get("parent_issue_id")
+    if isinstance(parent_id, str) and parent_id and parent_id in excluded_parents:
+        return "excluded_parent"
     metadata = issue.get("metadata")
     if isinstance(metadata, dict) and any(
         str(key).startswith(MAINTENANCE_METADATA_PREFIX) and str(key) not in BEHAVIOR_METADATA_KEYS
@@ -120,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--current-issue", default=os.environ.get("MULTICA_ISSUE_ID"),
                         help="maintenance issue running now (default: $MULTICA_ISSUE_ID)")
     parser.add_argument("--exclude-issue", action="append", default=[], help="another issue to exclude")
+    parser.add_argument("--exclude-parent-issue", action="append", default=[],
+                        help="parent issue id whose child issues are excluded pre-fetch")
     parser.add_argument("--cache-dir", type=Path, required=True, help="store raw multica responses here")
     parser.add_argument("--settle-seconds", type=int, default=120, help="leave the newest changes to the next run")
     parser.add_argument("--max-chars", type=int, default=300, help="excerpt length for descriptions and comments")
@@ -166,12 +178,16 @@ def run(args: argparse.Namespace) -> int:
     settled = [key for key, _ in window if key[0] <= as_of]
 
     explicit = set(args.exclude_issue)
+    excluded_parents = {pid for pid in args.exclude_parent_issue if isinstance(pid, str) and pid}
     candidates: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     comment_count = 0
     since = format_time(cursor_key[0].replace(microsecond=0))
     for key, issue in window:
-        reason = exclusion(issue, current=args.current_issue, run_issues=run_issues, explicit=explicit)
+        reason = exclusion(
+            issue, current=args.current_issue, run_issues=run_issues,
+            explicit=explicit, excluded_parents=excluded_parents,
+        )
         if reason:
             excluded.append({"id": issue["id"], "identifier": issue.get("identifier"), "reason": reason})
             continue

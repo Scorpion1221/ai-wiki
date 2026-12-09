@@ -7,7 +7,7 @@ description: >-
   leave generated/verified bookkeeping to the service without faking verification, and hand
   concept edits back to deterministic service gates.
 ---
-<!-- ai-wiki:version 0.3.59 -->
+<!-- ai-wiki:version 0.3.60 -->
 
 # OKF Knowledge Curator
 

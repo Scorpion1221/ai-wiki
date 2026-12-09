@@ -1,7 +1,7 @@
 {
   "schema": "ai-wiki.golden-retrieval/v1",
   "bundle": "solvely-wiki",
-  "updated_at": "2026-12-01",
+  "updated_at": "2026-12-06",
   "cases": [
     {
       "domain": "monetization",
@@ -215,6 +215,50 @@
       "expect_any": [
         "metrics/sem-next-day-vs-7day-first-paid-undercount-2026-11.md",
         "hubs/web-growth-sem-lp-hub.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "ZeroGPT Cross check 余额 API 池",
+      "expect_any": [
+        "references/waio-gateway-gptzero-zerogpt-api-pools-monitor-contract-2026-11-23.md",
+        "references/crosscheck-gptzero-zerogpt-api-usage-and-exhaustion-waio-5070-2026-11-30.md",
+        "references/detector-crosscheck-zerogpt-gptzero-api-balance-snapshot-waio-5064-2026-11-28.md",
+        "hubs/ai-writing-models-hub.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "Humanizer DOCX 结构化保护 protectedBlocks",
+      "expect_any": [
+        "features/writing-docx-structured-protected-blocks-waio-4761-2026-11-26.md",
+        "features/writing-nontc-docx-paste-protection-waio-5211-2026-11-29.md",
+        "risks/writing-structured-protection-overprotection-turnitin-align-waio-5677-2026-12-01.md",
+        "hubs/writing-structured-protection-hub.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "AI Writing request_trace_v2 复制率 评星",
+      "expect_any": [
+        "analytics/ai-writing-request-trace-v2.md"
+      ]
+    },
+    {
+      "domain": "data_contracts",
+      "query": "现金流日报 Web 投放 daily_spend 对账",
+      "expect_any": [
+        "decisions/web-financial-reporting-spend-reconciliation-gate-waio-5655-2026-12-01.md",
+        "references/web-ads-spend-reconciliation-2026-11-native-utc-waio-5655.md"
+      ]
+    },
+    {
+      "domain": "ai_writing",
+      "query": "AI Writing 三条演进路线 RSI",
+      "expect_any": [
+        "decisions/ai-writing-three-lane-evolution-rfc-v1-waio-6055-2026-12-03.md",
+        "features/ai-writing-rsi-p0-foundation-waio-5724-2026-12-02.md",
+        "features/ai-writing-rsi-l2-flywheel-phase1-waio-5817-2026-12-02.md"
       ]
     }
   ]

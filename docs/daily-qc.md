@@ -4,15 +4,17 @@
 watchdog pages when maintenance stops; this report says whether the day's work was good.
 It uses only the standard library, only reads, and runs no LLM.
 
-It runs on the writer host at 10:30 CST, after the 02:00 maintainer (up to 4 h) and the
-07:00 auditor. The window is the 24 hours before the run. Its JSON carries the Feishu card
-(`card`); delivery is the caller's, so no chat credential lives on the writer.
+It runs on the writer host at 10:30 CST, covering the past 24 hours of scheduled
+maintainer and auditor runs (6 rounds a day at 04:00, 10:00, 13:00, 16:00, 19:00, and
+22:00 CST, each followed by an auditor round). The window is the 24 hours before the run.
+Its JSON carries the Feishu card (`card`); delivery is the caller's, so no chat credential
+lives on the writer.
 
 ## Rows
 
 | Area | Row | Source | Expectation (flag, default) |
 |---|---|---|---|
-| 维护 | 运行时长 | First to last maintainer write that day: item closes and parks, changeset jobs | `--min-run-minutes` 180, or the queue is empty |
+| 维护 | 运行时长 | First to last maintainer write that day: item closes and parks, changeset jobs | `--min-run-minutes` 180, or the queue is empty, or `--run-items` 200 budget spent |
 | 维护 | 处理条目 | Items the maintainer closed (curated, skipped, duplicate…), including closes a triage review reopened since | `--min-items` 60, or the queue is empty |
 | 维护 | 首次过 gate | The maintainer's changeset jobs, done vs rejected | `--min-gate-pct` 90 |
 | 维护 | 跳过+合并占比 | Closed as skipped or duplicate | `--max-skip-pct` 60 |
@@ -20,7 +22,7 @@ It runs on the writer host at 10:30 CST, after the 02:00 maintainer (up to 4 h) 
 | 审计 | 首审通过率 | Reviews of a concept no earlier audit reviewed, ended verified or corrected: the maintainer's writing (a correction only narrows, and readers get the corrected text) | `--min-first-pass-pct` 50 (`--min-verified-pct` still accepted) |
 | 审计 | 重审通过率 | Reviews of a concept reviewed before, ended verified or corrected: how refusals get answered | shown, never graded |
 | 审计 | triage 全局漏判率 | `.okf/triage` missed receipts as a share of all maintainer closes | `--max-global-miss-pct` 10 (`--max-miss-pct` still accepted); the historical backfill waits for this |
-| 审计 | triage 复核抽查 | `.okf/triage` receipts: missed vs upheld, split by origin (`issue` / `repo`) | shown, never graded |
+| 审计 | triage 复核抽查 | `.okf/triage` receipts: missed vs upheld, split by close outcome (`duplicate` / `skipped`) and origin (`issue` / `repo`) | shown, never graded |
 | 队列 | ready 积压, 等待超 72h | Items ready now; the wait restarts on a return to ready, as the watchdog counts it | `--max-ready` 150; none over 72 h |
 | 队列 | 成员投递, needs_human | Member items waiting; items needing a person | ≤ 24 h; 0 (red) |
 | 队列 | triage 积压, 审计 backlog | `GET /maint/status` (`--writer-url`) | `--max-triage-backlog` 60; oldest ≤ 72 h |
