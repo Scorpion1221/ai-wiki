@@ -309,6 +309,142 @@ def test_newer_version_of_the_same_identity_resolves_an_old_failure(tmp_path: Pa
     assert "job_failed:solvely-wiki:3399e2a8cea8" not in keys(result)
 
 
+def test_repacked_changeset_retry_resolves_failed_job_by_work_items(tmp_path: Path) -> None:
+    # 2026-12-01 production shape: two changeset ingests for it_f4154ea88ece failed with no title;
+    # a later run repacked the same work item with a new sha256 and succeeded.
+    failed_1 = {"id": "f1b57143b3a2", "kind": "ingest", "status": "failed",
+                "sha256": "6cf5a515" + "0" * 56, "work_items": ["it_f4154ea88ece"],
+                "created": "2026-12-01T07:10:34Z", "finished": "2026-12-01T07:10:34Z",
+                "failure": {"class": "internal"}, "error": "working tree is not clean before curation"}
+    failed_2 = {**failed_1, "id": "0b0fe5ed67eb",
+                "created": "2026-12-01T07:10:59Z", "finished": "2026-12-01T07:10:59Z"}
+    retried = {"id": "472328efffe8", "kind": "ingest", "status": "done",
+               "sha256": "5b357ce1" + "0" * 56, "work_items": ["it_f4154ea88ece"],
+               "created": "2026-12-01T09:28:44Z", "finished": "2026-12-01T09:29:28Z"}
+    bundle = make_bundle(tmp_path, "2026-12-01T07:00:00Z", [failed_1, failed_2, retried])
+
+    # Before the retry was created, both failures still alert.
+    code, before = run("--bundle", str(bundle), "--now", "2026-12-01T08:00:00Z")
+    assert (code, keys(before)) == (
+        1, {"job_failed:solvely-wiki:f1b57143b3a2", "job_failed:solvely-wiki:0b0fe5ed67eb"})
+
+    # Once the repacked retry exists, both failures resolve (within 24h listing and days later inside 168h).
+    code, after = run("--bundle", str(bundle), "--now", "2026-12-01T23:00:00Z")
+    assert (code, keys(after)) == (0, set())
+    assert {row["id"]: row["resolved_by"] for row in after["checks"]["writer:solvely-wiki"]["failed_in_window"]} == {
+        "f1b57143b3a2": "472328efffe8", "0b0fe5ed67eb": "472328efffe8"}
+
+    code, days_later = run("--bundle", str(bundle), "--now", "2026-12-05T23:00:00Z", "--commit-max-age-hours", "200")
+    assert (code, keys(days_later)) == (0, set())
+
+    # A later superset batch or in-flight (queued/running) ingest also resolves the failed item,
+    # including jobs omitting kind (which defaults to ingest).
+    for status in ("queued", "running"):
+        superset = {"id": f"retry_{status}", "status": status,
+                    "sha256": "99999999" + "0" * 56, "work_items": ["it_other", "it_f4154ea88ece"],
+                    "created": "2026-12-01T09:00:00Z"}
+        failed_no_kind = {k: v for k, v in failed_1.items() if k != "kind"}
+        b = make_bundle(tmp_path / status, "2026-12-01T09:00:00Z", [failed_no_kind, superset])
+        code, res = run("--bundle", str(b), "--now", "2026-12-01T09:30:00Z")
+        assert (code, keys(res)) == (0, set())
+        assert {r["id"]: r["resolved_by"] for r in res["checks"]["writer:solvely-wiki"]["failed_in_window"]} == {
+            "f1b57143b3a2": f"retry_{status}"}
+
+
+def test_split_changeset_retries_resolve_multi_item_failure_only_when_all_covered(tmp_path: Path) -> None:
+    failed = {"id": "batch_fail", "kind": "ingest", "status": "failed",
+              "sha256": "11111111" + "0" * 56, "work_items": ["it_alpha", "it_beta"],
+              "created": "2026-12-01T07:00:00Z", "finished": "2026-12-01T07:01:00Z",
+              "failure": {"class": "transient"}, "error": "git timeout"}
+    cover_a = {"id": "zzzz_cover_a", "kind": "ingest", "status": "done",
+               "sha256": "22222222" + "0" * 56, "work_items": ["it_alpha"],
+               "created": "2026-12-01T08:00:00Z", "finished": "2026-12-01T08:01:00Z"}
+    # Filename sorts before zzzz_cover_a, but created later: must still win as completing resolved_by.
+    cover_b = {"id": "0000_cover_b", "kind": "ingest", "status": "done",
+               "sha256": "33333333" + "0" * 56, "work_items": ["it_beta"],
+               "created": "2026-12-01T09:00:00Z", "finished": "2026-12-01T09:01:00Z"}
+
+    # Partial coverage (only it_alpha retried) must still alert.
+    b_partial = make_bundle(tmp_path / "partial", "2026-12-01T09:30:00Z", [failed, cover_a])
+    code, res = run("--bundle", str(b_partial), "--now", "2026-12-01T10:00:00Z")
+    assert (code, keys(res)) == (1, {"job_failed:solvely-wiki:batch_fail"})
+    assert res["checks"]["writer:solvely-wiki"]["failed_in_window"][0]["resolved_by"] is None
+
+    # Full split coverage across two later ingests resolves it with the chronologically completing job id.
+    # Even if an even later job re-ingests it_alpha, the earliest per-item covering jobs determine resolved_by.
+    cover_a_later = {"id": "late_cover_a", "kind": "ingest", "status": "done",
+                     "sha256": "44444444" + "0" * 56, "work_items": ["it_alpha"],
+                     "created": "2026-12-01T09:30:00Z", "finished": "2026-12-01T09:31:00Z"}
+    b_full = make_bundle(tmp_path / "full", "2026-12-01T09:30:00Z", [failed, cover_a, cover_b, cover_a_later])
+    code, res = run("--bundle", str(b_full), "--now", "2026-12-01T10:00:00Z")
+    assert (code, keys(res)) == (0, set())
+    assert res["checks"]["writer:solvely-wiki"]["failed_in_window"][0]["resolved_by"] == "0000_cover_b"
+
+    # Same-timestamp split retries tie-break deterministically by job id.
+    cover_b_tie = {**cover_b, "created": cover_a["created"]}
+    b_tie = make_bundle(tmp_path / "tie", "2026-12-01T09:30:00Z", [failed, cover_a, cover_b_tie])
+    code, res = run("--bundle", str(b_tie), "--now", "2026-12-01T10:00:00Z")
+    assert (code, keys(res)) == (0, set())
+    assert res["checks"]["writer:solvely-wiki"]["failed_in_window"][0]["resolved_by"] == "zzzz_cover_a"
+
+
+def test_work_items_resolution_fails_closed_on_ineligible_jobs_and_malformed_fields(tmp_path: Path) -> None:
+    t0 = "2026-12-01T07:00:00Z"
+    base_fail = {"id": "fail_valid", "kind": "ingest", "status": "failed",
+                 "sha256": "aaaaaaaa" + "0" * 56, "work_items": ["it_one"],
+                 "created": t0, "finished": t0, "failure": {"class": "internal"}, "error": "boom"}
+    # None of these candidates may resolve fail_valid.
+    ineligible = [
+        {"id": "c_earlier", "kind": "ingest", "status": "done", "sha256": "1" * 64,
+         "work_items": ["it_one"], "created": "2026-12-01T06:59:59Z"},
+        {"id": "c_same_ts", "kind": "ingest", "status": "done", "sha256": "2" * 64,
+         "work_items": ["it_one"], "created": t0},
+        {"id": "c_failed", "kind": "ingest", "status": "failed", "sha256": "3" * 64,
+         "work_items": ["it_one"], "created": "2026-12-01T08:00:00Z", "finished": "2026-12-01T08:00:00Z"},
+        {"id": "c_rejected", "kind": "ingest", "status": "rejected", "sha256": "4" * 64,
+         "work_items": ["it_one"], "created": "2026-12-01T08:01:00Z"},
+        {"id": "c_inbox", "kind": "ingest", "status": "inbox", "sha256": "5" * 64,
+         "work_items": ["it_one"], "created": "2026-12-01T08:02:00Z"},
+        {"id": "c_audit", "kind": "audit", "status": "done", "parent_job": "other",
+         "work_items": ["it_one"], "created": "2026-12-01T08:03:00Z"},
+        {"id": "c_revert", "kind": "revert", "status": "done", "reverted": [],
+         "work_items": ["it_one"], "created": "2026-12-01T08:04:00Z"},
+        {"id": "c_intake", "kind": "intake", "status": "done", "sha256": "6" * 64,
+         "work_items": ["it_one"], "created": "2026-12-01T08:05:00Z"},
+        {"id": "c_malformed", "kind": "ingest", "status": "done", "sha256": "7" * 64,
+         "work_items": ["it_one", None], "created": "2026-12-01T08:06:00Z"},
+    ]
+    b1 = make_bundle(tmp_path / "ineligible", "2026-12-01T09:00:00Z", [base_fail, *ineligible])
+    code, res = run("--bundle", str(b1), "--now", "2026-12-01T10:00:00Z")
+    assert code == 1
+    assert {"job_failed:solvely-wiki:fail_valid", "job_failed:solvely-wiki:c_failed"} == keys(res)
+
+    # Non-work_items / malformed failed jobs and failed audit jobs never match a later work_items ingest.
+    later_ok = {"id": "later_ok", "kind": "ingest", "status": "done", "sha256": "f" * 64,
+                "work_items": ["it_one"], "created": "2026-12-01T08:00:00Z", "finished": "2026-12-01T08:01:00Z"}
+    malformed_fails = [
+        {**base_fail, "id": "f_empty", "sha256": "b1" + "0" * 62, "work_items": []},
+        {**base_fail, "id": "f_absent", "sha256": "b2" + "0" * 62},
+        {**base_fail, "id": "f_str", "sha256": "b3" + "0" * 62, "work_items": "it_one"},
+        {**base_fail, "id": "f_blank", "sha256": "b4" + "0" * 62, "work_items": ["it_one", "   "]},
+        {**base_fail, "id": "f_non_str", "sha256": "b5" + "0" * 62, "work_items": ["it_one", 123]},
+        {"id": "f_audit", "kind": "audit", "parent_job": "p1", "status": "failed",
+         "work_items": ["it_one"], "created": t0, "finished": t0, "error": "audit failed"},
+    ]
+    malformed_fails[1].pop("work_items")
+    b2 = make_bundle(tmp_path / "malformed", "2026-12-01T09:00:00Z", [*malformed_fails, later_ok])
+    code, res = run("--bundle", str(b2), "--now", "2026-12-01T10:00:00Z")
+    assert (code, keys(res)) == (1, {f"job_failed:solvely-wiki:{j['id']}" for j in malformed_fails})
+
+    # Exact sha256 match retains precedence over work_items fallback.
+    sha_retry = {"id": "sha_retry", "kind": "ingest", "status": "done", "sha256": base_fail["sha256"],
+                 "work_items": ["it_one"], "created": "2026-12-01T08:30:00Z"}
+    b3 = make_bundle(tmp_path / "precedence", "2026-12-01T09:00:00Z", [base_fail, later_ok, sha_retry])
+    code, res = run("--bundle", str(b3), "--now", "2026-12-01T10:00:00Z")
+    assert (code, keys(res)) == (0, set())
+    assert res["checks"]["writer:solvely-wiki"]["failed_in_window"][0]["resolved_by"] == "sha_retry"
+
+
 def test_writer_alerts_on_unresolved_failures_inside_the_window(tmp_path: Path) -> None:
     bundle = make_bundle(tmp_path, "2026-09-20T12:00:00Z", real_jobs())
     # 17:20Z: e94c8b707aea had failed and f7dddac6e389 was not yet created.
