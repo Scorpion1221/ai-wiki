@@ -3,9 +3,10 @@
 Two states reach no work item otherwise. An auditor's ``unverified`` verdict leaves a concept
 stable, unverified in its current version and off the audit backlog until a new generation or
 a push changes it; and a concept whose effective freshness elapsed (``engine.document``: a
-declared ``stale_after``, else 90 days after its generation) still reads stable to every
-consumer. When a maintainer run starts, ``maint_state.acquire_lease`` queues one item per such
-concept through the ordinary enqueue path, from the specs ``plan`` returns.
+declared ``stale_after``, else 180 days for ``Decision``/``Contract`` or 90 days otherwise after
+its generation) still reads stable to every consumer. When a maintainer run starts,
+``maint_state.acquire_lease`` queues one item per such concept through the ordinary enqueue path,
+from the specs ``plan`` returns.
 
 Each item carries exactly one file, ``notice.md``, which holds only facts: path, content hash,
 reason, the review (id, time, requested verdict, downgrade, note) or the stale date and its
@@ -31,6 +32,7 @@ from ..engine.document import (
     DEFAULT_STALE_DAYS,
     OKFDocumentError,
     _instant,
+    default_stale_days,
     freshness_basis,
     load_yaml,
     parse_document,
@@ -154,7 +156,7 @@ def fixes(note: object) -> list[str]:
     return [fix for pattern, fix in FIXES if isinstance(note, str) and pattern.search(note)]
 
 
-def _brief(origin: dict) -> str:
+def _brief(origin: dict, *, default_days: int = DEFAULT_STALE_DAYS) -> str:
     """What to do, front-loaded (``maint next`` shows 300 characters); not part of the item key."""
     tail = "cite it, propose. Else skip insufficient_evidence."
     if origin["reason"] == OVERSIZED and origin.get("also"):
@@ -169,7 +171,7 @@ def _brief(origin: dict) -> str:
                 "(--allow-shrink). add-evidence source: the cited files, propose. Nothing apart: skip out_of_scope.")
     if origin["reason"] == STALE:
         why = "its declared stale_after" if origin["basis"] == BASIS_DECLARED else \
-            f"{DEFAULT_STALE_DAYS} days after generation, the default"
+            f"{default_days} days after generation, the default"
         return (f"Stale since {origin['stale_on']} ({why}). Check the claims against evidence newer than the "
                 f"generation (maint add-evidence: a Git file or an issue); fix what it contradicts, {tail}")
     downgrade = origin.get("downgrade")
@@ -252,7 +254,11 @@ def plan(bundle: Path, *, today: date, tree: Path | None = None, held: list[dict
         elif origin is None:
             continue
         notice = _notice(rel, base, origin, sorted(_cited(rel, frontmatter)))
-        spec = {"origin": origin, "topic_key": f"{KIND}:{rel}", "brief": _brief(origin),
+        days = default_stale_days(frontmatter)
+        brief = _brief(origin, default_days=days) if (
+            origin["reason"] == STALE and origin["basis"] != BASIS_DECLARED and days != DEFAULT_STALE_DAYS
+        ) else _brief(origin)
+        spec = {"origin": origin, "topic_key": f"{KIND}:{rel}", "brief": brief,
                 "priority": planner.PRIORITY[KIND if reviewed and rel not in split else "refresh"],
                 "files": [{"name": NOTICE, "content_b64": base64.b64encode(notice).decode(),
                            "origin": {"kind": KIND, "path": rel, "reason": origin["reason"]}}]}

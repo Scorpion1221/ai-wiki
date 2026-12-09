@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.59 -->
+<!-- ai-wiki:version 0.3.60 -->
 
 # AI Wiki Curating Maintainer
 
@@ -149,8 +149,8 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     The narrowing above still applies to the claims that edit targeted, under its guards; never
     re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
-  - `stale` (basis `declared`, or `default`: 90 days after generation): check the claims against
-    evidence newer than the generation (a Git file or an issue, not a copy of a source it cites).
+  - `stale` (basis `declared`, or `default`: 180 days for `Decision`/`Contract`, 90 days otherwise):
+    check the claims against evidence newer than generation (a Git file or issue, not a cited copy).
   - `oversized`: split the page as its brief says. `body_too_long`: a body past 20000 characters
     never grows; put a new reading in a dated concept of its own that links the page.
 - A brief opening `Triage tr_…`: the Auditor found knowledge your skip or duplicate dropped. Its
@@ -168,9 +168,9 @@ proves only that its author said it then: write "a member (an agent) reported in
 states it (a member's for a decision), never as a bare fact and never in a title or description.
 Leave out what a comment only points to (a query, attachment or link). Never use this automation's
 own issues or reports as sources. A digest keeps the source's window, population, exclusions and
-preliminary or not-a-conclusion limits. Refresh a fact past its stale date (declared, or 90 days
-after generation) only with new evidence; never bulk-renew. Set `stale_after` by the curator's
-Signals date rule; a copy of a bundle source never extends it
+preliminary or not-a-conclusion limits. Refresh a fact past its stale date (declared, or default:
+180 days for `Decision`/`Contract`, 90 days otherwise) only with new evidence; never bulk-renew.
+Set `stale_after` by the curator's Signals date rule; a copy of a bundle source never extends it
 (`stale_after_needs_new_evidence`). On a genuine conflict keep both claims, mark both concepts
 `contested` with `contradictions`, and add or update an OpenQuestion. Correcting a claim: grep
 `$WS` for it and fix every copy in this changeset if it fits; else name the rest in the report (§5).

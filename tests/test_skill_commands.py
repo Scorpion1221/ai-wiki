@@ -86,7 +86,7 @@ def test_the_skill_covers_the_whole_loop(root) -> None:
     # 2026-11-21 (0.3.41) to 280: capped-target sibling triage, pre-skip check, no backlog skip loosening, title bounds.
     # 2026-11-30 (0.3.46) to 300: repo behavior boundaries are durable; narrow attention items instead of parking.
     # 2026-12-01 (0.3.48) to 305: sub-issue triage durability and active-topic out_of_scope alignment.
-    # 2026-12-09 (0.3.59) to 310: multi-file repo duplicate_of full-coverage and >=12 cap new-boundary sibling rule.
+    # 2026-12-09 (0.3.60) to 310: multi-file repo duplicate_of full-coverage and >=12 cap new-boundary sibling rule.
     assert len(text.splitlines()) <= 310
     verbs = {resolve(root, command)[0] for command in commands(text)}
     assert {"doctor", "maint begin", "maint next", "maint skip", "maint split", "maint add-evidence",
@@ -443,8 +443,44 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
     assert "never double quotes" in read.lower() or "never use double quotes" in read.lower()
 
 
+def test_installed_skills_document_tiered_default_stale_ttl(tmp_path: Path) -> None:
+    """2026-12-09 (0.3.59): Decision and Contract default to 180 days when stale_after is absent,
+    while all other types stay on 90 days; default TTL remains a negative-only signal (never fresh)."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    evidence_gate = _section(reader, "## Evidence gate: status + trust + freshness", "\nUse this order")
+    assert "180 days" in evidence_gate and "Decision" in evidence_gate and "Contract" in evidence_gate
+    assert "90 days" in evidence_gate and "never makes a concept fresh" in evidence_gate
+
+    maint = " ".join((tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8").split())
+    assert "180 days" in maint and "Decision" in maint and "Contract" in maint and "90 days" in maint
+
+    curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
+    fm_section = _section(curator, "## Lifecycle and freshness", "\nStaleness is not a status")
+    assert "180 days" in fm_section and "Decision" in fm_section and "Contract" in fm_section
+    assert "90 days" in fm_section and "never fresh by default" in fm_section
+
+    schema_tpl = " ".join(
+        (tmp_path / "okf-knowledge-curator" / "assets" / "templates" / "SCHEMA.md").read_text(encoding="utf-8").split()
+    )
+    assert (
+        "180 days" in schema_tpl and "Decision" in schema_tpl and "Contract" in schema_tpl
+        and "90 days" in schema_tpl
+    )
+
+    okf_profile = " ".join(
+        (tmp_path / "okf-knowledge-curator" / "references" / "okf-profile.md").read_text(encoding="utf-8").split()
+    )
+    assert (
+        "180 days" in okf_profile and "Decision" in okf_profile and "Contract" in okf_profile
+        and "90 days" in okf_profile
+    )
+
+
 def test_installed_p4_triage_skills_and_prompts_align_multifile_repo_cap_and_stage0_r2(tmp_path: Path) -> None:
-    """2026-12-09 (0.3.59, owner-approved weekly-2026-12-06 P4): duplicate triage overturns sat at
+    """2026-12-09 (0.3.60, owner-approved weekly-2026-12-06 P4): duplicate triage overturns sat at
     37.1% (48.0% on >=12-source targets; 100% of repo duplicate misses were multi-file batches).
     Align Maintainer §3.2, Auditor §3.6, and both live Multica autopilot prompts."""
     rows = skills.install(tmp_path)
