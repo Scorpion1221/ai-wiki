@@ -438,3 +438,39 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
     assert "--section '<hdr>'" in read
     assert "backtick" in read.lower() and "$" in read
     assert "never double quotes" in read.lower() or "never use double quotes" in read.lower()
+
+
+def test_installed_skills_document_tiered_default_stale_ttl(tmp_path: Path) -> None:
+    """2026-12-09 (0.3.59): Decision and Contract default to 180 days when stale_after is absent,
+    while all other types stay on 90 days; default TTL remains a negative-only signal (never fresh)."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    evidence_gate = _section(reader, "## Evidence gate: status + trust + freshness", "\nUse this order")
+    assert "180 days" in evidence_gate and "Decision" in evidence_gate and "Contract" in evidence_gate
+    assert "90 days" in evidence_gate and "never makes a concept fresh" in evidence_gate
+
+    maint = " ".join((tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8").split())
+    assert "180 days" in maint and "Decision" in maint and "Contract" in maint and "90 days" in maint
+
+    curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
+    fm_section = _section(curator, "## Lifecycle and freshness", "\nStaleness is not a status")
+    assert "180 days" in fm_section and "Decision" in fm_section and "Contract" in fm_section
+    assert "90 days" in fm_section and "never fresh by default" in fm_section
+
+    schema_tpl = " ".join(
+        (tmp_path / "okf-knowledge-curator" / "assets" / "templates" / "SCHEMA.md").read_text(encoding="utf-8").split()
+    )
+    assert (
+        "180 days" in schema_tpl and "Decision" in schema_tpl and "Contract" in schema_tpl
+        and "90 days" in schema_tpl
+    )
+
+    okf_profile = " ".join(
+        (tmp_path / "okf-knowledge-curator" / "references" / "okf-profile.md").read_text(encoding="utf-8").split()
+    )
+    assert (
+        "180 days" in okf_profile and "Decision" in okf_profile and "Contract" in okf_profile
+        and "90 days" in okf_profile
+    )

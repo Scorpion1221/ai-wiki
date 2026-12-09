@@ -7,7 +7,7 @@ description: >-
   leave generated/verified bookkeeping to the service without faking verification, and hand
   concept edits back to deterministic service gates.
 ---
-<!-- ai-wiki:version 0.3.58 -->
+<!-- ai-wiki:version 0.3.59 -->
 
 # OKF Knowledge Curator
 
@@ -170,8 +170,8 @@ after it). Never present a previous verification as confirmation of a new claim.
 - `stable`: ready for consumption at its stated evidence boundary.
 - `deprecated`: historical/superseded; retain for links and history.
 - `stale_after`: absolute date; `fresh` before it, stale when `today >= stale_after`.
-  Without it a concept reads `unspecified`, then stale 90 days after `generated.at`
-  (`freshness_basis: default`); never fresh by default.
+  Without it a concept reads `unspecified`, then stale 180 days after `generated.at` for
+  `Decision`/`Contract` or 90 days otherwise (`freshness_basis: default`); never fresh by default.
 
 Staleness is not a status. A changed source or expired concept remains structurally valid
 but must not be treated as a current fact until re-curated and re-audited. Set and extend

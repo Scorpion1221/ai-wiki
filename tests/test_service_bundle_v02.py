@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from aiwiki.engine import document as D
 from aiwiki.engine.document import DEFAULT_STALE_DAYS, concept_metadata, freshness, stale_date, trust_tier
 from aiwiki.runtime import curate
 from aiwiki.service import bundle as B
@@ -83,6 +84,104 @@ def test_the_ninety_day_default_only_ever_makes_a_concept_stale() -> None:
     for none in ({}, {"generated": {"at": "2026-08-13"}}, {"generated": {"at": "2026-08-13T10:00:00"}}):
         assert freshness(none) == "unspecified"
         assert (concept_metadata(none)["stale_on"], concept_metadata(none)["freshness_basis"]) == ("", "none")
+
+
+def test_decision_and_contract_default_ttl_is_180_days_and_never_fresh() -> None:
+    """Decision and Contract concepts without a valid stale_after default to 180 days from
+    generated.at (UTC date); every other type keeps 90 days. Declared stale_after always wins,
+    and default TTL remains a negative-only signal (unspecified before expiry, never fresh)."""
+    assert D.DEFAULT_STALE_DAYS == 90
+    assert D.DEFAULT_EVERGREEN_STALE_DAYS == 180
+    assert D.EVERGREEN_STALE_TYPES == frozenset({"Decision", "Contract"})
+
+    base_gen = {"by": "process:curator", "at": "2026-08-13T23:30:00-02:00"}  # 2026-08-14 UTC
+    for ctype in ("Decision", "Contract", " Decision ", " Contract "):
+        fm = {"type": ctype, "generated": base_gen}
+        assert D.default_stale_days(fm) == 180
+        assert stale_date(fm) == date(2027, 2, 10)  # 2026-08-14 + 180 days
+        assert freshness(fm, date(2026, 11, 11)) == "unspecified"  # day 89
+        assert freshness(fm, date(2026, 11, 12)) == "unspecified"  # day 90 (would be stale under 90d)
+        assert freshness(fm, date(2027, 2, 9)) == "unspecified"    # day 179: never fresh by default
+        assert D.is_stale(fm, date(2027, 2, 9)) is False
+        assert freshness(fm, date(2027, 2, 10)) == "stale"         # day 180
+        assert D.is_stale(fm, date(2027, 2, 10)) is True
+        meta = concept_metadata(fm)
+        assert (meta["stale_after"], meta["stale_on"], meta["freshness_basis"]) == ("", "2027-02-10", "default")
+
+        # Declared stale_after strictly wins whether shorter or longer than 180 days.
+        short = {**fm, "stale_after": "2026-10-01"}
+        assert stale_date(short) == date(2026, 10, 1)
+        assert freshness(short, date(2026, 9, 30)) == "fresh"
+        assert freshness(short, date(2026, 10, 1)) == "stale"
+        assert concept_metadata(short)["freshness_basis"] == "declared"
+
+        long = {**fm, "stale_after": "2027-09-01"}
+        assert stale_date(long) == date(2027, 9, 1)
+        assert freshness(long, date(2027, 2, 10)) == "fresh"
+        assert freshness(long, date(2027, 9, 1)) == "stale"
+        assert concept_metadata(long)["freshness_basis"] == "declared"
+
+        # Invalid or datetime stale_after falls back to the 180-day default.
+        for broken in ("soon", "2026-02-30", datetime(2027, 1, 1, tzinfo=UTC)):
+            broken_fm = {**fm, "stale_after": broken}
+            assert stale_date(broken_fm) == date(2027, 2, 10)
+            assert freshness(broken_fm, date(2026, 11, 12)) == "unspecified"
+            assert concept_metadata(broken_fm)["freshness_basis"] == "default"
+
+    # Every other type (including case-mismatched, blank, or non-string) stays on 90 days.
+    for other in ("Feature", "Metric", "Experiment", "Data Source", "Playbook", "Reference", "Risk",
+                  "Hub", "decision", "contract", "", None, ["Decision"], 123):
+        fm = {"type": other, "generated": base_gen}
+        assert D.default_stale_days(fm) == 90
+        assert stale_date(fm) == date(2026, 11, 12)
+        assert freshness(fm, date(2026, 11, 12)) == "stale"
+
+    # Calendar overflow with +180 days (where +90 days would still fit in year 9999) fails closed to None.
+    near_max = {"type": "Decision", "generated": {"by": "process:curator", "at": "9999-07-05T00:00:00Z"}}
+    assert stale_date(near_max) is None
+    assert freshness(near_max) == "unspecified"
+    assert (concept_metadata(near_max)["stale_on"], concept_metadata(near_max)["freshness_basis"]) == ("", "none")
+
+
+def test_decision_default_ttl_drives_health_listing_and_search_at_day_100(tmp_path: Path) -> None:
+    """At day 100 without stale_after, a Decision stays unspecified (not stale, not fresh) while a
+    Feature is already stale; at day 180 a Decision flips stale."""
+    today = date.today()
+    day100 = today - timedelta(days=100)
+    day180 = today - timedelta(days=180)
+    specs = (
+        ("fresh-ref", "Reference", today - timedelta(days=100), "2099-01-01"),
+        ("decision-100d", "Decision", day100, ""),
+        ("feature-100d", "Feature", day100, ""),
+        ("decision-180d", "Decision", day180, ""),
+    )
+    for name, ctype, gen_day, stale_after in specs:
+        _concept(tmp_path, name, verified="verified: {by: process:audit, at: 2099-01-01T00:00:00Z}\n")
+        path = tmp_path / "topics" / f"{name}.md"
+        text = path.read_text(encoding="utf-8")
+        text = text.replace("type: Reference\n", f"type: {ctype}\n", 1)
+        text = text.replace("stale_after: 2099-01-01\n", f"stale_after: {stale_after}\n" if stale_after else "", 1)
+        text = text.replace("at: 2026-08-13T10:00:00Z", f"at: {gen_day.isoformat()}T00:00:00Z", 1)
+        path.write_text(text, encoding="utf-8")
+
+    health = B.health(tmp_path)
+    assert health["by_freshness"] == {"fresh": 1, "unspecified": 1, "stale": 2}
+    assert health["by_freshness_basis"] == {"declared": 1, "default": 3}
+
+    entries = {item["title"]: item for item in B.list_dir(tmp_path, "topics")}
+    assert entries["decision-100d"]["freshness"] == "unspecified"
+    assert entries["decision-100d"]["stale_on"] == (day100 + timedelta(days=180)).isoformat()
+    assert entries["decision-100d"]["freshness_basis"] == "default"
+    assert entries["feature-100d"]["freshness"] == "stale"
+    assert entries["feature-100d"]["stale_on"] == (day100 + timedelta(days=90)).isoformat()
+    assert entries["decision-180d"]["freshness"] == "stale"
+    assert entries["decision-180d"]["stale_on"] == (day180 + timedelta(days=180)).isoformat()
+
+    results = B.search(tmp_path, "needle", top_k=None)
+    assert [(r["title"], r["freshness"]) for r in results[:2]] == [
+        ("fresh-ref", "fresh"), ("decision-100d", "unspecified")]
+    assert {r["title"] for r in results[2:]} == {"feature-100d", "decision-180d"}
+    assert all(r["freshness"] == "stale" for r in results[2:])
 
 
 @pytest.mark.parametrize("at", ["9999-12-30T00:00:00Z", "9999-10-03T00:00:00+00:00", "0001-01-01T00:00:00+05:00"])

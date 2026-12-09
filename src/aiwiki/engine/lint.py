@@ -27,7 +27,7 @@ from pathlib import Path
 import yaml
 
 from .document import (
-    DEFAULT_STALE_DAYS,
+    default_stale_days,
     freshness_basis,
     has_symlink_component,
     load_yaml,
@@ -286,11 +286,11 @@ def lint(root):
         st = fm.get("status")
         if st and st not in VALID_STATUS:
             add("medium", "frontmatter", rel, f"invalid status: {st!r}")
-        # The effective date: a valid ``stale_after``, else generated.at + the 90-day default.
+        # The effective date: a valid ``stale_after``, else generated.at + the type-tiered default.
         stale_on = stale_date(fm)
         if stale_on is not None and date.today() >= stale_on:
             basis = "" if freshness_basis(fm) == "declared" else \
-                f" (the {DEFAULT_STALE_DAYS}-day default from generated.at)"
+                f" (the {default_stale_days(fm)}-day default from generated.at)"
             add("medium", "stale", rel, f"stale since {stale_on.isoformat()}{basis}",
                 "re-check the claims against current evidence, then regenerate")
 

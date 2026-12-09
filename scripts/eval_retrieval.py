@@ -45,7 +45,7 @@ def _http_search(endpoint: str, token: str, bundle_name: str | None, query: str,
     if bundle_name:
         params["bundle"] = bundle_name
     url = f"{endpoint.rstrip('/')}/search?{urllib.parse.urlencode(params)}"
-    headers = {"User-Agent": "ai-wiki-cli/0.3.58 (+https://github.com/Scorpion1221/ai-wiki)"}
+    headers = {"User-Agent": "ai-wiki-cli/0.3.59 (+https://github.com/Scorpion1221/ai-wiki)"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
