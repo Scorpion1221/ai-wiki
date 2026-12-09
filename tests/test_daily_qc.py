@@ -433,6 +433,60 @@ def test_triage_review_splits_duplicate_and_skipped_and_uses_6x_schedule_copy(bu
     assert "repo 1/1 100.0%" in row_triage["value"]
 
 
+def test_triage_close_outcome_guards_missing_id_and_malformed_fields(bundle: Bundle) -> None:
+    """R1-2 regression: missing receipt id must never match admin reopen entries (review=None),
+    and malformed judged/item/reopened/origin values must degrade cleanly without TypeError."""
+    # Item with an admin reopen entry (no "review" key, from="duplicate") currently closed "skipped".
+    admin_reopened = bundle.item(
+        "skipped", created=at(40), kind="issue",
+        resolution={"outcome": "skipped", "reason": "no_durable_knowledge", "by": MAINTAINER, "run": RUN, "at": at(5)},
+        reopened=[{"by": "human:owner", "at": at(6), "from": "duplicate", "reason": "admin_retry"}],
+    )
+    # 1) Legacy receipt lacking BOTH "judged" and "id" -> must NOT match admin reopen's "duplicate" (None == None),
+    #    must fall through to current item status "skipped".
+    (bundle.root / ".okf" / "triage" / "tr_noid00000001.json").write_text(json.dumps({
+        "verdict": "upheld", "missed": [], "principal": AUDITOR, "run": AUDIT_RUN, "status": "done",
+        "at": at(3), "item": admin_reopened,
+    }))
+    # 2) Receipt with malformed "judged" (string) and empty "id" -> falls through to item status "skipped".
+    (bundle.root / ".okf" / "triage" / "tr_badj00000002.json").write_text(json.dumps({
+        "id": "", "verdict": "missed", "missed": [{"claim": "c"}], "principal": AUDITOR, "run": AUDIT_RUN,
+        "status": "done", "at": at(2.5), "item": admin_reopened, "judged": "not-a-dict",
+    }))
+    # 3) Receipts with unhashable/non-str "item" (with and without "judged") -> must not crash with TypeError.
+    (bundle.root / ".okf" / "triage" / "tr_baditem0003.json").write_text(json.dumps({
+        "id": "tr_baditem0003", "verdict": "upheld", "missed": [], "principal": AUDITOR, "run": AUDIT_RUN,
+        "status": "done", "at": at(2.0), "item": ["not-a-str"], "judged": {"status": "duplicate"},
+    }))
+    (bundle.root / ".okf" / "triage" / "tr_baditem0005.json").write_text(json.dumps({
+        "id": "tr_baditem0005", "verdict": "upheld", "missed": [], "principal": AUDITOR, "run": AUDIT_RUN,
+        "status": "done", "at": at(1.8), "item": ["not-a-str"],
+    }))
+
+    code, res = qc(bundle, "--now", iso(NOW))
+    assert code == 0 and res["errors"] == []
+    a = res["facts"]["auditor"]
+    assert a["triage_by_outcome"] == {
+        "duplicate": {"upheld": 1},
+        "skipped": {"upheld": 1, "missed": 1},
+    }
+    assert a["triage_by_origin"] == {"issue": {"upheld": 1, "missed": 1}}
+
+    # 4) Direct auditor_facts call with non-list "reopened" and non-dict "origin" degrades cleanly.
+    spec = importlib.util.spec_from_file_location("daily_qc", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    corrupt_item = {"id": "it_deadbeef0004", "status": "duplicate", "origin": "corrupt-origin", "reopened": 42}
+    direct = module.auditor_facts(
+        [],
+        [{"id": "tr_corrupt0004", "verdict": "upheld", "missed": [], "principal": AUDITOR, "run": AUDIT_RUN,
+          "status": "done", "at": at(1.5), "item": "it_deadbeef0004"}],
+        NOW - timedelta(hours=24), NOW, items=[corrupt_item],
+    )
+    assert direct["triage_by_outcome"] == {"duplicate": {"upheld": 1}}
+    assert direct["triage_by_origin"] == {}
+
+
 def test_a_re_review_is_graded_apart_from_first_reviews(bundle: Bundle) -> None:
     """11-07: 59% of reviews re-read a concept refused before, and 7% of those passed. The first
     review grades the maintainer's writing; a re-review only shows how refusals get answered."""

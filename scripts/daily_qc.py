@@ -275,13 +275,16 @@ def _triage_close_outcome(receipt: dict, item_by_id: dict[str, dict]) -> str | N
     judged = receipt.get("judged")
     if isinstance(judged, dict) and judged.get("status") in ("duplicate", "skipped"):
         return judged["status"]
-    item = item_by_id.get(receipt.get("item"))
+    item_id = receipt.get("item")
+    item = item_by_id.get(item_id) if isinstance(item_id, str) else None
     if not item:
         return None
     rid = receipt.get("id")
-    for entry in item.get("reopened") or []:
-        if isinstance(entry, dict) and entry.get("review") == rid and entry.get("from") in ("duplicate", "skipped"):
-            return entry["from"]
+    reopened = item.get("reopened")
+    if isinstance(rid, str) and rid and isinstance(reopened, list):
+        for entry in reopened:
+            if isinstance(entry, dict) and entry.get("review") == rid and entry.get("from") in ("duplicate", "skipped"):
+                return entry["from"]
     if item.get("status") in ("duplicate", "skipped"):
         return item["status"]
     return None
@@ -315,8 +318,10 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
     by_origin: dict[str, Counter] = {}
     by_outcome: dict[str, Counter] = {}
     for r in reviews:
-        it = item_by_id.get(r.get("item"))
-        kind = (it.get("origin") or {}).get("kind") if it else None
+        item_id = r.get("item")
+        it = item_by_id.get(item_id) if isinstance(item_id, str) else None
+        origin = it.get("origin") if isinstance(it, dict) else None
+        kind = origin.get("kind") if isinstance(origin, dict) else None
         if kind:
             by_origin.setdefault(kind, Counter())[r.get("verdict")] += 1
         closed_as = _triage_close_outcome(r, item_by_id)
