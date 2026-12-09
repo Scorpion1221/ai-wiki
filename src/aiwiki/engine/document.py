@@ -2,11 +2,12 @@
 
 This module is deliberately small: it parses one concept and derives the two
 read-side signals defined by OKF v0.2.  Freshness is derived, never written: a concept
-without a valid ``stale_after`` goes stale ``DEFAULT_STALE_DAYS`` after its generation, so
-the default churns neither Git nor the audit backlog.  The default is a negative signal
-only: before it, such a concept reads ``unspecified``, never ``fresh``.  Validation policy lives in
-``aiwiki.engine.validate`` so consumers can remain available even when a bundle
-contains an invalid document.
+without a valid ``stale_after`` goes stale ``default_stale_days(frontmatter)`` after its
+generation (``DEFAULT_EVERGREEN_STALE_DAYS`` for ``Decision``/``Contract``,
+``DEFAULT_STALE_DAYS`` otherwise), so the default churns neither Git nor the audit backlog.
+The default is a negative signal only: before it, such a concept reads ``unspecified``, never
+``fresh``.  Validation policy lives in ``aiwiki.engine.validate`` so consumers can remain
+available even when a bundle contains an invalid document.
 """
 from __future__ import annotations
 
@@ -37,9 +38,12 @@ FRESHNESS_FRESH = "fresh"
 FRESHNESS_STALE = "stale"
 FRESHNESS_UNSPECIFIED = "unspecified"
 
-# The owner's one default for every type: a generation without its own ``stale_after`` goes
-# stale 90 days after it. Only a declared date makes a concept read ``fresh``.
+# Tiered default TTL when a concept declares no valid ``stale_after``: architectural decisions
+# and contracts default to 180 days from ``generated.at``; every other type defaults to 90 days.
+# Only a declared date makes a concept read ``fresh``.
 DEFAULT_STALE_DAYS = 90
+DEFAULT_EVERGREEN_STALE_DAYS = 180
+EVERGREEN_STALE_TYPES: frozenset[str] = frozenset({"Decision", "Contract"})
 BASIS_DECLARED, BASIS_DEFAULT, BASIS_NONE = "declared", "default", "none"
 
 
@@ -282,11 +286,24 @@ def declared_stale_date(frontmatter: dict[str, Any]) -> date | None:
         return None
 
 
+def default_stale_days(frontmatter: dict[str, Any]) -> int:
+    """Default stale TTL in days when ``stale_after`` is absent or invalid.
+
+    ``Decision`` and ``Contract`` concepts default to ``DEFAULT_EVERGREEN_STALE_DAYS`` (180);
+    all other types default to ``DEFAULT_STALE_DAYS`` (90).
+    """
+    raw = frontmatter.get("type")
+    if isinstance(raw, str) and raw.strip() in EVERGREEN_STALE_TYPES:
+        return DEFAULT_EVERGREEN_STALE_DAYS
+    return DEFAULT_STALE_DAYS
+
+
 def _default_stale_date(frontmatter: dict[str, Any]) -> date | None:
     generated = frontmatter.get("generated")
     at = _instant(generated.get("at")) if isinstance(generated, dict) else None
+    days = default_stale_days(frontmatter)
     try:
-        return at.astimezone(UTC).date() + timedelta(days=DEFAULT_STALE_DAYS) if at is not None else None
+        return at.astimezone(UTC).date() + timedelta(days=days) if at is not None else None
     except (OverflowError, ValueError):  # a valid time near year 1 or 9999: no default, never a crash
         return None
 
@@ -300,7 +317,7 @@ def freshness_basis(frontmatter: dict[str, Any]) -> str:
 
 def stale_date(frontmatter: dict[str, Any]) -> date | None:
     """The effective stale date: a valid declared ``stale_after``, else the UTC date of
-    ``generated.at`` plus ``DEFAULT_STALE_DAYS``, else None."""
+    ``generated.at`` plus ``default_stale_days(frontmatter)``, else None."""
     declared = declared_stale_date(frontmatter)
     return declared if declared is not None else _default_stale_date(frontmatter)
 

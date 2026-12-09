@@ -517,7 +517,7 @@ def health(root: Path) -> dict:
     statuses: Counter = Counter()
     trusts: Counter = Counter()
     freshness_counts: Counter = Counter()
-    bases: Counter = Counter()  # declared stale_after, the 90-day default, or neither
+    bases: Counter = Counter()  # declared stale_after, the type-tiered default (90/180 days), or neither
     total = current = 0
     snapshot = _read_snapshot(root)
     for _path, _rel, fm, _body, _text in snapshot.records:
