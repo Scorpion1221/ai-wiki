@@ -427,6 +427,41 @@ def check_bundle(bundle: Path, args: argparse.Namespace, now: datetime) -> tuple
         return (job.get("kind", "ingest") == "ingest" and later.get("kind", "ingest") == "ingest"
                 and isinstance(title, str) and bool(title.strip()) and later.get("title") == title)
 
+    def work_items(job: dict) -> list[str]:
+        raw = job.get("work_items")
+        if not isinstance(raw, list) or not raw:
+            return []
+        if not all(isinstance(item, str) and bool(item.strip()) for item in raw):
+            return []
+        return raw
+
+    # Changeset ingests carry work_items and no title; repacking a failed changeset changes its
+    # sha256. Index done/in-flight ingests by work item so a failed changeset resolves once every
+    # one of its work items is covered by at least one later ingest (single batch or split retries).
+    ingests_by_item: dict[str, list[tuple[datetime, str, dict]]] = {}
+    for c, j in jobs:
+        if j.get("kind", "ingest") != "ingest" or j.get("status") not in ("done", "queued", "running"):
+            continue
+        jid = str(j.get("id") or "")
+        for item in dict.fromkeys(work_items(j)):
+            ingests_by_item.setdefault(item, []).append((c, jid, j))
+    for entries in ingests_by_item.values():
+        entries.sort(key=lambda entry: (entry[0], entry[1]))
+
+    def resolve_by_work_items(created: datetime, job: dict) -> dict | None:
+        if job.get("kind", "ingest") != "ingest":
+            return None
+        items = work_items(job)
+        if not items:
+            return None
+        hits: list[tuple[datetime, str, dict]] = []
+        for item in dict.fromkeys(items):
+            hit = next((entry for entry in ingests_by_item.get(item, ()) if entry[0] > created), None)
+            if hit is None:
+                return None
+            hits.append(hit)
+        return max(hits, key=lambda entry: (entry[0], entry[1]))[2]
+
     counts: dict[str, int] = {}
     for _created, job in jobs:
         counts[str(job.get("status"))] = counts.get(str(job.get("status")), 0) + 1
@@ -443,9 +478,12 @@ def check_bundle(bundle: Path, args: argparse.Namespace, now: datetime) -> tuple
         if job.get("status") != "failed" or not alert_start <= finished <= now:
             continue
         # A later attempt on the same source (ingest), a newer version of the same source identity
-        # (ingest title), or the same parent (audit) that is done or in flight resolves it.
+        # (ingest title), full work_items coverage (changeset ingest), or the same parent (audit)
+        # that is done or in flight resolves it.
         retry = next((j for c, j in jobs if c > created and resolves(j, job)
                       and j.get("status") in ("done", "queued", "running")), None)
+        if retry is None:
+            retry = resolve_by_work_items(created, job)
         if retry is None and job.get("kind") == "audit" and isinstance(job.get("parent_job"), str):
             retry = reverted.get(job["parent_job"])
         failure = job.get("failure") if isinstance(job.get("failure"), dict) else {}
