@@ -12,12 +12,28 @@ MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
 
-def test_golden_suite_fixture_has_30_valid_cases() -> None:
+def test_golden_suite_fixture_has_35_valid_cases() -> None:
     data = json.loads(SUITE.read_text(encoding="utf-8"))
+    assert data["updated_at"] == "2026-12-06"
     cases = data["cases"]
-    assert len(cases) == 30
-    assert all(isinstance(c["query"], str) and c["query"].strip() for c in cases)
+    assert len(cases) == 35
+    queries = [c["query"] for c in cases]
+    assert all(isinstance(q, str) and q.strip() for q in queries)
+    assert len(set(queries)) == 35
     assert all(isinstance(c["expect_any"], list) and len(c["expect_any"]) >= 1 for c in cases)
+    assert all(
+        isinstance(p, str) and "/" in p and p.endswith(".md")
+        for c in cases
+        for p in c["expect_any"]
+    )
+    for expected in (
+        "ZeroGPT Cross check 余额 API 池",
+        "Humanizer DOCX 结构化保护 protectedBlocks",
+        "AI Writing request_trace_v2 复制率 评星",
+        "现金流日报 Web 投放 daily_spend 对账",
+        "AI Writing 三条演进路线 RSI",
+    ):
+        assert expected in queries
 
 
 def test_evaluate_computes_recall_mrr_and_fails_on_deprecated_or_forbidden() -> None:

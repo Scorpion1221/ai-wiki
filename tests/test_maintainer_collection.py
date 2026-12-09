@@ -672,3 +672,52 @@ def test_issue_delta_exempts_ignore_description_edits_from_maintenance_metadata_
     assert delta["excluded"] == [{"id": "mixed-maint", "identifier": "WAIO-mixed-maint",
                                   "reason": "maintenance_metadata"}]
     assert [row["id"] for row in delta["candidates"][0]["comments"]] == ["c1"]
+
+
+def test_issue_delta_excludes_children_by_parent_issue_id_before_fetching_comments(
+    multica: FakeMultica, tmp_path: Path,
+) -> None:
+    """2026-12-09 (0.3.59): --exclude-parent-issue skips child issues pre-fetch (0 comment/timeline
+    API calls) while keeping the parent itself collectable and advancing the cursor over settled rows."""
+    multica.save({
+        "runs": [],
+        "issues": [
+            issue("parent-5900", "2026-09-10T00:00:00Z", "2026-09-21T00:00:00Z", parent_issue_id=None),
+            issue("child-1", "2026-09-10T00:00:00Z", "2026-09-21T01:00:00Z", parent_issue_id="parent-5900"),
+            issue("other-child", "2026-09-10T00:00:00Z", "2026-09-21T02:00:00Z", parent_issue_id="parent-other"),
+            issue("empty-parent", "2026-09-10T00:00:00Z", "2026-09-21T02:30:00Z", parent_issue_id=""),
+            issue("child-2", "2026-09-10T00:00:00Z", "2026-09-21T03:00:00Z", parent_issue_id="parent-5900"),
+        ],
+        "comments": {
+            "parent-5900": [{"id": "cp1", "author_type": "member", "content": "parent summary",
+                             "created_at": "2026-09-21T00:00:00Z"}],
+            "child-1": [{"id": "cc1", "author_type": "member", "content": "never fetched",
+                         "created_at": "2026-09-21T01:00:00Z"}],
+            "child-2": [{"id": "cc2", "author_type": "member", "content": "never fetched",
+                         "created_at": "2026-09-21T03:00:00Z"}],
+        },
+        # Fail if issue_delta attempts to call comment list on an excluded child!
+        "fail": {
+            "issue comment list child-1": "BUG: excluded child-1 must not trigger comment list",
+            "issue comment list child-2": "BUG: excluded child-2 must not trigger comment list",
+        },
+    })
+
+    result = script(
+        "issue_delta", "--autopilot", AUTOPILOT, "--since-updated-at", CURSOR["updated_at"],
+        "--since-id", CURSOR["id"], "--cache-dir", str(tmp_path / "cache"),
+        "--exclude-parent-issue=parent-5900", "--exclude-parent-issue=",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    delta = json.loads(result.stdout)
+    assert [row["id"] for row in delta["candidates"]] == ["parent-5900", "other-child", "empty-parent"]
+    assert delta["counts"]["excluded_by_reason"] == {"excluded_parent": 2}
+    assert delta["excluded"] == [
+        {"id": "child-1", "identifier": "WAIO-child-1", "reason": "excluded_parent"},
+        {"id": "child-2", "identifier": "WAIO-child-2", "reason": "excluded_parent"},
+    ]
+    assert delta["next_cursor"] == {"updated_at": "2026-09-21T03:00:00Z", "id": "child-2"}
+    fetched_comment_ids = {c[3] for c in multica.calls() if c[:3] == ["issue", "comment", "list"]}
+    assert "child-1" not in fetched_comment_ids and "child-2" not in fetched_comment_ids
+    assert "parent-5900" in fetched_comment_ids

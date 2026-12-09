@@ -23,7 +23,8 @@ The collectors read ``--config`` (default ``~/.ai-wiki/maint.json``)::
                "registry": "multica", "required_remotes": [], "branch_overrides": {},
                "priority_prefixes": ["tasks", "memory", "docs/solutions"], "git_timeout": 120},
      "issues": {"autopilot": "<id>", "exclude_agents": ["<maintainer>", "<auditor>"],
-                "exclude_issues": [], "since": {"updated_at": "…", "id": "0"}},
+                "exclude_issues": [], "exclude_parent_issues": [],
+                "since": {"updated_at": "…", "id": "0"}},
      "audits": {"resubmit": true}}
 
 ``audits.resubmit: false`` keeps ``begin`` from resubmitting Codex audits (a shadow bundle).
@@ -386,6 +387,7 @@ def _collect_issues(bundle: str, run: str | None, work: Path, _cache: Path, conf
     result = collect_issues.collect(
         cursor, autopilot=config["autopilot"], cache_dir=cache_dir, exclude_agents=config.get("exclude_agents") or (),
         current_issue=run, exclude_issues=config.get("exclude_issues") or (),
+        exclude_parent_issues=config.get("exclude_parent_issues") or (),
         settle_seconds=int(config.get("settle_seconds", 120)))
     if result["status"] != "ok":
         return {"status": result["status"], "error": result["error"]}

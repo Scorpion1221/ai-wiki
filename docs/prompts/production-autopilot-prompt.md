@@ -9,12 +9,13 @@
 ```sh
 bundle=solvely-wiki                                 # 每条 ai-wiki 命令都带 -b "$bundle"
 run="$MULTICA_ISSUE_ID"
-max_items=100                                       # 每次最多 100 个条目：宁可慢，每条按 Skill §3.3 自查后再提交
+max_items=200                                       # 每次最多 200 个条目（上限，平时一轮 30–70 条）；每条照样按 Skill §3.3 自查后再提交
 deadline=240m                                       # maint begin 必须带 --deadline "$deadline"（默认 100m 太短）
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见下
 ```
 
-- 日程：每天 02:00（Asia/Shanghai）一次，最长约 4 小时，在 07:00 的 Auditor 之前结束；成员投递的条目最多等到下一次运行（约一天）。没做完的条目由下一次 `maint begin` 接上，不要补跑。
+- 日程（Asia/Shanghai，2026-11-06 起）：白天 10:00、13:00、16:00、19:00、22:00 每 3 小时一次，夜里 04:00 一次，共 6 轮；成员投递最多等到下一轮（白天约 3 小时）。每轮正常 30–70 条、约 1 小时，最长约 4 小时。没做完的条目由下一轮 `maint begin` 接上，不要补跑。到点时上一轮还在跑，新的一轮排在后面等它结束。
+- 审计员每轮晚 2 分钟开单，用唤醒条件等本 issue 结束（done 或 cancelled）后自动开始；本 agent 不触发、不评论、不 @ 审计员。
 - `maint begin` 一律写成 `ai-wiki -b "$bundle" maint begin --run "$run" --max-items "$max_items" --deadline "$deadline" --config "$cfg" --json`（比 Skill §2 多一个 `--deadline`，其余不变）。
 - 任何操作（包括 doctor 预检）之前，把下面的 JSON 原样写入 `$cfg`（覆盖旧文件，不改其他配置文件）：
 
@@ -27,8 +28,9 @@ cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见�
            "priority_prefixes": ["tasks", "memory", "docs/solutions"],
            "exclude_remotes": ["https://code.ddit.ai/solvely-web/solvely-web-ai-wiki.git"]},
  "issues": {"autopilot": "5c80732b-67a6-4e33-ba22-c620a94e27c1",
-            "exclude_agents": ["1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "<Auditor agent id>",
-                               "c10a1e06-8255-42ce-9b52-266aef42f2a6"]},
+            "exclude_agents": ["1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "8e0c0dce-e7e7-4ac0-a0fc-2461bc7aa9e3",
+                               "c10a1e06-8255-42ce-9b52-266aef42f2a6"],
+            "exclude_parent_issues": ["01a236ea-3606-72b7-a33e-8a8d529ff57c"]},
  "audits": {"resubmit": false}}
 ```
 

@@ -669,3 +669,71 @@ def test_collect_keeps_discussions_status_title_human_edits_and_non_banner_issue
             cache_dir=tmp_path / f"add-{ident}",
         )
         assert ev["origin"]["identifier"] == ident
+
+
+def test_collect_excludes_parent_issue_children_pre_fetch_and_cli_forwards_config(
+    multica: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-09 (0.3.59): issues.exclude_parent_issues skips children before comment/timeline calls,
+    leaves the parent issue collectable, keeps explicit add-evidence working, fails closed on a bare
+    string misconfiguration, and is forwarded end-to-end by aiwiki.cli.maint._collect_issues."""
+    from aiwiki.cli import maint as maint_cli
+
+    save(multica, {
+        "runs": [],
+        "issues": [
+            issue(900, "2026-09-10T00:00:00Z", "2026-09-21T00:00:00Z", parent_issue_id=None),
+            issue(901, "2026-09-10T00:00:00Z", "2026-09-21T01:00:00Z", parent_issue_id="issue-900"),
+            issue(902, "2026-09-10T00:00:00Z", "2026-09-21T02:00:00Z", parent_issue_id="issue-other"),
+        ],
+        "comments": {
+            "issue-900": [comment("c-900", "2026-09-21T00:00:00Z", "Parent daily summary.")],
+            "issue-901": [comment("c-901", "2026-09-21T01:00:00Z", "Child ad metric.")],
+            "issue-902": [comment("c-902", "2026-09-21T02:00:00Z", "Unrelated child update.")],
+        },
+        "timelines": {
+            "issue-900": [],
+            "issue-902": [],
+        },
+    })
+
+    result = run(tmp_path, exclude_parent_issues=["issue-900"])
+    assert result["status"] == "ok" and result["error"] is None
+    assert [c["topic_key"] for c in result["candidates"]] == ["issue:WAIO-900", "issue:WAIO-902"]
+    assert result["counts"]["excluded"] == {"excluded_parent": 1}
+    assert result["next_cursor"] == {"updated_at": "2026-09-21T02:00:00Z", "id": "issue-902"}
+    all_calls = calls(multica)
+    assert not any(c[:3] == ["issue", "comment", "list"] and c[3] == "issue-901" for c in all_calls)
+    assert not any(c[:2] == ["issue", "timeline"] and c[2] == "issue-901" for c in all_calls)
+
+    # Explicit `maint add-evidence` can still freeze a specific child issue on demand.
+    ev = collect_issues.issue_evidence(
+        "WAIO-901", None, autopilot=AUTOPILOT, exclude_agents=[MAINTAINER, AUDITOR],
+        cache_dir=tmp_path / "add-WAIO-901",
+    )
+    assert ev["origin"]["identifier"] == "WAIO-901"
+
+    # Misconfigured bare string fails closed without moving the cursor.
+    bad = run(tmp_path / "bad", exclude_parent_issues="issue-900")  # type: ignore[arg-type]
+    assert bad["status"] == "failed" and bad["next_cursor"] == CURSOR
+    assert "exclude_parent_issues" in (bad["error"] or "")
+
+    # CLI _collect_issues forwards config["exclude_parent_issues"] end-to-end.
+    enqueued_topics: list[str] = []
+    monkeypatch.setattr(maint_cli, "_cursor", lambda _b, _n: {"value": CURSOR, "etag": "e1"})
+    monkeypatch.setattr(
+        maint_cli, "_enqueue",
+        lambda _b, _r, items: enqueued_topics.extend(i["topic_key"] for i in items)
+        or {"created": len(items), "merged": 0, "duplicate": 0},
+    )
+    monkeypatch.setattr(maint_cli, "_move", lambda _b, _r, _n, _rec, val: {"updated_at": val["updated_at"]})
+    cli_res = maint_cli._collect_issues(
+        "solvely-wiki", "run-1", tmp_path / "cli-work", tmp_path / "cli-cache",
+        {
+            "autopilot": AUTOPILOT,
+            "exclude_agents": [MAINTAINER, AUDITOR],
+            "exclude_parent_issues": ["issue-900"],
+        },
+    )
+    assert cli_res["status"] == "ok"
+    assert enqueued_topics == ["issue:WAIO-900", "issue:WAIO-902"]

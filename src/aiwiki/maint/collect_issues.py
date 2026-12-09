@@ -54,7 +54,8 @@ SCRIPT_MAINTAINED_DESCRIPTION = re.compile(
 
 def collect(
     cursor: dict[str, Any], *, autopilot: str, cache_dir: Path, exclude_agents: Iterable[str] = (),
-    current_issue: str | None = None, exclude_issues: Iterable[str] = (), settle_seconds: int = 120,
+    current_issue: str | None = None, exclude_issues: Iterable[str] = (),
+    exclude_parent_issues: Iterable[str] = (), settle_seconds: int = 120,
 ) -> dict[str, Any]:
     """Planner candidates for the issues changed after ``cursor`` ``{updated_at, id}``.
 
@@ -68,12 +69,22 @@ def collect(
                               "counts": {}, "candidates": []}
     if shutil.which("multica") is None:
         return {**result, "status": "unavailable", "error": "multica CLI not found on PATH"}
+    if isinstance(exclude_parent_issues, (str, bytes)):
+        return {**result, "status": "failed", "error": "exclude_parent_issues must be a list of issue ids"}
+    try:
+        parent_ids = list(exclude_parent_issues)
+    except TypeError:
+        return {**result, "status": "failed", "error": "exclude_parent_issues must be a list of issue ids"}
+    if any(not isinstance(pid, str) for pid in parent_ids):
+        return {**result, "status": "failed", "error": "exclude_parent_issues entries must be strings"}
     agents = set(exclude_agents)
     counts: Counter[str] = Counter()
     candidates: list[dict[str, Any]] = []
     try:
-        delta = run_delta(cursor, autopilot=autopilot, cache_dir=cache_dir, current_issue=current_issue,
-                          exclude_issues=exclude_issues, settle_seconds=settle_seconds)
+        delta = run_delta(
+            cursor, autopilot=autopilot, cache_dir=cache_dir, current_issue=current_issue,
+            exclude_issues=exclude_issues, exclude_parent_issues=parent_ids, settle_seconds=settle_seconds,
+        )
         excluded = Counter(delta["counts"]["excluded_by_reason"])
         issues = cached_issues(cache_dir)
         for row in delta["candidates"]:
@@ -117,7 +128,9 @@ def issue_evidence(identifier: str, comment_id: str | None, *, autopilot: str | 
     (assigned to or created by an excluded agent, an autopilot run's issue, the current or an
     explicitly excluded issue, a maintenance report) is refused with ValueError, and so is
     any call without the autopilot and the excluded agents to check against. Comments of
-    the excluded agents (the Maintainer and Auditor) are never evidence.
+    the excluded agents (the Maintainer and Auditor) are never evidence. ``exclude_parent_issues``
+    applies only to periodic ``collect()`` bulk scanning (like script-maintained description
+    suppression), so an explicit ``maint add-evidence`` can still freeze a cited child issue.
     """
     agents = set(exclude_agents)
     if not autopilot or not agents:
@@ -179,6 +192,7 @@ def left_out(file: dict[str, Any], blocks: list[tuple[str, str | None]],
 def run_delta(
     cursor: dict[str, Any], *, autopilot: str, cache_dir: Path, current_issue: str | None,
     exclude_issues: Iterable[str], settle_seconds: int,
+    exclude_parent_issues: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Run ``issue_delta`` in-process and return its JSON result; its errors raise ``MulticaError``."""
     if not isinstance(cursor, dict) or not cursor.get("updated_at") or not cursor.get("id"):
@@ -191,6 +205,9 @@ def run_delta(
         argv += ["--current-issue", current_issue]
     for issue_id in exclude_issues:
         argv += ["--exclude-issue", issue_id]
+    for parent_id in exclude_parent_issues:
+        if parent_id:
+            argv.append(f"--exclude-parent-issue={parent_id}")
     stderr = io.StringIO()
     with contextlib.redirect_stderr(stderr):
         code = issue_delta.main(argv)
