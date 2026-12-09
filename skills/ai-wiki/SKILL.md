@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.58 -->
+<!-- ai-wiki:version 0.3.59 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -141,8 +141,9 @@ Derive meaning only from OKF v0.2 signals:
   it (no process confirms its own fresh output). `false` → treat the revision as unverified for
   current facts, whatever its trust tier. `current_verified_at` names the confirming event.
 - `freshness`: `fresh` only before a declared `stale_after`; `stale` on and after its stale date
-  (`stale_on`): the declared one, or 90 days after `generated.at` when none is declared
-  (`basis: default`); else `unspecified`. The default never makes a concept fresh.
+  (`stale_on`): the declared one, or, when none is declared (`basis: default`), 180 days after
+  `generated.at` for `Decision`/`Contract` and 90 days otherwise; else `unspecified`. The default
+  never makes a concept fresh.
 
 Use this order for **current facts**:
 

@@ -12,7 +12,7 @@ import base64
 import hashlib
 import json
 import re
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1021,3 +1021,91 @@ def test_a_run_start_splits_at_most_splits_per_run_pages_the_largest_first(gate,
               if spec["origin"]["reason"] == "oversized"]
 
     assert splits == [rel for _size, rel in sizes[:2]]
+
+
+def test_decision_default_ttl_queues_attention_at_180_days_with_180d_brief(gate, monkeypatch) -> None:
+    """A Decision without stale_after is not queued stale at day 90 or 179; at day 180 it queues
+    with the same origin/notice schema and a brief naming the 180-day default."""
+    decision = "decisions/tiered-ttl-architecture.md"
+    content = cite(
+        "---\n"
+        "type: Decision\n"
+        "title: Tiered TTL architecture decision\n"
+        "description: Evergreen architecture boundary.\n"
+        "tags: [decision]\n"
+        "status: stable\n"
+        "generated: {by: process:ai-wiki-curator, at: '2026-09-08T08:44:30Z'}\n"
+        "confidence: high\n"
+        "sources:\n"
+        "---\n"
+        "# Summary\n\n"
+        "Architecture rule recorded.\n",
+        claim="Architecture rule confirmed.",
+    )
+    res = gate.post(gate.request(gate.put(decision, content)), token="operator")
+    assert res.status_code == 201, res.text
+    fm = parse_document(gate.read(decision)).frontmatter
+    gen_day = date.fromisoformat(str(fm["generated"]["at"])[:10])
+    stale_90 = gen_day + timedelta(days=90)
+    stale_179 = gen_day + timedelta(days=179)
+    stale_180 = gen_day + timedelta(days=180)
+
+    for day in (stale_90, stale_179):
+        specs = {spec["origin"]["path"]: spec for spec in attention.plan(gate.writer, today=day)}
+        assert decision not in specs, f"Decision must not be due stale on {day} (gen={gen_day})"
+
+    monkeypatch.setattr(attention, "today", lambda: stale_180)
+    specs = {spec["origin"]["path"]: spec for spec in attention.plan(gate.writer, today=stale_180)}
+    assert decision in specs
+    spec = specs[decision]
+    assert spec["origin"] | {"base": None} == {
+        "kind": "attention",
+        "path": decision,
+        "reason": "stale",
+        "base": None,
+        "stale_on": stale_180.isoformat(),
+        "basis": "default",
+    }
+    decoded_notice = base64.b64decode(spec["files"][0]["content_b64"]).decode("utf-8")
+    assert f"- stale on: {stale_180.isoformat()}\n- basis: default\n" in decoded_notice
+    assert spec["brief"].startswith(f"Stale since {stale_180.isoformat()} (180 days after generation, the default)")
+
+
+def test_dropping_stale_after_on_decision_respects_180_day_default_gate(gate) -> None:
+    """Dropping a declared stale_after set between +90d and +180d on a Decision extends its
+    effective stale date to +180d, so bundle-only packets must fail with stale_after_needs_new_evidence."""
+    decision = "decisions/mid-horizon-contract.md"
+    declared_mid = (datetime.now(UTC).date() + timedelta(days=120)).isoformat()
+    existing_src, _ = ledger_entry(gate)
+    base_doc = cite(
+        "---\n"
+        "type: Decision\n"
+        "title: Mid horizon decision\n"
+        "description: Decision with 120-day declared stale_after.\n"
+        "tags: [decision]\n"
+        "status: stable\n"
+        "confidence: medium\n"
+        f"stale_after: {declared_mid}\n"
+        "sources:\n"
+        "  - id: seed-existing\n"
+        f"    resource: /{existing_src}\n"
+        "---\n"
+        "# Summary\n\n"
+        "Initial rule.\n",
+        claim="Seeded.",
+    )
+    seeded = gate.post(gate.request(gate.put(decision, base_doc)), token="operator")
+    assert seeded.status_code == 201, seeded.text
+
+    item_id, name = bundle_source_item(gate, decision)
+    dropped = re.sub(r"(?m)^stale_after: .*\n", "", gate.read(decision))
+    request = gate.request(
+        gate.put(decision, cite(dropped, "attention-fix", claim="Still holds.")),
+        work_items=[item_id],
+    )
+    request["evidence"] = {"id": "attention-fix", "item_files": [f"{item_id}/notice.md", f"{item_id}/{name}"]}
+
+    refused = gate.post(request, run="WAIO-1")
+    assert refused.status_code == 422, refused.text
+    [error] = refused.json()["errors"]
+    assert (error["code"], error["path"]) == ("stale_after_needs_new_evidence", decision), error

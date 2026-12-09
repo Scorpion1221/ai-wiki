@@ -62,8 +62,9 @@ A bare `verified: {by, at}` mapping is valid and means a one-element list. Trust
 - any `human:` actor → human-reviewed
 
 Freshness is derived by comparing the current date with `stale_after`: `fresh` before it,
-`stale` on and after it. A missing `stale_after` means `unspecified` until `generated.at` + 90
-days, then `stale` (`freshness_basis: default`); the default never proves a concept fresh.
+`stale` on and after it. A missing `stale_after` means `unspecified` until `generated.at` +
+180 days for `Decision`/`Contract` (or + 90 days for all other types), then `stale`
+(`freshness_basis: default`); the default never proves a concept fresh.
 `generated` and `verified` are independent: editing updates `generated`, never verification.
 Historical verification may be retained. The OKF trust tier still derives from all `verified`
 history; separately, when no `verified.at >= generated.at` (for an event by the concept's own
