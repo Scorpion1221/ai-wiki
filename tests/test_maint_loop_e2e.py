@@ -852,3 +852,162 @@ def test_a_batch_never_closes_an_item_it_brings_no_evidence_of(loop, capsys) -> 
     request["evidence"] = {"id": "batch-cd", "item_files": [f"{first}/notes.md"]}
     refused = gate.post(request, run=RUN)
     assert refused.status_code == 400 and second in refused.json()["errors"][0]["message"], refused.text
+
+
+def test_begin_persists_config_and_subcommands_inherit_it_when_omitted(loop, capsys, monkeypatch) -> None:
+    st = loop["st"]
+    monkeypatch.setattr(maint, "CONFIG", loop["tmp"] / "default-missing-maint.json")
+    custom = loop["tmp"] / "maint-solvely-wiki.json"
+    custom.write_text(loop["config"].read_text(encoding="utf-8"), encoding="utf-8")
+    # Add long comments so one whole-issue freeze truncates and emits a `next` command.
+    state = json.loads((loop["tmp"] / "multica.json").read_text(encoding="utf-8"))
+    long_comments = [{"id": f"c-{n}", "author_id": "m-1", "author_type": "member", "type": "comment",
+                      "created_at": f"2026-01-0{n}T00:00:00Z", "content": f"chunk {n} " + "x" * 9000}
+                     for n in (3, 4, 5)]
+    multica({**state, "comments": {"issue-7": [*state["comments"]["issue-7"], *long_comments]}}, loop["tmp"])
+    # Pass --config as a relative path; begin must persist its resolved absolute path.
+    monkeypatch.chdir(loop["tmp"])
+    code, begun = wiki_json(capsys, "maint", "begin", "--run", RUN, "--only", "repos", "--state-dir", st,
+                            "--config", custom.name)
+    assert code == 0, begun
+    run_record = json.loads(Path(begun["record"]).read_text(encoding="utf-8"))
+    assert run_record.get("config") == str(custom.resolve()), run_record
+
+    # Switch to a different working directory (as production runs cd into $WS).
+    monkeypatch.chdir(st)
+    code, brief = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0, brief
+    item_id = brief["item"]
+
+    # 1. add-evidence issue:... omitting --config inherits custom config and prints resolved path in `next`.
+    code, added = wiki_json(capsys, "maint", "add-evidence", item_id, "issue:WAIO-7", "--state-dir", st)
+    assert code == 0, added
+    assert "We decided to keep the retry cap at 3." in Path(added["path"]).read_text(encoding="utf-8")
+    assert added.get("truncated") and str(custom.resolve()) in added.get("next", ""), added
+    assert "--config None" not in added.get("next", ""), added
+
+    # 2. Repeated begin and mid-run `maint collect` omitting --config preserve and inherit custom config.
+    url = f"file://{loop['remote'].resolve()}"
+    git(loop["work"], "remote", "set-url", "origin", url)
+    assert wiki_json(capsys, "maint", "begin", "--run", RUN, "--only", "repos", "--state-dir", st)[0] == 0
+    run_after = json.loads(Path(begun["record"]).read_text(encoding="utf-8"))
+    assert run_after.get("config") == str(custom.resolve()), run_after
+    code, collected = wiki_json(capsys, "maint", "collect", "--only", "repos", "--state-dir", st)
+    assert code == 0 and collected["collect"]["repos"]["status"] == "ok", collected
+
+    # 3. add-evidence git ref omitting --config inherits repos.root (works even with remote offline).
+    loop["remote"].rename(loop["remote"].with_name("offline.git"))
+    code, git_added = wiki_json(capsys, "maint", "add-evidence", item_id, f"{url}@{loop['first'][:10]}:README.md",
+                                "--state-dir", st)
+    assert code == 0 and Path(git_added["path"]).read_text(encoding="utf-8") == "control\n", git_added
+
+
+def test_add_evidence_explicit_config_override_and_missing_config_error_paths(loop, capsys, monkeypatch) -> None:
+    st = loop["st"]
+    default_cfg = loop["tmp"] / "default-maint.json"
+    monkeypatch.setattr(maint, "CONFIG", default_cfg)
+    assert wiki_json(capsys, "maint", "begin", "--run", RUN, "--only", "repos", "--state-dir", st,
+                     "--config", loop["config"])[0] == 0
+    code, brief = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0, brief
+    item_id = brief["item"]
+
+    # Explicit non-existent --config overrides run.json and names the missing path.
+    missing = loop["tmp"] / "missing-override.json"
+    code, err = wiki_json(capsys, "maint", "add-evidence", item_id, "issue:WAIO-7", "--state-dir", st,
+                          "--config", missing)
+    assert code == 2, err
+    assert "issues.exclude_agents" in err["error"]
+    assert str(missing.resolve()) in err["error"] and "not found; pass --config <path>" in err["error"], err
+
+    # Explicit existing empty --config overrides run.json and states that the file exists.
+    empty = loop["tmp"] / "empty-override.json"
+    empty.write_text("{}", encoding="utf-8")
+    code, err = wiki_json(capsys, "maint", "add-evidence", item_id, "issue:WAIO-7", "--state-dir", st,
+                          "--config", empty)
+    assert code == 2, err
+    assert "issues.exclude_agents" in err["error"]
+    assert str(empty.resolve()) in err["error"] and "exists" in err["error"] and "not found" not in err["error"], err
+
+    # Git add-evidence failing without repos.root names the missing config path.
+    url = f"file://{loop['remote'].resolve()}"
+    git(loop["work"], "remote", "set-url", "origin", url)
+    assert wiki_json(capsys, "maint", "begin", "--run", RUN, "--only", "repos", "--state-dir", st,
+                     "--config", loop["config"])[0] == 0
+    loop["remote"].rename(loop["remote"].with_name("offline.git"))
+    code, err = wiki_json(capsys, "maint", "add-evidence", item_id, f"{url}@{loop['first'][:10]}:README.md",
+                          "--state-dir", st, "--config", missing)
+    assert code == 2, err
+    assert str(missing.resolve()) in err["error"] and "not found; pass --config <path>" in err["error"], err
+
+    # Collect with missing/empty config includes config path & existence hint in collector errors.
+    code, col_missing = wiki_json(capsys, "maint", "collect", "--only", "repos,issues", "--state-dir", st,
+                                  "--config", missing)
+    assert code == maint.PARTIAL, col_missing
+    assert str(missing.resolve()) in col_missing["collect"]["repos"]["error"]
+    assert "not found; pass --config <path>" in col_missing["collect"]["repos"]["error"]
+    assert str(missing.resolve()) in col_missing["collect"]["issues"]["error"]
+    assert "not found; pass --config <path>" in col_missing["collect"]["issues"]["error"]
+    code, col_empty = wiki_json(capsys, "maint", "collect", "--only", "repos,issues", "--state-dir", st,
+                                "--config", empty)
+    assert code == maint.PARTIAL, col_empty
+    repos_err = col_empty["collect"]["repos"]["error"]
+    issues_err = col_empty["collect"]["issues"]["error"]
+    assert str(empty.resolve()) in repos_err and "exists" in repos_err and "not found" not in repos_err
+    assert str(empty.resolve()) in issues_err and "exists" in issues_err and "not found" not in issues_err
+
+    # Legacy run.json without a persisted `config` key falls back to maint.CONFIG and names it.
+    run_file = maint.run_dir(Path(st), RUN) / "run.json"
+    saved = json.loads(run_file.read_text(encoding="utf-8"))
+    saved.pop("config", None)
+    run_file.write_text(json.dumps(saved), encoding="utf-8")
+    code, err = wiki_json(capsys, "maint", "add-evidence", item_id, "issue:WAIO-7", "--state-dir", st)
+    assert code == 2, err
+    assert str(default_cfg.resolve()) in err["error"] and "not found; pass --config <path>" in err["error"], err
+
+
+def test_maint_end_infers_active_run_and_fails_closed_when_unmatched_or_ambiguous(loop, capsys) -> None:
+    st = loop["st"]
+    # 1. Single active run: omitting --run infers the run from current-<bundle>.json.
+    begin(capsys, loop, "R-END-1")
+    code, report = wiki_json(capsys, "maint", "end", "--state-dir", st)
+    assert code == 0 and report["run"] == "R-END-1" and report["lease"]["released"] is True, report
+    assert not maint._pointer(Path(st), "kb-a").exists()
+
+    # 2. No active run remaining: omitting --run fails closed with exit 2.
+    code, err = wiki_json(capsys, "maint", "end", "--state-dir", st)
+    assert code == 2 and "pass --run" in err["error"], err
+
+    # 3. Explicit -b matching active run: omitting --run succeeds.
+    begin(capsys, loop, "R-END-2")
+    code, report = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--state-dir", st)
+    assert code == 0 and report["run"] == "R-END-2" and report["lease"]["released"] is True, report
+
+    # 4. Mismatched -b or ambiguous multi-bundle without -b: fail closed without touching R-END-3.
+    begin(capsys, loop, "R-END-3")
+    code, err = wiki_json(capsys, "-b", "other-bundle", "maint", "end", "--state-dir", st)
+    assert code == 2 and "pass --run" in err["error"], err
+    assert maint._pointer(Path(st), "kb-a").is_file()
+
+    other_ptr = maint._pointer(Path(st), "kb-b")
+    maint._write(other_ptr, {"run": "R-OTHER", "bundle": "kb-b"})
+    code, err = wiki_json(capsys, "maint", "end", "--state-dir", st)
+    assert code == 2 and "pass -b <bundle>" in err["error"], err
+    # Disambiguating with -b kb-a succeeds even while kb-b pointer exists.
+    code, report = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--state-dir", st)
+    assert code == 0 and report["run"] == "R-END-3" and report["lease"]["released"] is True, report
+    other_ptr.unlink()
+
+    # 5. Corrupted pointer (invalid run id or mismatched bundle) fails closed with exit 2.
+    bad_ptr = maint._pointer(Path(st), "kb-a")
+    maint._write(bad_ptr, {"run": "bad run id!", "bundle": "kb-a"})
+    code, err = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--state-dir", st)
+    assert code == 2 and "invalid run id" in err["error"], err
+    maint._write(bad_ptr, {"run": "R-WRONG", "bundle": "kb-other"})
+    code, err = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--state-dir", st)
+    assert code == 2 and "maintains bundle" in err["error"], err
+    bad_ptr.unlink()
+
+    # 6. Explicit --run on a run without run.json still produces a blocked report (exit 4).
+    code, report = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--run", "R-NEVER-BEGUN", "--state-dir", st)
+    assert code == maint.PREFLIGHT and report["run"] == "R-NEVER-BEGUN" and report["issue_status"] == "blocked", report

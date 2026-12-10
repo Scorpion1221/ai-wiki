@@ -320,14 +320,33 @@ def _config(path: Path) -> dict:
     return value
 
 
+def _resolve_config(config: Path | None, state: dict | None = None) -> Path:
+    """Explicit ``--config``, else the active run's saved ``config``, else ``CONFIG``."""
+    if config is not None:
+        return config.expanduser().resolve()
+    saved = state.get("config") if isinstance(state, dict) else None
+    if isinstance(saved, str) and saved.strip():
+        return Path(saved).expanduser().resolve()
+    return CONFIG.expanduser().resolve()
+
+
+def _config_hint(path: Path) -> str:
+    """Name the actual config file read and whether it exists, so agents do not misdiagnose a default fallback."""
+    if path.is_file():
+        return f"config {path} exists"
+    return f"config {path} not found; pass --config <path>"
+
+
 # --- collection ----------------------------------------------------------------------------------
 
 
-def _collect_repos(bundle: str, run: str | None, work: Path, cache: Path, config: object) -> dict:
+def _collect_repos(bundle: str, run: str | None, work: Path, cache: Path, config: object,
+                   config_path: Path | None = None) -> dict:
     from aiwiki.maint import collect_issues, collect_repos, planner
 
     if not isinstance(config, dict) or not config.get("root"):
-        raise MaintError("repos: set repos.root in the maint config")
+        hint = f" ({_config_hint(config_path)})" if config_path is not None else ""
+        raise MaintError(f"repos: set repos.root in the maint config{hint}")
     record_ = _cursor(bundle, "repos")
     previous = (record_ or {}).get("value") or None
     prefixes = tuple(config.get("priority_prefixes") or planner.TOPIC_PREFIXES)
@@ -374,11 +393,13 @@ def _collect_repos(bundle: str, run: str | None, work: Path, cache: Path, config
             "candidates": len(items), **enqueued, "cursor": after["updated_at"]}
 
 
-def _collect_issues(bundle: str, run: str | None, work: Path, _cache: Path, config: object) -> dict:
+def _collect_issues(bundle: str, run: str | None, work: Path, _cache: Path, config: object,
+                    config_path: Path | None = None) -> dict:
     from aiwiki.maint import collect_issues, planner
 
     if not isinstance(config, dict) or not config.get("autopilot"):
-        raise MaintError("issues: set issues.autopilot in the maint config")
+        hint = f" ({_config_hint(config_path)})" if config_path is not None else ""
+        raise MaintError(f"issues: set issues.autopilot in the maint config{hint}")
     record_ = _cursor(bundle, "issues")
     cursor = (record_ or {}).get("value") or config.get("since")
     if not cursor:
@@ -399,7 +420,7 @@ def _collect_issues(bundle: str, run: str | None, work: Path, _cache: Path, conf
 
 
 def collect(bundle: str, *, run: str | None, work: Path, state_dir: Path, config: dict,
-            only: tuple[str, ...]) -> dict:
+            only: tuple[str, ...], config_path: Path | None = None) -> dict:
     """Each requested collector's result. A collector that fails leaves its cursor where it was.
 
     A collector the network failed (the writer unreachable, a timeout) runs once more after
@@ -411,7 +432,8 @@ def collect(bundle: str, *, run: str | None, work: Path, state_dir: Path, config
         collector = _collect_repos if name == "repos" else _collect_issues
         for attempt in (1, 2):
             try:
-                results[name] = collector(bundle, run, work / name, state_dir / "cache", config.get(name))
+                results[name] = collector(bundle, run, work / name, state_dir / "cache", config.get(name),
+                                          config_path=config_path)
             except (MaintError, OSError, ValueError, KeyError) as exc:
                 results[name] = {"status": "failed", "error": str(exc)[:500]}
                 if attempt == 1 and _network(exc):
@@ -486,16 +508,17 @@ def _audits(bundle: str) -> dict:
             "refused": refused}
 
 
-def begin(bundle: str, *, run: str, state_dir: Path, config: Path, max_items: int, deadline_s: int,
+def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_items: int, deadline_s: int,
           only: tuple[str, ...], workspace_dir: Path | None) -> tuple[int, dict]:
     """doctor → lease → audit resubmission → workspace pull → collect (design §3)."""
     from aiwiki.cli import doctor, update, workspace
 
-    settings = _config(config)
     folder = run_dir(state_dir, run)
     state = _read(folder / "run.json")
     if state and state.get("bundle") != bundle:
         raise MaintError(f"run {run} maintains bundle {state['bundle']!r}, not {bundle!r}", USAGE)
+    cfg = _resolve_config(config, state)
+    settings = _config(cfg)
     # Only the issues collector and the repos collector's Multica registry run `multica`: a run
     # that drains the member inbox needs no Multica host (design §7, the owner's laptop).
     repos = settings.get("repos")
@@ -528,6 +551,7 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path, max_items: in
     # needs_human item are stamped at or after it, whatever this host's clock says.
     state["acquired_at"] = state.get("acquired_at") or (lease.get("lease") or {}).get("acquired_at")
     state.update(workspace=str((workspace_dir or folder / "ws").expanduser().resolve()),
+                 config=str(cfg),
                  swept={key: lease.get(key) or [] for key in ("interrupted", "unparked", "build_retry")})
     # What the run start queued (design §5.3); a begin repeated within the run keeps those counts.
     if (lease.get("attention") or {}).get("status") != "not_run" or "attention" not in state:
@@ -554,7 +578,8 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path, max_items: in
         return PREFLIGHT, {"run": run, "failed": "workspace", "error": str(exc)}
     finally:
         started.release()
-    collected = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir, config=settings, only=only)
+    collected = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir, config=settings, only=only,
+                        config_path=cfg)
     state["collect"] = _merged(state.get("collect") or {}, collected)
     _save_run(state_dir, state)
     unread: list[str] = []
@@ -730,7 +755,8 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
                 "next": "ai-wiki maint next --json"}
 
 
-def _git_evidence(bundle: str, state_dir: Path, match: re.Match, repos: object) -> dict:
+def _git_evidence(bundle: str, state_dir: Path, match: re.Match, repos: object,
+                  config_path: Path | None = None) -> dict:
     """A file at a commit of a tracked repository: from its reference checkout under
     ``repos.root`` as the scanner reads it, else from the repo cache, fetching into the cache
     through the checkout's own remote (its credentials) only when neither holds the commit."""
@@ -770,7 +796,9 @@ def _git_evidence(bundle: str, state_dir: Path, match: re.Match, repos: object) 
         blob = collect_repos.run_git("rev-parse", "--verify", f"{full}:{path}", cwd=source)
         data = collect_repos.read_blob(source, blob)
     except collect_repos.ScanError as exc:
-        raise MaintError(f"{remote}@{commit}:{path} cannot be read: {exc}", USAGE) from None
+        hint = (f" ({_config_hint(config_path)})"
+                if config_path is not None and not (isinstance(repos, dict) and repos.get("root")) else "")
+        raise MaintError(f"{remote}@{commit}:{path} cannot be read: {exc}{hint}", USAGE) from None
     if b"\0" in data:
         raise MaintError(f"{path} is binary; cite a text file", USAGE)
     text, lines = data.decode(errors="replace"), None
@@ -858,26 +886,31 @@ def _published_source(state: dict, rel: str, root: Path) -> bytes:
     return data
 
 
-def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str, config: Path) -> tuple[int, dict]:
+def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str,
+                 config: Path | None = None) -> tuple[int, dict]:
     """Extract evidence deterministically and freeze it into the run's item; no agent text."""
     from aiwiki.cli import workspace
     from aiwiki.maint import collect_issues
     from aiwiki.maint.checkpoint import MulticaError
 
     state = load_run(state_dir, bundle=bundle)
-    settings = _config(config)
+    cfg = _resolve_config(config, state)
+    settings = _config(cfg)
     if match := _GIT_REF.fullmatch(ref):
-        file = _git_evidence(state["bundle"], state_dir, match, settings.get("repos"))
+        file = _git_evidence(state["bundle"], state_dir, match, settings.get("repos"), config_path=cfg)
     elif match := _ISSUE_REF.fullmatch(ref):
-        issues = settings.get("issues") or {}
+        issues = settings.get("issues") if isinstance(settings.get("issues"), dict) else {}
+        exclude_agents = issues.get("exclude_agents") or ()
+        missing_issue_cfg = not issues.get("autopilot") or not exclude_agents
         try:
             file = collect_issues.issue_evidence(
                 match["issue"], match["comment"], autopilot=issues.get("autopilot"),
-                exclude_agents=issues.get("exclude_agents") or (), current_issue=state["run"],
+                exclude_agents=exclude_agents, current_issue=state["run"],
                 exclude_issues=issues.get("exclude_issues") or (),
                 cache_dir=run_dir(state_dir, state["run"]) / "evidence" / _iso(_now()))
         except (MulticaError, ValueError, OSError) as exc:
-            raise MaintError(f"{ref}: {exc}", USAGE) from None
+            detail = f"{exc} ({_config_hint(cfg)})" if isinstance(exc, ValueError) and missing_issue_cfg else str(exc)
+            raise MaintError(f"{ref}: {detail}", USAGE) from None
     elif match := _SOURCE_REF.fullmatch(ref):
         file = _source_evidence(state, match["path"])
     else:
@@ -895,20 +928,33 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str, co
         tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
         result["left_out"] = file["left_out"]  # ``next`` freezes one of them alone: run it with the comment's id
         result["next"] = (f"ai-wiki maint add-evidence {item_id} issue:{file['origin']['identifier']}#<comment> "
-                          f"--config {config}{tail}")
+                          f"--config {cfg}{tail}")
     return OK, result
 
 
 # --- end and status ------------------------------------------------------------------------------
 
 
-def end(state_dir: Path, bundle: str | None, run: str) -> tuple[int, dict, str]:
+def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[int, dict, str]:
     """Release the lease and report the run from the writer's receipts (design §4.9)."""
     from aiwiki.maint import report
 
+    current: dict = {}
+    if run is None:
+        current = _current(state_dir, bundle)
+        raw_run = current.get("run")
+        if not isinstance(raw_run, str) or not raw_run.strip():
+            raise MaintError("no maintenance run is active here; pass --run <id> to end a specific run", USAGE)
+        if bundle and current.get("bundle") and current["bundle"] != bundle:
+            raise MaintError(f"run {raw_run} maintains bundle {current['bundle']!r}, not {bundle!r}", USAGE)
+        try:
+            run = cli._run(raw_run)
+        except argparse.ArgumentTypeError as exc:
+            raise MaintError(f"active run pointer holds invalid run id: {exc}; pass --run <id>", USAGE) from None
     state = _read(run_dir(state_dir, run) / "run.json")
     if state is None:
-        state = {"run": run, "bundle": bundle, "taken": []}  # begin never got this far: blocked
+        # begin never got this far: blocked
+        state = {"run": run, "bundle": bundle or current.get("bundle"), "taken": []}
     if bundle and state.get("bundle") and bundle != state["bundle"]:
         raise MaintError(f"run {run} maintains bundle {state['bundle']!r}, not {bundle!r}", USAGE)
     bundle = state.get("bundle")
@@ -1217,8 +1263,9 @@ def add_parser(sub, common: dict) -> None:
     split.add_argument("--group", action="append", type=_group, required=True, metavar="FILE[,FILE…]")
     split.add_argument("--reason")
     end_ = verb("end", "release the lease and print the run's report (exit 3: new needs_human)",
-                'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md', "ai-wiki maint end --run WAIO-612 --json")
-    end_.add_argument("--run", required=True, type=cli._run)
+                'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md', "ai-wiki maint end --format md",
+                "ai-wiki maint end --run WAIO-612 --json")
+    end_.add_argument("--run", type=cli._run, help="the run id (default: active run from current-<bundle>.json)")
     end_.add_argument("--format", choices=("md", "json"), default="md")
     status = verb("status", "the writer's maintenance snapshot", "ai-wiki maint status --json")
     import_v4_ = verb("import-v4", "seed the writer's cursors from a P0 v4 checkpoint (find output too)",
@@ -1235,8 +1282,10 @@ def add_parser(sub, common: dict) -> None:
     ledger = verb("import-ledger", "turn the P0 maintain ledger's unfinished sources into work items",
                   "ai-wiki maint import-ledger --ledger ~/.ai-wiki/maintenance/solvely-wiki")
     ledger.add_argument("--ledger", type=Path, required=True, help="the maintain --state-dir holding state.json")
-    for parser in (begin_, collect_, evidence, export):
-        parser.add_argument("--config", type=Path, default=CONFIG, help=f"collector settings (default: {CONFIG})")
+    for parser in (begin_, collect_, evidence):
+        parser.add_argument("--config", type=Path, default=None,
+                            help=f"collector settings (default: active run's --config, else {CONFIG})")
+    export.add_argument("--config", type=Path, default=CONFIG, help=f"collector settings (default: {CONFIG})")
     for parser in (begin_, collect_, next_, evidence, skip, park, split, end_, status, import_v4_, export, ledger):
         parser.add_argument("--json", action="store_true", help="emit JSON instead of TOON")
 
@@ -1268,15 +1317,17 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
     as_json = getattr(a, "json", False)
     try:
         if a.action == "begin":
-            code, result = begin(_bundle(selected), run=a.run, state_dir=state_dir, config=a.config.expanduser(),
+            code, result = begin(_bundle(selected), run=a.run, state_dir=state_dir, config=a.config,
                                  max_items=a.max_items, deadline_s=a.deadline, only=a.only, workspace_dir=a.dir)
         elif a.action == "collect":
             current = _current(state_dir, selected)
             bundle = _bundle(selected or current.get("bundle"))
             run = current.get("run") if current.get("bundle") == bundle else None
+            saved_state = _read(run_dir(state_dir, run) / "run.json") if run else None
+            cfg = _resolve_config(a.config, saved_state)
             folder = run_dir(state_dir, run) if run else state_dir / "collect"
             results = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir,
-                              config=_config(a.config.expanduser()), only=a.only)
+                              config=_config(cfg), only=a.only, config_path=cfg)
             if run:  # the run's report counts it
                 state = load_run(state_dir, run)
                 state["collect"] = _merged(state.get("collect") or {}, results)
@@ -1285,7 +1336,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
         elif a.action == "next":
             code, result = next_item(state_dir, selected, batch=a.batch)
         elif a.action == "add-evidence":
-            code, result = add_evidence(state_dir, selected, a.item, a.ref, a.config.expanduser())
+            code, result = add_evidence(state_dir, selected, a.item, a.ref, a.config)
         elif a.action == "skip":
             duplicate = a.reason.startswith("duplicate_of:")
             if not duplicate and a.reason not in SKIP_REASONS:
