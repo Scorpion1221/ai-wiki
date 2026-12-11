@@ -885,7 +885,7 @@ def tree_blobs(object_repo: Path, commit: str) -> dict[str, str]:
 
 def regular_blob(object_repo: Path, commit: str, path: str) -> tuple[str, int] | None:
     """``(blob_sha, size)`` for a regular file at ``commit:path``, else ``None``."""
-    output = run_git("ls-tree", "-r", "-l", "-z", commit, "--", f":(literal){path}", cwd=object_repo, strip=False)
+    output = run_git("ls-tree", "-l", "-z", commit, "--", f":(literal){path}", cwd=object_repo, strip=False)
     for entry in output.split("\0"):
         meta, _, found = entry.partition("\t")
         if found != path:
@@ -916,7 +916,12 @@ def diff_file(
     manifest (preventing deleted secrets from leaking in ``-`` lines).
     """
     source_path = old_path or path
-    if "\n" in path or "\r" in path or "\n" in source_path or "\r" in source_path:
+    if (
+        not path
+        or any(ch in path or ch in source_path for ch in ("\n", "\r", "\0"))
+        or not PurePosixPath(path).parts
+        or not PurePosixPath(source_path).parts
+    ):
         return None
     if planner.noise(path) == "secret" or planner.noise(source_path) == "secret":
         return None
@@ -986,7 +991,7 @@ def diff_file(
         f"+++ b/{path}\n"
     )
     diff_text = header + diff_body[match.start():]
-    if planner.SECRET_MANIFEST.search(diff_text):
+    if planner.SECRET_MANIFEST.search(re.sub(r"(?m)^[ +-]", "", diff_body[match.start():])):
         return None
     return diff_text, base_blob
 

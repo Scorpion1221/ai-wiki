@@ -1343,15 +1343,23 @@ def test_review_evidence_rereads_git_diff_parts(tmp_path) -> None:
     )
     clipped_origin = {**ev_log["origin"], "truncated": True}
     ev_clipped = EvidenceFile("it_1/clipped.diff", ev_log["data"][:80], clipped_origin)
+    redacted_origin = {**ev_log["origin"], "redactions": 1}
+    ev_redacted = EvidenceFile("it_1/redacted.diff", ev_log["data"].replace(b"WAIO-7230", b"<redacted>"),
+                               redacted_origin)
     ev_tampered = EvidenceFile("it_1/tampered.diff", b"forged diff text\n", ev_log["origin"])
     ev_missing = EvidenceFile("it_1/missing.diff", b"x\n", {**ev_log["origin"], "base": "0" * 40})
+    ev_dot_path = EvidenceFile("it_1/dot.diff", b"x\n", {**ev_log["origin"], "path": "."})
+    ev_dot_old = EvidenceFile("it_1/dot-old.diff", b"x\n", {**ev_log["origin"], "old_path": "./"})
 
     files = [
         EvidenceFile(f"it_1/{ev_log['name']}", ev_log["data"], ev_log["origin"]),
         EvidenceFile(f"it_1/{ev_ren['name']}", ev_ren["data"], ev_ren["origin"]),
         ev_clipped,
+        ev_redacted,
         ev_tampered,
         ev_missing,
+        ev_dot_path,
+        ev_dot_old,
     ]
     packet, errors = changeset.build_packet({"id": "diff-ev", "item_files": [f.name for f in files]}, files)
     assert errors == []
@@ -1384,7 +1392,10 @@ def test_review_evidence_rereads_git_diff_parts(tmp_path) -> None:
         "match",
         "match",
         "differs (truncated or redacted)",
+        "differs (truncated or redacted)",
         "differs",
+        "unavailable",
+        "unavailable",
         "unavailable",
     ]
     assert (verbs._folder(state, RUN) / "evidence" / "diff-ev.md.part3").read_text(encoding="utf-8") == diff_text
