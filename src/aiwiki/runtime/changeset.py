@@ -571,6 +571,10 @@ def _label(part: Mapping) -> str:
     if kind == "git-file" and part.get("remote") and part.get("commit") and part.get("path"):
         repository = str(part["remote"]).rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
         return f"{repository}@{str(part['commit'])[:7]}:{part['path']}"
+    if kind == "git-diff" and part.get("remote") and part.get("commit") and part.get("path"):
+        repository = str(part["remote"]).rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        base = f"{str(part['base'])[:7]}.." if part.get("base") else ""
+        return f"{repository}@{base}{str(part['commit'])[:7]}:{part['path']} (diff)"
     if kind == "multica-comment" and part.get("issue"):
         return f"{part['issue']}#{part['comment']}" if part.get("comment") else str(part["issue"])
     if kind == SOURCE_KIND and part.get("path"):

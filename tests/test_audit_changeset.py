@@ -1299,6 +1299,108 @@ def test_review_evidence_never_writes_where_a_packet_header_points(tmp_path) -> 
         "differs", "differs"]  # the header's sha256 alone proves nothing about the frozen text
 
 
+def test_review_evidence_rereads_git_diff_parts(tmp_path) -> None:
+    """`review evidence` re-reads `git-diff` parts (including renames and clipped diffs) via the same
+    deterministic diff helper used during collection."""
+    from aiwiki.cli import maint
+    from aiwiki.cli import review as verbs
+    from aiwiki.maint import collect_repos, planner
+    from aiwiki.runtime import changeset
+    from aiwiki.runtime.changeset import EvidenceFile
+
+    upstream = tmp_path / "upstream.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(upstream))
+    checkout = clone(upstream, tmp_path / "repos" / "control")
+    filler = "".join(f"{i:04d} filler line for git-diff reread test\n" for i in range(700))
+    (checkout / "log.md").write_text(filler, encoding="utf-8")
+    (checkout / "old.md").write_text(filler, encoding="utf-8")
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-qm", "base")
+    base = git(checkout, "rev-parse", "HEAD")
+
+    (checkout / "log.md").write_text(filler + "WAIO-7230 tail fact\n", encoding="utf-8")
+    (checkout / "old.md").unlink()
+    (checkout / "new.md").write_text(filler + "renamed tail fact\n", encoding="utf-8")
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-qm", "head")
+    head = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "push", "-q")
+
+    diff_text, base_blob = collect_repos.diff_file(checkout, base, head, "log.md")
+    head_blob = git(checkout, "rev-parse", f"{head}:log.md")
+    ren_text, ren_base_blob = collect_repos.diff_file(checkout, base, head, "new.md", old_path="old.md")
+    ren_head_blob = git(checkout, "rev-parse", f"{head}:new.md")
+
+    ev_log = planner.evidence_file(
+        collect_repos.diff_name("log.md", base, head), diff_text,
+        {"kind": "git-diff", "remote": str(upstream), "base": base, "commit": head,
+         "path": "log.md", "blob": head_blob, "base_blob": base_blob},
+    )
+    ev_ren = planner.evidence_file(
+        collect_repos.diff_name("new.md", base, head), ren_text,
+        {"kind": "git-diff", "remote": str(upstream), "base": base, "commit": head,
+         "path": "new.md", "old_path": "old.md", "blob": ren_head_blob, "base_blob": ren_base_blob},
+    )
+    clipped_origin = {**ev_log["origin"], "truncated": True}
+    ev_clipped = EvidenceFile("it_1/clipped.diff", ev_log["data"][:80], clipped_origin)
+    redacted_origin = {**ev_log["origin"], "redactions": 1}
+    ev_redacted = EvidenceFile("it_1/redacted.diff", ev_log["data"].replace(b"WAIO-7230", b"<redacted>"),
+                               redacted_origin)
+    ev_tampered = EvidenceFile("it_1/tampered.diff", b"forged diff text\n", ev_log["origin"])
+    ev_missing = EvidenceFile("it_1/missing.diff", b"x\n", {**ev_log["origin"], "base": "0" * 40})
+    ev_dot_path = EvidenceFile("it_1/dot.diff", b"x\n", {**ev_log["origin"], "path": "."})
+    ev_dot_old = EvidenceFile("it_1/dot-old.diff", b"x\n", {**ev_log["origin"], "old_path": "./"})
+
+    files = [
+        EvidenceFile(f"it_1/{ev_log['name']}", ev_log["data"], ev_log["origin"]),
+        EvidenceFile(f"it_1/{ev_ren['name']}", ev_ren["data"], ev_ren["origin"]),
+        ev_clipped,
+        ev_redacted,
+        ev_tampered,
+        ev_missing,
+        ev_dot_path,
+        ev_dot_old,
+    ]
+    packet, errors = changeset.build_packet({"id": "diff-ev", "item_files": [f.name for f in files]}, files)
+    assert errors == []
+
+    ws = tmp_path / "ws"
+    (ws / "sources").mkdir(parents=True)
+    (ws / "metrics").mkdir()
+    rel = "sources/diff-ev.md"
+    (ws / rel).write_bytes(packet.data)
+    (ws / "sources" / ".hashes.yaml").write_text(
+        f"{rel}: {hashlib.sha256(packet.data).hexdigest()}\n", encoding="utf-8",
+    )
+    (ws / "metrics" / "m.md").write_text(
+        f"---\ntype: Metric\ntitle: M\nsources:\n- {{id: a, resource: /{rel}}}\n---\n# Summary\n\nx\n",
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    maint._write(verbs._folder(state, RUN) / "review.json",
+                 {"run": RUN, "bundle": "kb", "max": 5, "taken": ["metrics/m.md"], "pending": {}, "submitted": [],
+                  "dropped": [], "workspace": str(ws)})
+    maint._write(verbs._pointer(state, "kb"), {"run": RUN, "bundle": "kb"})
+    config = tmp_path / "maint.json"
+    config.write_text(json.dumps({"repos": {"root": str(tmp_path / "repos")}}), encoding="utf-8")
+
+    code, found = verbs.evidence(state, "kb", "metrics/m.md", config)
+    assert code == 0
+    statuses = [row["status"] for row in found["evidence"]]
+    assert statuses == [
+        "frozen",
+        "match",
+        "match",
+        "differs (truncated or redacted)",
+        "differs (truncated or redacted)",
+        "differs",
+        "unavailable",
+        "unavailable",
+        "unavailable",
+    ]
+    assert (verbs._folder(state, RUN) / "evidence" / "diff-ev.md.part3").read_text(encoding="utf-8") == diff_text
+
+
 def test_review_evidence_lists_related_sources_the_concept_does_not_cite(tmp_path) -> None:
     """graph-jsx was re-verified against its cited source while a newer, uncited one showed
     GraphController replacing GraphJsxController: ``related`` names frozen sources that state two

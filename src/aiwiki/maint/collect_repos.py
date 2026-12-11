@@ -771,6 +771,10 @@ def scan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 COLLECTOR = "repos"
 DOC_SUFFIXES = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst"})
+# Bound blob sizes read for diff generation so multi-megabyte append-only logs (e.g. 8-192 MB
+# ledger.jsonl) never stall collection or allocate huge diffs; legitimate code/docs are <= 2 MiB.
+MAX_DIFF_BLOB_BYTES = 4 * 1024 * 1024
+_DIFF_HUNK = re.compile(r"^@@ -\d+", re.MULTILINE)
 
 
 def cursor_from_report(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -879,6 +883,119 @@ def tree_blobs(object_repo: Path, commit: str) -> dict[str, str]:
     return blobs
 
 
+def regular_blob(object_repo: Path, commit: str, path: str) -> tuple[str, int] | None:
+    """``(blob_sha, size)`` for a regular file at ``commit:path``, else ``None``."""
+    output = run_git("ls-tree", "-l", "-z", commit, "--", f":(literal){path}", cwd=object_repo, strip=False)
+    for entry in output.split("\0"):
+        meta, _, found = entry.partition("\t")
+        if found != path:
+            continue
+        fields = meta.split()
+        if len(fields) == 4 and fields[0] in ("100644", "100755") and fields[1] == "blob":
+            try:
+                return fields[2], int(fields[3])
+            except ValueError:
+                return None
+    return None
+
+
+def diff_file(
+    object_repo: Path,
+    base: str,
+    head: str,
+    path: str,
+    *,
+    old_path: str | None = None,
+    head_blob: str | None = None,
+    head_data: bytes | None = None,
+) -> tuple[str, str] | None:
+    """Deterministic unified ``-U3`` diff between regular text blobs ``base:source`` and ``head:path``.
+
+    Returns ``(diff_text, base_blob)``, or ``None`` when either side is missing, non-regular,
+    identical, binary, larger than ``MAX_DIFF_BLOB_BYTES``, a secret path, or a Kubernetes Secret
+    manifest (preventing deleted secrets from leaking in ``-`` lines).
+    """
+    source_path = old_path or path
+    if (
+        not path
+        or any(ch in path or ch in source_path for ch in ("\n", "\r", "\0"))
+        or not PurePosixPath(path).parts
+        or not PurePosixPath(source_path).parts
+    ):
+        return None
+    if planner.noise(path) == "secret" or planner.noise(source_path) == "secret":
+        return None
+    if head_data is None:
+        head_info = regular_blob(object_repo, head, path)
+        if head_info is None:
+            return None
+        head_blob, head_size = head_info
+        if head_size <= 0 or head_size > MAX_DIFF_BLOB_BYTES:
+            return None
+        head_data = read_blob(object_repo, head_blob)
+    else:
+        if len(head_data) > MAX_DIFF_BLOB_BYTES:
+            return None
+        if head_blob is None:
+            head_info = regular_blob(object_repo, head, path)
+            if head_info is None:
+                return None
+            head_blob = head_info[0]
+    if not head_data.strip() or b"\0" in head_data or planner.SECRET_MANIFEST.search(
+        head_data.decode(errors="replace")
+    ):
+        return None
+    base_info = regular_blob(object_repo, base, source_path)
+    if base_info is None:
+        return None
+    base_blob, base_size = base_info
+    if base_size > MAX_DIFF_BLOB_BYTES or base_blob == head_blob:
+        return None
+    base_data = read_blob(object_repo, base_blob)
+    if b"\0" in base_data or planner.SECRET_MANIFEST.search(base_data.decode(errors="replace")):
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-c", "core.quotePath=false",
+                "-c", "diff.noprefix=false",
+                "-c", "diff.mnemonicPrefix=false",
+                "-c", "diff.algorithm=myers",
+                "diff", "-U3", "--no-ext-diff", "--no-textconv", "--no-color",
+                base_blob, head_blob,
+            ],
+            cwd=object_repo,
+            capture_output=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=GIT_ENV,
+            timeout=GIT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ScanError(f"git diff timed out after {GIT_TIMEOUT_S}s") from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip().splitlines()
+        raise ScanError(redact(detail[-1]) if detail else f"git diff exited {result.returncode}")
+    raw = result.stdout
+    if not raw.strip() or b"\0" in raw:
+        return None
+    diff_body = raw.decode("utf-8", errors="replace")
+    match = _DIFF_HUNK.search(diff_body)
+    if match is None:
+        return None
+    header = (
+        f"diff --git a/{source_path} b/{path}\n"
+        f"index {base_blob[:7]}..{head_blob[:7]}\n"
+        f"--- a/{source_path}\n"
+        f"+++ b/{path}\n"
+    )
+    diff_text = header + diff_body[match.start():]
+    if planner.SECRET_MANIFEST.search(re.sub(r"(?m)^[ +-]", "", diff_body[match.start():])):
+        return None
+    return diff_text, base_blob
+
+
 def evidence_rank(change: dict[str, str]) -> tuple[int, str]:
     """Freeze task-root status docs first, then other docs, then everything else; by path within."""
     path = PurePosixPath(change["path"])
@@ -926,25 +1043,56 @@ def topic_candidate(
     manifest = "\n".join(lines) + "\n"
     files = [planner.evidence_file(f"changes-{base[:7]}-{head[:7]}.md", manifest,
                                    {"kind": "git-changes", **remote, "base": base})]
-    budget, skipped = planner.ITEM_TEXT_LIMIT - files[0]["bytes"], 0
+    budget = planner.ITEM_TEXT_LIMIT - files[0]["bytes"]
+    frozen_paths: set[str] = set()
+    deferred_heads: list[tuple[str, dict[str, Any]]] = []
     for change in sorted(kept, key=evidence_rank):
-        blob = blobs.get(change["path"])
+        path = change["path"]
+        blob = blobs.get(path)
         if not blob:  # deleted, a symlink or a submodule: listed in the manifest only
             continue
         data = read_blob(object_repo, blob)
         # An empty file (an ``__init__.py``) or binary content: listed in the manifest only. The
         # writer refuses empty evidence, which would fail the whole collect.
         # A Kubernetes Secret under an ordinary name (``config.yaml``) is still a credential store.
-        file = None if not data.strip() or b"\0" in data or planner.SECRET_MANIFEST.search(
-            data.decode(errors="replace")) else planner.evidence_file(
-            snapshot_name(change["path"]), data.decode(errors="replace"),
-            {"kind": "git-file", **remote, "path": change["path"], "blob": blob},
+        text = None if not data.strip() or b"\0" in data else data.decode(errors="replace")
+        snap = None if text is None or planner.SECRET_MANIFEST.search(text) else planner.evidence_file(
+            snapshot_name(path), text,
+            {"kind": "git-file", **remote, "path": path, "blob": blob},
         )
-        if file is None or file["bytes"] > budget or len(files) >= planner.ITEM_FILE_LIMIT:
-            skipped += 1
+        if snap is None:
             continue
-        files.append(file)
-        budget -= file["bytes"]
+        diff_entry = None
+        if snap["origin"]["truncated"] and base and change["status"][:1] != "A":
+            old_path = change.get("old_path")
+            diff_result = diff_file(
+                object_repo, base, head, path,
+                old_path=old_path, head_blob=blob, head_data=data,
+            )
+            if diff_result is not None:
+                diff_text, base_blob = diff_result
+                diff_origin = {
+                    "kind": "git-diff", **remote, "base": base, "path": path,
+                    **({"old_path": old_path} if old_path else {}),
+                    "blob": blob, "base_blob": base_blob,
+                }
+                diff_entry = planner.evidence_file(diff_name(path, base, head), diff_text, diff_origin)
+        if diff_entry is not None:
+            if diff_entry["bytes"] <= budget and len(files) < planner.ITEM_FILE_LIMIT:
+                files.append(diff_entry)
+                budget -= diff_entry["bytes"]
+                frozen_paths.add(path)
+            deferred_heads.append((path, snap))
+        elif snap["bytes"] <= budget and len(files) < planner.ITEM_FILE_LIMIT:
+            files.append(snap)
+            budget -= snap["bytes"]
+            frozen_paths.add(path)
+    for path, snap in deferred_heads:
+        if snap["bytes"] <= budget and len(files) < planner.ITEM_FILE_LIMIT:
+            files.append(snap)
+            budget -= snap["bytes"]
+            frozen_paths.add(path)
+    skipped = sum(1 for change in kept if blobs.get(change["path"]) and change["path"] not in frozen_paths)
     shown = [change["path"] if topic == "." else change["path"].removeprefix(f"{topic}/") for change in kept]
     brief = f"{row['name']} {topic}: {commit_count} commits since {base[:7]}; changed {', '.join(shown)}"
     if skipped:
@@ -965,6 +1113,17 @@ def snapshot_name(path: str) -> str:
     """``<path hash>-<basename>`` within the queue's name rule: ``[A-Za-z0-9._-]``, at most 128."""
     name = re.sub(r"[^A-Za-z0-9._-]", "_", PurePosixPath(path).name)
     return f"{hashlib.sha256(path.encode()).hexdigest()[:8]}-{name}"[:128]
+
+
+def diff_name(path: str, base: str, head: str) -> str:
+    """``diff-<base7>-<head7>-<path hash>-<basename>.diff`` within the queue's 128-char rule.
+
+    Carrying the commit range prevents a same-topic queue merge from overwriting an earlier
+    range's diff while head snapshots (``snapshot_name``) still replace in place.
+    """
+    prefix = f"diff-{base[:7]}-{head[:7]}-"
+    suffix = ".diff"
+    return f"{prefix}{snapshot_name(path)[:128 - len(prefix) - len(suffix)]}{suffix}"
 
 
 def rebaseline_candidate(row: dict[str, Any], identity: str) -> dict[str, Any]:
