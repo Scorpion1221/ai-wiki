@@ -404,7 +404,9 @@ def test_configured_read_clone_keeps_zero_loose_objects_and_consolidates_packs(t
     res, _ = _run_sync_helper(tmp_path, remote_script, mirror, dry=0)
     assert res.returncode == 0, res.stderr
 
-    # Perform 22 separate single-commit pulls (crossing gc.autoPackLimit=20).
+    # Perform 22 separate single-commit pulls. Across both legacy gc (Git <2.54, consolidates
+    # once packs exceed gc.autoPackLimit=20) and geometric auto-maintenance (Git >=2.54, folds
+    # small packs eagerly), fetched batches must create 0 loose objects and keep packs <= 20.
     max_loose_count = 0
     max_packs = 0
     post_consolidation_packs: list[int] = []
@@ -427,33 +429,34 @@ def test_configured_read_clone_keeps_zero_loose_objects_and_consolidates_packs(t
         prev_packs = packs
 
     assert max_loose_count == 0, f"expected 0 loose objects across all pulls, saw {max_loose_count}"
-    assert post_consolidation_packs == [1], (
-        f"expected gc.autoPackLimit=20 to consolidate down to 1 pack, got {post_consolidation_packs} (max={max_packs})"
-    )
+    assert post_consolidation_packs, f"expected foreground pack consolidation during 22 pulls (max={max_packs})"
     assert max_packs <= 20
 
-    # Also verify gc.bigPackThreshold keeps a pack above threshold untouched during auto-consolidation.
+    # Also verify gc.autoPackLimit=20 and gc.bigPackThreshold under git gc --auto directly
+    # (deterministic on both Git <2.54 and Git >=2.54 where default pull maintenance is geometric):
+    # accumulate 21 small packs (total 22 > 20) with maintenance.auto=false, then run git gc --auto.
     _git(mirror, "gc", "--quiet")
     base_pack = next((mirror / ".git" / "objects" / "pack").glob("*.pack"))
     base_size = base_pack.stat().st_size
     assert base_size > 100
     _git(mirror, "config", "--local", "gc.bigPackThreshold", str(base_size - 1))
-    prev_packs = 1
-    bigpack_consolidations: list[int] = []
-    for i in range(23, 45):
+    for i in range(23, 44):
         prev = (writer / "log.md").read_text(encoding="utf-8")
         (writer / "log.md").write_text(f"* step {i}\n" + prev, encoding="utf-8")
         _git(writer, "add", "log.md")
         _git(writer, "commit", "-m", f"step-{i}")
         _git(writer, "push", "--quiet")
-        _git(mirror, "pull", "-q")
-        counts = dict(
-            line.split(": ", 1) for line in _git(mirror, "count-objects", "-v").splitlines() if ": " in line
-        )
-        assert int(counts["count"]) == 0
-        packs = int(counts["packs"])
-        if packs < prev_packs:
-            bigpack_consolidations.append(packs)
-        prev_packs = packs
+        _git(mirror, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "pull", "-q")
+    pre_gc_counts = dict(
+        line.split(": ", 1) for line in _git(mirror, "count-objects", "-v").splitlines() if ": " in line
+    )
+    assert int(pre_gc_counts["count"]) == 0
+    assert int(pre_gc_counts["packs"]) == 22
+
+    _git(mirror, "gc", "--auto", "--quiet")
+    post_gc_counts = dict(
+        line.split(": ", 1) for line in _git(mirror, "count-objects", "-v").splitlines() if ": " in line
+    )
     assert base_pack.exists(), "base pack exceeding gc.bigPackThreshold must stay untouched on consolidation"
-    assert bigpack_consolidations == [2], f"expected kept base + 1 consolidated pack, got {bigpack_consolidations}"
+    assert int(post_gc_counts["count"]) == 0
+    assert int(post_gc_counts["packs"]) == 2
