@@ -97,7 +97,8 @@ sync_read_clone_git_config() {
       if [ "$DRY" = 1 ]; then
         echo "would set $key=$val in $clone"
       else
-        sudo -u "$owner" git -C "$clone" config --local --replace-all "$key" "$val" && echo "set $key=$val in $clone"
+        sudo -u "$owner" git -C "$clone" config --local --replace-all "$key" "$val"
+        echo "set $key=$val in $clone"
       fi
     fi
   done

@@ -368,6 +368,18 @@ def test_sync_read_clone_git_config_missing_clone_stale_lock_and_corrupt_config(
     assert res_corrupt.returncode != 0
     assert "would set" not in res_corrupt.stdout
 
+    # Write failure during DRY=0 (e.g., pre-existing .git/config.lock) must fail closed under set -e,
+    # never silently continuing past a chained `&& echo` and returning 0.
+    locked_cfg = tmp_path / "locked-config-clone"
+    locked_cfg.mkdir()
+    _git(locked_cfg, "init")
+    (locked_cfg / ".git" / "config.lock").write_text("", encoding="utf-8")
+    res_locked, locked_calls = _run_sync_helper(tmp_path, remote_script, locked_cfg, dry=0, owner="admin")
+    assert res_locked.returncode != 0
+    assert "set " not in res_locked.stdout
+    locked_writes = [call for call in locked_calls if "--replace-all" in call]
+    assert len(locked_writes) == 1 and locked_writes[0].startswith("admin\tgit ")
+
 
 @pytest.mark.skipif(GIT is None, reason="git is not installed")
 def test_configured_read_clone_keeps_zero_loose_objects_and_consolidates_packs(tmp_path):
