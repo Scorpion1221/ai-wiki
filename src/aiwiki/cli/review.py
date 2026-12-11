@@ -273,19 +273,28 @@ def _parts(text: str) -> list[dict]:
 
 
 def _reread(part: dict, repos: object) -> tuple[str, str, bytes | None]:
-    """A git-file part read again from a reference checkout on this host: (status, detail, bytes)."""
+    """A git-file or git-diff part read again from a reference checkout on this host."""
     from aiwiki.maint import collect_repos
 
-    if part.get("kind") != "git-file" or not all(part.get(key) for key in ("remote", "commit", "path")):
-        return "unavailable", f"a {part.get('kind') or 'item'} part is not re-readable here", None
+    kind = part.get("kind")
+    if kind == "git-file":
+        required = ("remote", "commit", "path")
+    elif kind == "git-diff":
+        required = ("remote", "base", "commit", "path")
+    else:
+        return "unavailable", f"a {kind or 'item'} part is not re-readable here", None
+    if not all(part.get(key) for key in required):
+        return "unavailable", f"a {kind} part is not re-readable here", None
     if not isinstance(repos, dict) or not repos.get("root"):
         return "unavailable", "set repos.root in --config to re-read Git parts", None
     try:
         identity = collect_repos.canonical_remote(str(part["remote"]))
         for checkout in collect_repos.discover_repositories(Path(repos["root"]).expanduser())[0]:
             with contextlib.suppress(collect_repos.ScanError):
-                if collect_repos.remote_identity(collect_repos.local_remote(checkout))[0] == identity \
-                        and collect_repos.has_commit(checkout, str(part["commit"])):
+                if collect_repos.remote_identity(collect_repos.local_remote(checkout))[0] != identity \
+                        or not collect_repos.has_commit(checkout, str(part["commit"])):
+                    continue
+                if kind == "git-file":
                     blob = collect_repos.run_git("rev-parse", "--verify", f"{part['commit']}:{part['path']}",
                                                  cwd=checkout)
                     data = collect_repos.read_blob(checkout, blob)
@@ -293,6 +302,16 @@ def _reread(part: dict, repos: object) -> tuple[str, str, bytes | None]:
                         first, last = part["lines"]
                         data = "".join(data.decode(errors="replace").splitlines(keepends=True)[first - 1:last]).encode()
                     return "reread", f"{checkout.name}@{str(part['commit'])[:7]}:{part['path']}", data
+                if not collect_repos.has_commit(checkout, str(part["base"])):
+                    continue
+                old_path = part.get("old_path") if isinstance(part.get("old_path"), str) else None
+                found = collect_repos.diff_file(
+                    checkout, str(part["base"]), str(part["commit"]), str(part["path"]), old_path=old_path,
+                )
+                if found is not None:
+                    diff_text, _ = found
+                    detail = f"{checkout.name}@{str(part['base'])[:7]}..{str(part['commit'])[:7]}:{part['path']} (diff)"
+                    return "reread", detail, diff_text.encode("utf-8")
     except (ValueError, TypeError, collect_repos.ScanError) as exc:
         return "unavailable", str(exc)[:200], None
     return "unavailable", "no checkout under repos.root holds that commit", None

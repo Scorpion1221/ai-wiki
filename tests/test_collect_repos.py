@@ -1232,3 +1232,342 @@ def test_repos_cursor_round_trips_through_the_scanner_checkpoint_form() -> None:
         "stale_since": "2026-10-16T20:00:00Z", "last_error": "git ls-remote timed out after 120s",
     }
     assert collect_repos.cursor_from_report({"checkpoint_candidate": checkpoint}) == cursor
+
+
+def _large_lines(prefix: str, target_bytes: int = planner.FILE_TEXT_LIMIT + 4096) -> str:
+    line = f"{prefix} filler line for large repository document testing\n"
+    count = (target_bytes // len(line.encode())) + 2
+    return "".join(f"{i:04d} {line}" for i in range(1, count + 1))
+
+
+def test_collect_freezes_diff_for_modified_large_file_and_preserves_small_and_added_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "reference"
+    root.mkdir()
+    base_log = _large_lines("base-entry")
+    work, remote, first = make_remote(tmp_path, "control", {
+        "docs/log.md": base_log,
+        "docs/small.md": "small v1\n",
+    })
+    (root / "control").symlink_to(work, target_is_directory=True)
+    cursor = collect_repos.collect(scan_report(tmp_path, root))["cursor"]
+
+    tail_addition = "## 2026-12-11 WAIO-7230\n- Tail entry added past 24 KB cut\n"
+    head = commit_all(work, "append tail and add big file", {
+        "docs/log.md": base_log + tail_addition,
+        "docs/small.md": "small v2\n",
+        "docs/new-big.md": _large_lines("brand-new"),
+    })
+    diff_called_for: list[str] = []
+    real_diff_file = collect_repos.diff_file
+
+    def track_diff(*args, **kwargs):
+        diff_called_for.append(args[3])
+        return real_diff_file(*args, **kwargs)
+
+    monkeypatch.setattr(collect_repos, "diff_file", track_diff)
+    report = scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, cursor))
+    [candidate] = collect_repos.collect(report)["candidates"]
+    assert diff_called_for == ["docs/log.md"]
+
+    files = candidate["files"]
+    by_name = {f["name"]: f for f in files}
+    expected_diff_name = collect_repos.diff_name("docs/log.md", first, head)
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", expected_diff_name)
+    assert expected_diff_name.endswith(".diff")
+    long_path = "docs/" + "a" * 160 + ".md"
+    long_diff_name = collect_repos.diff_name(long_path, first, head)
+    assert len(long_diff_name) == 128
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", long_diff_name)
+    assert long_diff_name.startswith(
+        f"diff-{first[:7]}-{head[:7]}-{hashlib.sha256(long_path.encode()).hexdigest()[:8]}-",
+    )
+    assert long_diff_name.endswith(".diff")
+    assert expected_diff_name in by_name
+    assert collect_repos.snapshot_name("docs/log.md") in by_name
+    # Pass 1 freezes diffs and small/added files before Pass 2 deferred heads.
+    names = [f["name"] for f in files]
+    assert names.index(expected_diff_name) < names.index(collect_repos.snapshot_name("docs/log.md"))
+
+    diff_file = by_name[expected_diff_name]
+    diff_text = diff_file["data"].decode()
+    assert "+## 2026-12-11 WAIO-7230" in diff_text
+    assert "+- Tail entry added past 24 KB cut" in diff_text
+    assert diff_file["origin"] == {
+        "kind": "git-diff",
+        "remote": report["repos"][0]["remote_url"],
+        "commit": head,
+        "base": first,
+        "path": "docs/log.md",
+        "blob": git(work, "rev-parse", f"{head}:docs/log.md"),
+        "base_blob": git(work, "rev-parse", f"{first}:docs/log.md"),
+        "truncated": False,
+        "redactions": 0,
+    }
+    # Small modified file and newly added >24 KB file get no diff (and added files do not even invoke diff_file).
+    diff_paths = [f["origin"]["path"] for f in files if f["origin"]["kind"] == "git-diff"]
+    assert diff_paths == ["docs/log.md"]
+    assert by_name[collect_repos.snapshot_name("docs/small.md")]["data"] == b"small v2\n"
+    assert by_name[collect_repos.snapshot_name("docs/new-big.md")]["origin"]["truncated"] is True
+    assert "not frozen" not in candidate["brief"]
+    assert sum(f["bytes"] for f in files) <= planner.ITEM_TEXT_LIMIT
+
+    # Writer queue accepts and dedupes the diff-bearing item cleanly.
+    [item] = planner.plan([candidate])
+    body = [{"origin": item["origin"], "topic_key": item["topic_key"], "priority": item["priority"],
+             "brief": item["brief"], "files": [{"name": f["name"], "origin": f["origin"],
+                                                "content_b64": base64.b64encode(f["data"]).decode()}
+                                               for f in item["files"]]}]
+    bundle = tmp_path / "kb"
+    assert maint_state.enqueue(bundle, body, principal="process:test")["created"] == 1
+    assert maint_state.enqueue(bundle, body, principal="process:test")["duplicate"] == 1
+
+
+def test_collect_tight_budget_prioritizes_diffs_and_small_files_over_deferred_heads(tmp_path: Path) -> None:
+    root = tmp_path / "reference"
+    root.mkdir()
+    base_a, base_b, base_c = _large_lines("file-a"), _large_lines("file-b"), _large_lines("file-c")
+    work, _, first = make_remote(tmp_path, "pages", {
+        "pages/a.vue": base_a,
+        "pages/b.vue": base_b,
+        "pages/c.vue": base_c,
+        "pages/helper.ts": "export const v = 1;\n",
+    })
+    (root / "pages").symlink_to(work, target_is_directory=True)
+    cursor = collect_repos.collect(scan_report(tmp_path, root))["cursor"]
+
+    # Each diff is ~8 KB and helper.ts is ~14 KB: freezing two 24 KB heads + helper (62 KB)
+    # would evict all diffs, whereas Pass-1 diffs + small files (~38 KB) fits all 3 diffs,
+    # helper.ts, AND 1 deferred head within the 64 KB cap.
+    head = commit_all(work, "update three large pages and helper", {
+        "pages/a.vue": base_a + _large_lines("tail-change-a", target_bytes=8 * 1024),
+        "pages/b.vue": base_b + _large_lines("tail-change-b", target_bytes=8 * 1024),
+        "pages/c.vue": base_c + _large_lines("tail-change-c", target_bytes=8 * 1024),
+        "pages/helper.ts": _large_lines("helper-body", target_bytes=14 * 1024),
+    })
+    report = scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, cursor))
+    [candidate] = collect_repos.collect(report)["candidates"]
+
+    diffs = [f for f in candidate["files"] if f["origin"]["kind"] == "git-diff"]
+    snaps = [f for f in candidate["files"] if f["origin"]["kind"] == "git-file"]
+    assert sorted(f["origin"]["path"] for f in diffs) == ["pages/a.vue", "pages/b.vue", "pages/c.vue"]
+    assert "+0001 tail-change-c" in next(f for f in diffs if f["origin"]["path"] == "pages/c.vue")["data"].decode()
+    assert "pages/helper.ts" in {f["origin"]["path"] for f in snaps}
+    # Deferred 24 KB heads are trimmed to fit the 64 KB cap, yet skipped stays 0 because all 4 paths froze.
+    assert len(snaps) < 4
+    assert sum(f["bytes"] for f in candidate["files"]) <= planner.ITEM_TEXT_LIMIT
+    assert "not frozen" not in candidate["brief"]
+    assert collect_repos.diff_name("pages/a.vue", first, head) in {f["name"] for f in diffs}
+
+
+def test_consecutive_large_file_ranges_preserve_both_diffs_on_merge(tmp_path: Path) -> None:
+    root = tmp_path / "reference"
+    root.mkdir()
+    v0 = _large_lines("v0")
+    work, _, _ = make_remote(tmp_path, "control", {"docs/log.md": v0})
+    (root / "control").symlink_to(work, target_is_directory=True)
+    cursor = collect_repos.collect(scan_report(tmp_path, root))["cursor"]
+
+    v1 = v0 + "## entry-1\n"
+    commit_all(work, "entry 1", {"docs/log.md": v1})
+    one = collect_repos.collect(scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, cursor)))
+    v2 = v1 + "## entry-2\n"
+    commit_all(work, "entry 2", {"docs/log.md": v2})
+    two = collect_repos.collect(scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, one["cursor"])))
+
+    def enqueue_body(collected: dict) -> list[dict]:
+        [item] = planner.plan(collected["candidates"])
+        return [{
+            "origin": item["origin"], "topic_key": item["topic_key"], "priority": item["priority"],
+            "brief": item["brief"],
+            "files": [{"name": f["name"], "origin": f["origin"], "content_b64": base64.b64encode(f["data"]).decode()}
+                      for f in item["files"]],
+        }]
+
+    bundle = tmp_path / "kb"
+    body1, body2 = enqueue_body(one), enqueue_body(two)
+    res1 = maint_state.enqueue(bundle, body1, principal="process:test")
+    res2 = maint_state.enqueue(bundle, body2, principal="process:test")
+    assert res1["created"] == 1 and res2["merged"] == 1
+    item_id = res1["items"][0]["id"]
+    assert res2["items"][0]["id"] == item_id
+    # Re-enqueueing either range dedupes cleanly against item_key / versions.
+    assert maint_state.enqueue(bundle, body1, principal="process:test")["duplicate"] == 1
+    assert maint_state.enqueue(bundle, body2, principal="process:test")["duplicate"] == 1
+
+    queued = maint_state.get_item(bundle, item_id)
+    diffs = [f for f in queued["files"] if f["origin"]["kind"] == "git-diff"]
+    heads = [f for f in queued["files"] if f["origin"]["kind"] == "git-file"]
+    manifests = [f for f in queued["files"] if f["origin"]["kind"] == "git-changes"]
+    assert len(diffs) == 2 and len(heads) == 1 and len(manifests) == 2
+    assert len(queued["versions"]) == 1
+    # Only the head snapshot was replaced; the first diff survived untouched.
+    replaced_names = [f["name"] for f in queued["versions"][0]["replaced"]]
+    assert replaced_names == [collect_repos.snapshot_name("docs/log.md")]
+    combined_diff = "\n".join(maint_state.read_file(bundle, item_id, f["name"]).decode() for f in diffs)
+    assert "+## entry-1" in combined_diff and "+## entry-2" in combined_diff
+
+
+def test_collect_diff_handles_renames_swapped_old_path_and_special_filenames(tmp_path: Path) -> None:
+    root = tmp_path / "reference"
+    root.mkdir()
+    base_guide = _large_lines("guide")
+    base_swapped = _large_lines("swapped")
+    base_bracket = _large_lines("bracket")
+    base_dash = _large_lines("dash")
+    base_cjk = _large_lines("cjk")
+    work, _, first = make_remote(tmp_path, "web", {
+        "docs/old_guide.md": base_guide,
+        "docs/swapped.md": base_swapped,
+        "pages/[id].vue": base_bracket,
+        "docs/-dash.md": base_dash,
+        "docs/中文 说明.md": base_cjk,
+    })
+    (root / "web").symlink_to(work, target_is_directory=True)
+    cursor = collect_repos.collect(scan_report(tmp_path, root))["cursor"]
+
+    # Rename old_guide.md -> new_guide.md, and replace swapped.md with a Kubernetes Secret while copying to copy.md.
+    head = commit_all(work, "rename, swapped secret, and special paths", {
+        "docs/old_guide.md": None,
+        "docs/new_guide.md": base_guide + "## renamed-tail-addition\n",
+        "docs/swapped.md": "apiVersion: v1\nkind: Secret\nstringData:\n  LEAKED_KEY: super_secret_999\n",
+        "docs/copy_of_swapped.md": base_swapped + "## copied-tail-addition\n",
+        "pages/[id].vue": base_bracket + "// dynamic-route-tail\n",
+        "docs/-dash.md": base_dash + "leading-dash-tail\n",
+        "docs/中文 说明.md": base_cjk + "中文尾部新增\n",
+    })
+    collected = collect_repos.collect(scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, cursor)))
+    all_files = [f for c in collected["candidates"] for f in c["files"]]
+    for f in all_files:
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", f["name"])
+        assert "super_secret_999" not in f["data"].decode()
+
+    diffs_by_path = {f["origin"]["path"]: f for f in all_files if f["origin"]["kind"] == "git-diff"}
+    assert "docs/swapped.md" not in diffs_by_path
+    assert "docs/new_guide.md" in diffs_by_path
+    assert diffs_by_path["docs/new_guide.md"]["origin"].get("old_path") == "docs/old_guide.md"
+    assert "+## renamed-tail-addition" in diffs_by_path["docs/new_guide.md"]["data"].decode()
+    assert "+// dynamic-route-tail" in diffs_by_path["pages/[id].vue"]["data"].decode()
+    assert "+leading-dash-tail" in diffs_by_path["docs/-dash.md"]["data"].decode()
+    assert "+中文尾部新增" in diffs_by_path["docs/中文 说明.md"]["data"].decode()
+
+    # Direct blob-to-blob diff_file isolation: even when old_path now holds a Secret at head, diff never leaks it.
+    isolated = collect_repos.diff_file(work, first, head, "docs/copy_of_swapped.md", old_path="docs/swapped.md")
+    assert isolated is not None
+    iso_text, _ = isolated
+    assert "+## copied-tail-addition" in iso_text and "super_secret_999" not in iso_text
+
+
+def test_collect_diff_guards_secrets_huge_blobs_binary_base_typechange_and_clipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "reference"
+    root.mkdir()
+    base_secret_manifest = "apiVersion: v1\nkind: Secret\n" + _large_lines("secret-body")
+    base_secret_named = _large_lines("from-secret-filename")
+    old_tok = "ghp_" + "b" * 36
+    new_tok = "sk-" + "a" * 32
+    base_inline = _large_lines("inline") + f"OLD_KEY={old_tok}\n"
+    base_mode = _large_lines("mode-only")
+    base_huge_head = _large_lines("huge-base-small", target_bytes=10 * 1024)
+    base_huge_base = _large_lines("huge-base-big", target_bytes=48 * 1024)
+    base_clip = _large_lines("clip-a", target_bytes=32 * 1024)
+    # Place each guard case in its own topic so none is evicted by the 64 KB per-topic cap.
+    work, _, _ = make_remote(tmp_path, "guards", {
+        "sec/manifest.yaml": base_secret_manifest,
+        "rensec/app.secret.yaml": base_secret_named,
+        "inl/inline.md": base_inline,
+        "mod/mode.sh": base_mode,
+        "hug/huge-head.jsonl": base_huge_head,
+        "hugb/huge-base.jsonl": base_huge_base,
+        "rew/rewrite.md": base_clip,
+    })
+    # Binary base with NUL past Git's 8 KB sniff window so our base_data NUL check is directly exercised,
+    # plus a symlink at base that becomes a >24 KB regular text file at head.
+    (work / "bin").mkdir()
+    (work / "lnk").mkdir()
+    (work / "bin" / "binary-to-text.dat").write_bytes(("ascii\n" * 2000).encode() + b"\x00binary-tail\n")
+    (work / "lnk" / "link-to-file.md").symlink_to("../inl/inline.md")
+    git(work, "add", "bin/binary-to-text.dat", "lnk/link-to-file.md")
+    git(work, "commit", "-m", "add binary base and symlink")
+    git(work, "push")
+
+    (root / "guards").symlink_to(work, target_is_directory=True)
+    cursor = collect_repos.collect(scan_report(tmp_path, root))["cursor"]
+
+    (work / "lnk" / "link-to-file.md").unlink()
+    commit_all(work, "guard scenarios", {
+        "sec/manifest.yaml": "apiVersion: v1\nkind: ConfigMap\n" + _large_lines("clean-body"),
+        "rensec/app.secret.yaml": None,
+        "rensec/public-config.md": base_secret_named + "## renamed from secret filename\n",
+        "inl/inline.md": _large_lines("inline") + f"NEW_KEY={new_tok}\n",
+        "hug/huge-head.jsonl": _large_lines("huge-head-now", target_bytes=48 * 1024),
+        "hugb/huge-base.jsonl": _large_lines("shrunk-still-gt24k", target_bytes=28 * 1024),
+        "bin/binary-to-text.dat": _large_lines("now-text"),
+        "lnk/link-to-file.md": _large_lines("now-regular"),
+        "rew/rewrite.md": _large_lines("clip-b", target_bytes=32 * 1024),
+    })
+    # Mode-only change on mod/mode.sh
+    (work / "mod" / "mode.sh").chmod(0o755)
+    git(work, "add", "mod/mode.sh")
+    git(work, "commit", "-m", "chmod only")
+    git(work, "push")
+
+    monkeypatch.setattr(collect_repos, "MAX_DIFF_BLOB_BYTES", 40 * 1024)
+    diff_calls: list[str] = []
+    real_diff_file = collect_repos.diff_file
+
+    def tracked_diff_file(*args, **kwargs):
+        diff_calls.append(args[3])
+        return real_diff_file(*args, **kwargs)
+
+    monkeypatch.setattr(collect_repos, "diff_file", tracked_diff_file)
+    collected = collect_repos.collect(scan_report(tmp_path, root, "--checkpoint-json", cursor_file(tmp_path, cursor)))
+    files = [f for c in collected["candidates"] for f in c["files"]]
+    diffs = {f["origin"]["path"]: f for f in files if f["origin"]["kind"] == "git-diff"}
+    snaps = {f["origin"]["path"]: f for f in files if f["origin"]["kind"] == "git-file"}
+
+    # Deleted Kubernetes Secret manifest and rename from a secret filename must never produce a diff,
+    # while their clean head snapshots fall back safely.
+    assert "sec/manifest.yaml" not in diffs and "sec/manifest.yaml" in snaps
+    assert "rensec/public-config.md" not in diffs and "rensec/public-config.md" in snaps
+    for f in files:
+        assert old_tok not in f["data"].decode() and new_tok not in f["data"].decode()
+        assert secrets.scan(f["data"].decode()) == []
+    # Inline secret in diff is redacted on both removed and added lines.
+    assert "inl/inline.md" in diffs
+    assert diffs["inl/inline.md"]["origin"]["redactions"] >= 2
+    # Huge head/base (> MAX_DIFF_BLOB_BYTES), mode-only, binary base, and symlink typechange skip diff and fall back.
+    for no_diff_path in (
+        "hug/huge-head.jsonl", "hugb/huge-base.jsonl", "mod/mode.sh", "bin/binary-to-text.dat", "lnk/link-to-file.md",
+    ):
+        assert no_diff_path not in diffs and no_diff_path in snaps
+    # Huge diff (>24 KB) is clipped to FILE_TEXT_LIMIT and marked truncated.
+    assert "rew/rewrite.md" in diffs
+    assert diffs["rew/rewrite.md"]["origin"]["truncated"] is True
+    assert diffs["rew/rewrite.md"]["bytes"] <= planner.FILE_TEXT_LIMIT
+    assert "inl/inline.md" in diff_calls
+    # Malformed dot/empty/NUL paths and directory paths return None safely.
+    prev_sha = git(work, "rev-parse", "HEAD~1")
+    head_sha = git(work, "rev-parse", "HEAD")
+    base_sha = git(work, "rev-parse", "HEAD~2")
+    for bad_path, bad_old in (
+        (".", None), ("./", None), ("", None), ("inl/inline.md", "."), ("a\x00b", None), ("inl", None),
+    ):
+        assert collect_repos.diff_file(work, base_sha, head_sha, bad_path, old_path=bad_old) is None
+    # Identical-blob mode-only change and binary base both short-circuit before spawning git diff.
+    mode_blob = git(work, "rev-parse", "HEAD:mod/mode.sh")
+    diff_subprocesses: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "diff" in cmd:
+            diff_subprocesses.append(cmd)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(collect_repos.subprocess, "run", spy_run)
+    assert collect_repos.diff_file(work, prev_sha, head_sha, "mod/mode.sh", head_blob=mode_blob) is None
+    assert collect_repos.diff_file(work, base_sha, head_sha, "bin/binary-to-text.dat") is None
+    assert collect_repos.diff_file(work, base_sha, head_sha, "sec/manifest.yaml") is None
+    assert diff_subprocesses == []

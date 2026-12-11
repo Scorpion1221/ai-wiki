@@ -347,6 +347,38 @@ def test_several_parts_become_one_markdown_packet_with_an_origin_header() -> Non
     assert "not provided" in errors[0]["message"]
 
 
+def test_git_diff_part_label_and_single_part_packet() -> None:
+    diff_bytes = (
+        b"diff --git a/docs/log.md b/docs/log.md\n"
+        b"--- a/docs/log.md\n+++ b/docs/log.md\n@@ -1 +1,2 @@\n a\n+b\n"
+    )
+    diff_part = {
+        "kind": "git-diff",
+        "remote": "https://code.ddit.ai/solvely-web/solvely-web-control.git",
+        "base": "a4ed55f4a7e6",
+        "commit": "6c3fe803c74e",
+        "path": "docs/collaboration/log.md",
+        "blob": "1111111",
+        "base_blob": "2222222",
+        "truncated": False,
+        "redactions": 0,
+    }
+    files = [
+        EvidenceFile("it_3f2a/diff-a4ed55f-6c3fe80-log.md.diff", diff_bytes, diff_part),
+        EvidenceFile("it_3f2a/changes-a4ed55f-6c3fe80.md", b"# changes\n", {"kind": "git-changes"}),
+    ]
+    packet, errors = changeset.build_packet(
+        {"id": "log-diff", "item_files": [f.name for f in files]}, files,
+    )
+    assert errors == [] and packet.filename == "log-diff.md"
+    assert "## S1 · solvely-web-control@a4ed55f..6c3fe80:docs/collaboration/log.md (diff)\n" in packet.data.decode()
+
+    single, single_errors = changeset.build_packet(
+        {"id": "log-diff-only", "item_files": [files[0].name]}, [files[0]],
+    )
+    assert single_errors == [] and single.filename == "log-diff-only.diff" and single.data == diff_bytes
+
+
 def test_item_files_packet_through_evaluate(bundle: Path) -> None:
     files = [EvidenceFile("it_3f2a/S1-README.md", b"# Task\n\nDone.\n", {"kind": "git-file"}),
              EvidenceFile("it_3f2a/S2-status.md", b"Merged.\n", {"kind": "git-file"})]
