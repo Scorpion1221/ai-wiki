@@ -63,20 +63,46 @@ echo "host $(hostname): writer $(cut -c1-7 "$APP/.ai-wiki-deployed-revision"), m
 # The two read clones are pulled by oneshot units (ai-wiki-pull as root, ai-wiki-shadow-pull as admin). git's auto gc
 # detaches by default, and systemd kills the detached gc when the unit's main process exits (KillMode=control-group):
 # on 2026-10-28 that left a gc.pid.lock in /root/ai-wiki-bundles that blocked every later auto gc for 17 days
-# (26.5 GiB of loose objects, disk 85%), while `git pull -q` kept exiting 0. Keep auto gc in the foreground of the pull,
-# every deploy, and say so when a lock outlives an hour (no gc lasts that long here).
-for clone in /root/ai-wiki-bundles /var/lib/ai-wiki/mirror/solvely-wiki-shadow; do
-  [ -d "$clone/.git" ] || { echo "WARNING: read clone $clone is missing" >&2; continue; }
+# (26.5 GiB of loose objects, disk 85%), while `git pull -q` kept exiting 0. With default transfer.unpackLimit=100,
+# every 5-minute pull (<100 objects) also unpacked full copies of large tracked files (log.md, viz.html, index.md,
+# sources tree) as loose objects (>1 GiB spikes even at gc.auto=1500), while unset gc.autoPackLimit/pack.threads let
+# duplicate packs accumulate and spiked pull-time repack memory to 2.7-4.1 GiB. Keep auto gc in the foreground, keep
+# fetched commits in packs (unpackLimit=1), consolidate small packs every 20 pulls while leaving >=128m base packs
+# untouched (gc.bigPackThreshold=128m), and cap repack to 1 thread / 256m delta window, every deploy.
+sync_read_clone_git_config() {
+  local clone="$1" owner kv key val current
+  if [ ! -d "$clone/.git" ]; then
+    echo "WARNING: read clone $clone is missing" >&2
+    return 0
+  fi
   owner=$(stat -c %U "$clone/.git")
-  for key in gc.autoDetach maintenance.autoDetach; do
-    if [ "$(sudo -u "$owner" git -C "$clone" config --get "$key" || true)" != false ]; then
-      if [ "$DRY" = 1 ]; then echo "would set $key=false in $clone"
-      else sudo -u "$owner" git -C "$clone" config "$key" false && echo "set $key=false in $clone"; fi
+  for kv in \
+    gc.autoDetach=false \
+    maintenance.autoDetach=false \
+    transfer.unpackLimit=1 \
+    fetch.unpackLimit=1 \
+    gc.auto=256 \
+    gc.autoPackLimit=20 \
+    gc.bigPackThreshold=128m \
+    pack.threads=1 \
+    pack.windowMemory=256m; do
+    key="${kv%%=*}"
+    val="${kv#*=}"
+    current="$(sudo -u "$owner" git -C "$clone" config --local --get-all "$key" || true)"
+    if [ "$current" != "$val" ]; then
+      if [ "$DRY" = 1 ]; then
+        echo "would set $key=$val in $clone"
+      else
+        sudo -u "$owner" git -C "$clone" config --local --replace-all "$key" "$val" && echo "set $key=$val in $clone"
+      fi
     fi
   done
   if [ -e "$clone/.git/gc.pid.lock" ] && [ $(( $(date +%s) - $(stat -c %Y "$clone/.git/gc.pid.lock") )) -gt 3600 ]; then
     echo "WARNING: $clone/.git/gc.pid.lock is older than 1 h: auto gc is blocked there (see the task 20261114-ai-wiki-mirror-git-gc)" >&2
   fi
+}
+for clone in /root/ai-wiki-bundles /var/lib/ai-wiki/mirror/solvely-wiki-shadow; do
+  sync_read_clone_git_config "$clone"
 done
 
 # Idle: no queued or running writer job and no live maintainer or auditor lease, in either bundle.
