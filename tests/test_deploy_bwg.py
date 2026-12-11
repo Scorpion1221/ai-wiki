@@ -30,6 +30,14 @@ EXPECTED_READ_CLONE_GIT_CONFIG = {
 }
 
 
+def _hermetic_git_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env.pop("XDG_CONFIG_HOME", None)
+    return env
+
+
 def _run(*args: str, tmp_path: Path) -> subprocess.CompletedProcess:
     # ssh and scp on PATH fail loudly, so a refusal that reached the host would show.
     bin_dir = tmp_path / "bin"
@@ -47,7 +55,7 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
-        env=env,
+        env=_hermetic_git_env() if env is None else env,
         timeout=30,
     )
     assert done.returncode == 0, f"git {args} failed: {done.stderr}"
@@ -105,7 +113,7 @@ def _capture_remote_script(tmp_path: Path, *, dry_run: bool = True) -> tuple[str
     )
     fake_ssh.chmod(0o755)
 
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    env = _hermetic_git_env({**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"})
     argv = [BASH, str(SCRIPT)]
     if dry_run:
         argv.append("--dry-run")
@@ -187,8 +195,12 @@ def _run_sync_helper(
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    env.pop("XDG_CONFIG_HOME", None)
     if home_dir is not None:
         env["HOME"] = str(home_dir)
+    else:
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
     done = subprocess.run([BASH, "-c", runner], capture_output=True, text=True, env=env, timeout=30)
     calls = sudo_log.read_text(encoding="utf-8").splitlines() if sudo_log.exists() else []
     return done, calls
@@ -208,11 +220,16 @@ def test_bad_usage_is_refused_before_the_host(tmp_path, args):
 
 
 @pytest.mark.skipif(GIT is None, reason="git is not installed")
-def test_remote_script_targets_both_read_clones(tmp_path):
+def test_remote_script_parses_and_targets_both_read_clones(tmp_path):
     remote_script, ssh_args = _capture_remote_script(tmp_path, dry_run=True)
     assert "DRY=1" in ssh_args.splitlines()
     _, live_ssh_args = _capture_remote_script(tmp_path / "live", dry_run=False)
     assert "DRY=0" in live_ssh_args.splitlines()
+
+    # bash -n on scripts/deploy_bwg.sh does not parse inside <<'REMOTE'; check the captured remote payload too.
+    parsed = subprocess.run([BASH, "-n"], input=remote_script, capture_output=True, text=True, timeout=15)
+    assert parsed.returncode == 0, parsed.stderr
+
     loop_match = re.search(
         r"(?m)^for clone in .*?^\s*sync_read_clone_git_config.*?^done$",
         remote_script,
@@ -249,44 +266,71 @@ def test_sync_read_clone_git_config_dry_run_apply_idempotent_and_drift_repair(tm
         "[gc]\n\tautoDetach = false\n\tautoPackLimit = 20\n[pack]\n\tthreads = 1\n",
         encoding="utf-8",
     )
+    n_keys = len(EXPECTED_READ_CLONE_GIT_CONFIG)
 
-    # 1. Dry run reports every missing/drifted/multi-valued key and leaves .git/config untouched.
+    # 1. Dry run reports every missing/drifted/multi-valued key via sudo -u root and leaves .git/config untouched.
     before_cfg = (clone / ".git" / "config").read_text(encoding="utf-8")
     dry_res, dry_calls = _run_sync_helper(
         tmp_path, remote_script, clone, dry=1, owner="root", home_dir=fake_home
     )
     assert dry_res.returncode == 0, dry_res.stderr
     assert (clone / ".git" / "config").read_text(encoding="utf-8") == before_cfg
-    for key, val in EXPECTED_READ_CLONE_GIT_CONFIG.items():
-        assert f"would set {key}={val} in {clone}" in dry_res.stdout.splitlines()
-    assert all(call.startswith("root\tgit ") and "--replace-all" not in call for call in dry_calls)
+    expected_dry_lines = [f"would set {k}={v} in {clone}" for k, v in EXPECTED_READ_CLONE_GIT_CONFIG.items()]
+    assert dry_res.stdout.splitlines() == expected_dry_lines
+    assert len(dry_calls) == n_keys
+    assert all(call.startswith("root\tgit ") and "--get-all" in call for call in dry_calls)
+    assert all("--replace-all" not in call for call in dry_calls)
 
-    # 2. Non-dry-run enforces all 9 local keys cleanly (collapsing multi-valued transfer.unpackLimit).
+    # 2. Non-dry-run enforces all 9 local keys via sudo -u admin (collapsing multi-valued transfer.unpackLimit).
     apply_res, apply_calls = _run_sync_helper(
         tmp_path, remote_script, clone, dry=0, owner="admin", home_dir=fake_home
     )
     assert apply_res.returncode == 0, apply_res.stderr
+    expected_set_lines = [f"set {k}={v} in {clone}" for k, v in EXPECTED_READ_CLONE_GIT_CONFIG.items()]
+    assert apply_res.stdout.splitlines() == expected_set_lines
     for key, val in EXPECTED_READ_CLONE_GIT_CONFIG.items():
-        assert f"set {key}={val} in {clone}" in apply_res.stdout.splitlines()
         got = _git(clone, "config", "--local", "--get-all", key)
         assert got == val, f"{key}: expected {val!r}, got {got!r}"
+    apply_reads = [c for c in apply_calls if "--get-all" in c]
+    apply_writes = [c for c in apply_calls if "--replace-all" in c]
+    assert len(apply_reads) == n_keys and len(apply_writes) == n_keys
+    assert len(apply_calls) == 2 * n_keys
     assert all(call.startswith("admin\tgit ") for call in apply_calls)
 
-    # 3. Second apply and dry-run are silent no-ops.
-    repeat_res, _ = _run_sync_helper(
+    # 3. Repeat apply and dry-run perform only reads (0 writes, 0 stdout, .git/config byte-identical).
+    after_apply_cfg = (clone / ".git" / "config").read_text(encoding="utf-8")
+    repeat_res, repeat_calls = _run_sync_helper(
         tmp_path, remote_script, clone, dry=0, owner="admin", home_dir=fake_home
     )
     assert repeat_res.returncode == 0, repeat_res.stderr
     assert repeat_res.stdout == ""
-    repeat_dry, _ = _run_sync_helper(
+    assert (clone / ".git" / "config").read_text(encoding="utf-8") == after_apply_cfg
+    assert len(repeat_calls) == n_keys
+    assert all(call.startswith("admin\tgit ") and "--get-all" in call for call in repeat_calls)
+    assert all("--replace-all" not in call for call in repeat_calls)
+
+    repeat_dry, repeat_dry_calls = _run_sync_helper(
         tmp_path, remote_script, clone, dry=1, owner="admin", home_dir=fake_home
     )
     assert repeat_dry.returncode == 0, repeat_dry.stderr
     assert repeat_dry.stdout == ""
+    assert len(repeat_dry_calls) == n_keys
+    assert all(call.startswith("admin\tgit ") and "--get-all" in call for call in repeat_dry_calls)
+
+    # 4. Single-key partial drift updates only that one key.
+    _git(clone, "config", "--local", "pack.threads", "4")
+    partial_res, partial_calls = _run_sync_helper(
+        tmp_path, remote_script, clone, dry=0, owner="admin", home_dir=fake_home
+    )
+    assert partial_res.returncode == 0, partial_res.stderr
+    assert partial_res.stdout.splitlines() == [f"set pack.threads=1 in {clone}"]
+    partial_writes = [c for c in partial_calls if "--replace-all" in c]
+    assert len(partial_writes) == 1 and partial_writes[0].startswith("admin\tgit ")
+    assert _git(clone, "config", "--local", "--get-all", "pack.threads") == "1"
 
 
 @pytest.mark.skipif(GIT is None, reason="git is not installed")
-def test_sync_read_clone_git_config_missing_clone_and_stale_gc_lock(tmp_path):
+def test_sync_read_clone_git_config_missing_clone_stale_lock_and_corrupt_config(tmp_path):
     remote_script, _ = _capture_remote_script(tmp_path, dry_run=True)
 
     missing = tmp_path / "missing-clone"
@@ -315,17 +359,27 @@ def test_sync_read_clone_git_config_missing_clone_and_stale_gc_lock(tmp_path):
     assert res_stale.returncode == 0
     assert f"WARNING: {lock} is older than 1 h" in res_stale.stderr
 
+    # Corrupt .git/config fails closed even in --dry-run (does not swallow rc > 1).
+    corrupt = tmp_path / "corrupt-clone"
+    corrupt.mkdir()
+    _git(corrupt, "init")
+    (corrupt / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+    res_corrupt, _ = _run_sync_helper(tmp_path, remote_script, corrupt, dry=1)
+    assert res_corrupt.returncode != 0
+    assert "would set" not in res_corrupt.stdout
+
 
 @pytest.mark.skipif(GIT is None, reason="git is not installed")
 def test_configured_read_clone_keeps_zero_loose_objects_and_consolidates_packs(tmp_path):
     """End-to-end git behavior proof: a clone configured by sync_read_clone_git_config stores
     every fetched batch in a pack (0 loose objects) and auto-consolidates once packs exceed 20."""
     remote_script, _ = _capture_remote_script(tmp_path, dry_run=True)
+    git_env = _hermetic_git_env()
     origin = tmp_path / "origin.git"
     writer = tmp_path / "writer"
     mirror = tmp_path / "mirror"
-    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-    subprocess.run(["git", "clone", str(origin), str(writer)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True, env=git_env)
+    subprocess.run(["git", "clone", str(origin), str(writer)], check=True, capture_output=True, env=git_env)
     _git(writer, "config", "user.email", "test@example.com")
     _git(writer, "config", "user.name", "Test")
     (writer / "log.md").write_text("# Log\n" + ("entry line 0\n" * 400), encoding="utf-8")
@@ -333,7 +387,7 @@ def test_configured_read_clone_keeps_zero_loose_objects_and_consolidates_packs(t
     _git(writer, "commit", "-m", "init")
     _git(writer, "push", "-u", "origin", "HEAD")
 
-    subprocess.run(["git", "clone", str(origin), str(mirror)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(mirror)], check=True, capture_output=True, env=git_env)
     _git(mirror, "gc", "--quiet")
     res, _ = _run_sync_helper(tmp_path, remote_script, mirror, dry=0)
     assert res.returncode == 0, res.stderr

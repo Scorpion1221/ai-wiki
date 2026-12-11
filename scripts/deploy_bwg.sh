@@ -70,7 +70,7 @@ echo "host $(hostname): writer $(cut -c1-7 "$APP/.ai-wiki-deployed-revision"), m
 # fetched commits in packs (unpackLimit=1), consolidate small packs every 20 pulls while leaving >=128m base packs
 # untouched (gc.bigPackThreshold=128m), and cap repack to 1 thread / 256m delta window, every deploy.
 sync_read_clone_git_config() {
-  local clone="$1" owner kv key val current
+  local clone="$1" owner kv key val current rc
   if [ ! -d "$clone/.git" ]; then
     echo "WARNING: read clone $clone is missing" >&2
     return 0
@@ -88,7 +88,11 @@ sync_read_clone_git_config() {
     pack.windowMemory=256m; do
     key="${kv%%=*}"
     val="${kv#*=}"
-    current="$(sudo -u "$owner" git -C "$clone" config --local --get-all "$key" || true)"
+    rc=0
+    current="$(sudo -u "$owner" git -C "$clone" config --local --get-all "$key")" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+      return "$rc"
+    fi
     if [ "$current" != "$val" ]; then
       if [ "$DRY" = 1 ]; then
         echo "would set $key=$val in $clone"
