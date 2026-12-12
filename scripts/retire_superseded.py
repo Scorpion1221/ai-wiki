@@ -12,8 +12,9 @@ and ``metrics/`` for dated chains of:
      auto-retired).
 
 Supports single dates (``-YYYY-MM-DD``), date ranges (``-YYYY-MM-DD-to-[YYYY-][MM-]DD``, sorted
-by resolved end date), and ``-cohort`` tails. Every retired snapshot is marked ``status: deprecated``
-with ``superseded_by: <latest>`` so current-fact search stays focused on the latest reading while
+by resolved end date), single-day ``-HHMM`` timestamps, post-date ``-waio-NNNN`` suffixes, and
+``-cohort`` tails. Every retired snapshot is marked ``status: deprecated`` with
+``superseded_by: <latest>`` so current-fact search stays focused on the latest reading while
 keeping full historical recall at the deprecated ranking tier.
 
 Usage:
@@ -38,8 +39,10 @@ SCAN_DIRS = ("experiments", "references", "risks", "metrics")
 
 DATE_RE = re.compile(
     r"^(.+?)-(20\d{2}-\d{2}-\d{2})"
-    r"(?:-to-((?:20\d{2}-)?\d{2}(?:-\d{2})?))?"
-    r"(-cohort)?$"
+    r"(?:-to-((?:20\d{2}-)?\d{2}(?:-\d{2})?)|-([01]\d|2[0-3])([0-5]\d))?"
+    r"(?:-waio-\d+)?"
+    r"(-cohort)?"
+    r"(?:-waio-\d+)?$"
 )
 FM_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 STATUS_RE = re.compile(r"^(status:\s*)(\S+)(.*)$", re.M)
@@ -83,6 +86,7 @@ class _ChainEntry(NamedTuple):
     base: str
     end_date: str
     duration_hours: int | None
+    time_minutes: int | None
     keep_latest: int
 
 
@@ -136,10 +140,11 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
     match = DATE_RE.match(stem)
     if not match:
         return None
-    base, start_str, end_part, cohort_tail = match.groups()
+    base, start_str, end_part, hh, mm, cohort_tail = match.groups()
     end_date = _resolve_end_date(start_str, end_part)
     if not end_date:
         return None
+    time_minutes = (int(hh) * 60 + int(mm)) if hh is not None else None
 
     base_norm = WAIO_TAIL_RE.sub("", base + (cohort_tail or ""))
     duration_hours: int | None = None
@@ -167,11 +172,12 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
                     base_norm = candidate
 
     if base_norm in ROLLING_OPS_BASES:
-        return _ChainEntry(directory, base_norm, end_date, duration_hours, 1)
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, time_minutes, 1)
     if base_norm in PERIODIC_REPORT_KEEP:
-        return _ChainEntry(directory, base_norm, end_date, duration_hours, PERIODIC_REPORT_KEEP[base_norm])
+        keep = PERIODIC_REPORT_KEEP[base_norm]
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, time_minutes, keep)
     if directory == "experiments" and "readout" in base_norm:
-        return _ChainEntry(directory, base_norm, end_date, duration_hours, 1)
+        return _ChainEntry(directory, base_norm, end_date, duration_hours, time_minutes, 1)
     return None
 
 
@@ -198,7 +204,7 @@ def find_superseded(bundle: Path, *, keep_latest: int = 1) -> list[dict[str, str
     in ``PERIODIC_REPORT_KEEP`` never keep fewer than their configured retention window.
     """
     min_keep = max(1, keep_latest)
-    chains: dict[tuple[str, str], list[tuple[str, int | None, str]]] = defaultdict(list)
+    chains: dict[tuple[str, str], list[tuple[str, int | None, int | None, str]]] = defaultdict(list)
     chain_keeps: dict[tuple[str, str], int] = {}
 
     for directory in SCAN_DIRS:
@@ -216,21 +222,25 @@ def find_superseded(bundle: Path, *, keep_latest: int = 1) -> list[dict[str, str
             if _frontmatter_status(text) != "stable":
                 continue
             key = (entry.directory, entry.base)
-            chains[key].append((entry.end_date, entry.duration_hours, f"{directory}/{path.name}"))
+            chains[key].append((entry.end_date, entry.duration_hours, entry.time_minutes, f"{directory}/{path.name}"))
             chain_keeps[key] = entry.keep_latest
 
     plan: list[dict[str, str]] = []
     for (directory, base), rows in sorted(chains.items()):
         effective_keep = max(min_keep, chain_keeps[(directory, base)])
-        rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1], row[2]))
+        rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1], -1 if row[2] is None else row[2], row[3]))
         if len(rows) <= effective_keep:
             continue
-        latest_date, _, latest_rel = rows[-1]
-        cutoff_date, cutoff_dur, _ = rows[-effective_keep]
-        for old_date, old_dur, old_rel in rows[:-effective_keep]:
+        latest_date, _, _, latest_rel = rows[-1]
+        cutoff_date, cutoff_dur, cutoff_tmin, _ = rows[-effective_keep]
+        for old_date, old_dur, old_tmin, old_rel in rows[:-effective_keep]:
             if old_date == cutoff_date:
-                # Same-day tie at cutoff: retire only when both carry explicit durations and old < cutoff.
-                if old_dur is None or cutoff_dur is None or old_dur >= cutoff_dur:
+                # Same-day tie at cutoff: prefer explicit duration_hours; when equal (incl. both None),
+                # break ties only when both carry explicit -HHMM timestamps and old < cutoff.
+                if old_dur != cutoff_dur:
+                    if old_dur is None or cutoff_dur is None or old_dur >= cutoff_dur:
+                        continue
+                elif old_tmin is None or cutoff_tmin is None or old_tmin >= cutoff_tmin:
                     continue
             plan.append({
                 "path": old_rel,

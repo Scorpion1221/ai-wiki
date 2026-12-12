@@ -291,3 +291,95 @@ def test_chain_key_backwards_compatible_three_tuple() -> None:
         "experiments", "web-whiteboard-topic-readout", "2026-11-11"
     )
     assert MOD.chain_key("references", "unconfigured-weekly-2026-12-04") is None
+
+
+def test_retires_post_date_waio_and_hhmm_suffixes_safely(tmp_path: Path) -> None:
+    """2026-12-12: recognize post-date -waio-N and single-day -HHMM suffixes on configured chains
+    and experiments/*readout* without auto-retiring unconfigured daily reports or metrics/*readout*."""
+    # 1. experiments/*readout* with post-date -waio-N -> older retired cleanly
+    _doc(tmp_path / "experiments" / "foo-ab-readout-24h-2026-12-01-waio-1001.md")
+    _doc(tmp_path / "experiments" / "foo-ab-readout-72h-2026-12-03-waio-1002.md")
+
+    # 2. Periodic -cohort chain with post-date -waio-N (before or after -cohort, 9 files -> retire oldest 2)
+    for idx, day in enumerate(range(1, 10), start=1):
+        suffix = f"-cohort-waio-{2000 + idx}" if idx % 2 else f"-waio-{2000 + idx}-cohort"
+        _doc(tmp_path / "metrics" / f"sem-next-day-vs-7day-reading-2026-11-1{day}{suffix}.md")
+
+    # 3. Rolling ops chain with -HHMM twice-daily suffixes -> retire older 5 including same-day 1007 < 2207
+    for stem in (
+        "solvely-test-release-sync-2026-12-08",
+        "solvely-test-release-sync-2026-12-08-2207",
+        "solvely-test-release-sync-2026-12-09-1007",
+        "solvely-test-release-sync-2026-12-09-2207",
+        "solvely-test-release-sync-2026-12-10-1007",
+        "solvely-test-release-sync-2026-12-10-2207",
+    ):
+        _doc(tmp_path / "references" / f"{stem}.md")
+
+    # 4. Same-day tie between timestamp-less and -HHMM at cutoff -> do NOT arbitrarily retire
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-12-10.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-12-10-2207.md")
+
+    # 5. Unconfigured post-date -waio-N daily handoffs and metrics/*readout* daily reports -> NEVER retired
+    for idx, day in enumerate(range(7, 11), start=1):
+        _doc(tmp_path / "references" / f"web-ads-daily-spend-handoff-report-day-2026-12-{day:02d}-waio-{6950 + idx}.md")
+    for day in (4, 6, 7, 8, 9, 10):
+        _doc(tmp_path / "metrics" / f"meta-ios-012-auto-campaigns-readout-2026-12-{day:02d}.md")
+
+    # 6. Invalid -HHMM values must be rejected
+    assert MOD.chain_key("references", "solvely-test-release-sync-2026-12-10-2400") is None
+    assert MOD.chain_key("references", "solvely-test-release-sync-2026-12-10-1260") is None
+    assert MOD.chain_key("references", "solvely-test-release-sync-2026-12-10-2207") == (
+        "references", "solvely-test-release-sync", "2026-12-10"
+    )
+    assert MOD.chain_key("experiments", "foo-ab-readout-24h-2026-12-01-waio-1001") == (
+        "experiments", "foo-ab-readout", "2026-12-01"
+    )
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/foo-ab-readout-24h-2026-12-01-waio-1001.md",
+         "experiments/foo-ab-readout-72h-2026-12-03-waio-1002.md"),
+        ("metrics/sem-next-day-vs-7day-reading-2026-11-11-cohort-waio-2001.md",
+         "metrics/sem-next-day-vs-7day-reading-2026-11-19-cohort-waio-2009.md"),
+        ("metrics/sem-next-day-vs-7day-reading-2026-11-12-waio-2002-cohort.md",
+         "metrics/sem-next-day-vs-7day-reading-2026-11-19-cohort-waio-2009.md"),
+        ("references/solvely-test-release-sync-2026-12-08.md",
+         "references/solvely-test-release-sync-2026-12-10-2207.md"),
+        ("references/solvely-test-release-sync-2026-12-08-2207.md",
+         "references/solvely-test-release-sync-2026-12-10-2207.md"),
+        ("references/solvely-test-release-sync-2026-12-09-1007.md",
+         "references/solvely-test-release-sync-2026-12-10-2207.md"),
+        ("references/solvely-test-release-sync-2026-12-09-2207.md",
+         "references/solvely-test-release-sync-2026-12-10-2207.md"),
+        ("references/solvely-test-release-sync-2026-12-10-1007.md",
+         "references/solvely-test-release-sync-2026-12-10-2207.md"),
+    ]
+
+
+def test_same_day_readout_duration_and_hhmm_tie_precedence(tmp_path: Path) -> None:
+    """Duration wins over -HHMM on same-day readouts; equal durations break ties by -HHMM
+    (including midnight 0000 > timestamp-less None); missing duration vs explicit duration is never retired."""
+    # Equal duration (24h): 0000 < 1700 -> retire 0000
+    _doc(tmp_path / "experiments" / "eq-dur-readout-24h-2026-12-01-0000.md")
+    _doc(tmp_path / "experiments" / "eq-dur-readout-24h-2026-12-01-1700.md")
+    # Midnight 0000 (time_minutes=0) ranks strictly after timestamp-less (None=-1) as superseded_by target
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-11-30.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-12-01.md")
+    _doc(tmp_path / "references" / "daily-model-patrol-2026-12-01-0000.md")
+    # Higher duration beats later clock time: 12h@2200 retires to 24h@1700
+    _doc(tmp_path / "experiments" / "dur-wins-readout-12h-2026-12-01-2200.md")
+    _doc(tmp_path / "experiments" / "dur-wins-readout-24h-2026-12-01-1700.md")
+    # Missing duration vs explicit duration on same day: neither retired even with -HHMM
+    _doc(tmp_path / "experiments" / "mixed-none-readout-2026-12-01-0900.md")
+    _doc(tmp_path / "experiments" / "mixed-none-readout-24h-2026-12-01-1700.md")
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/dur-wins-readout-12h-2026-12-01-2200.md",
+         "experiments/dur-wins-readout-24h-2026-12-01-1700.md"),
+        ("experiments/eq-dur-readout-24h-2026-12-01-0000.md",
+         "experiments/eq-dur-readout-24h-2026-12-01-1700.md"),
+        ("references/daily-model-patrol-2026-11-30.md",
+         "references/daily-model-patrol-2026-12-01-0000.md"),
+    ]

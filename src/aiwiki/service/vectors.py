@@ -11,6 +11,7 @@ lexical ranking alone, with the reason.
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import math
@@ -18,10 +19,12 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from array import array
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +36,8 @@ CHUNK_CHARS, CHUNK_OVERLAP = 1800, 200
 RRF_K = 60
 RRF_INACTIVE_CAP = 0.65  # deprecated (0.20), stale (0.60), draft (0.65) keep full demotion
 RRF_ACTIVE_DAMP = 0.10  # active stable multipliers (> 0.65) damped onto the flat RRF_K=60 scale (~±2-3%)
+SERIES_CROWD_FACTOR = 0.80  # per-occurrence multiplier on 2nd+ siblings of a dated series (non-dated queries)
+SERIES_CROWD_FLOOR = 0.72  # strictly above RRF_INACTIVE_CAP so active siblings stay above draft/stale/deprecated
 CANDIDATES = 100  # each list contributes its top 100 to the fusion
 BATCH = 16  # chunks per embedding request while building
 PAUSE_S = 30  # after a failed query embedding, searches stay lexical this long instead of each waiting
@@ -41,6 +46,26 @@ QUERY_KEY_MAX = 1000  # characters: a longer query is embedded but not kept (age
 _CJK = re.compile(r"[一-鿿]")
 _FOOTNOTE_DEF = re.compile(r"(?m)^\[\^[^\]]+\]:.*$")
 _FRONTMATTER = re.compile(r"^---\n.*?\n---\n?", re.S)
+_SERIES_DATE_RE = re.compile(
+    r"^(.+?)-(20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))"
+    r"(?:-to-((?:(?:20\d{2}-)?(?:0[1-9]|1[0-2])-)?(?:0[1-9]|[12]\d|3[01]))|-(?:[01]\d|2[0-3])[0-5]\d)?"
+    r"(?:-([a-z]{2,6}-\d{1,6}))?"
+    r"(-cohort)?"
+    r"(?:-([a-z]{2,6}-\d{1,6}))?$"
+)
+_PRE_DATE_TICKET_RE = re.compile(r"-([a-z]{2,5}-\d{4,6})$")
+_QUERY_DATE_RE = re.compile(
+    r"(?:"
+    r"(?<![0-9])20\d{2}[-/.](?:1[0-2]|0?[1-9])(?:[-/.](?:3[01]|[12]\d|0?[1-9]))?(?![0-9])"
+    r"|(?<![0-9])20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?![0-9])"
+    r"|(?<![A-Za-z0-9-])(?:0[1-9]|1[0-2])[-/](?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9-])"
+    r"|(?<![0-9])20\d{2}\s*年"
+    r"|(?<![0-9])(?:1[0-2]|0?[1-9])\s*月(?:\s*(?:3[01]|[12]\d|0?[1-9])\s*[日号]?)?"
+    r")",
+    re.IGNORECASE,
+)
+_NORM_SEP_RE = re.compile(r"[^a-z0-9一-鿿]+")
+_NORM_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[一-鿿])|(?<=[一-鿿])(?=[a-z0-9])")
 try:
     _dot = math.sumprod  # unit-normalising a vector
 except AttributeError:  # 3.11
@@ -421,6 +446,117 @@ def _fuse_multiplier(mult: float) -> float:
     return 1.0 + RRF_ACTIVE_DAMP * (mult - 1.0)
 
 
+def _norm_tokens(text: str) -> str:
+    norm = unicodedata.normalize("NFKC", text).lower()
+    norm = _NORM_SEP_RE.sub(" ", norm)
+    norm = _NORM_BOUNDARY_RE.sub(" ", norm)
+    return " ".join(norm.split())
+
+
+def _valid_range_end(start: datetime.date, end_part: str | None) -> bool:
+    if not end_part:
+        return True
+    try:
+        if len(end_part) == 2:
+            end = datetime.date.fromisoformat(f"{start.year:04d}-{start.month:02d}-{end_part}")
+            return end >= start
+        if len(end_part) == 5:
+            try:
+                end = datetime.date.fromisoformat(f"{start.year:04d}-{end_part}")
+            except ValueError:
+                if end_part != "02-29":
+                    return False
+                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+            if end < start:
+                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+            return (end - start).days <= 120
+        if len(end_part) == 10:
+            return datetime.date.fromisoformat(end_part) >= start
+    except ValueError:
+        return False
+    return False
+
+
+def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | None:
+    """Return ``((directory, normalized_base), stripped_ticket_tokens)`` for a dated snapshot path.
+
+    Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``) and
+    surrounding issue-ticket suffixes while preserving ``-cohort`` and leaving HTTP status or
+    non-ticket slugs untouched. Returns ``None`` for non-dated or invalid-date paths.
+    """
+    if not path.endswith(".md"):
+        return None
+    directory, filename = path.rsplit("/", 1) if "/" in path else ("", path)
+    stem = filename[:-3].lower()
+    match = _SERIES_DATE_RE.match(stem)
+    if not match:
+        return None
+    prefix, date_str, end_part, mid_ticket, cohort, post_ticket = match.groups()
+    try:
+        start = datetime.date.fromisoformat(date_str)
+    except ValueError:
+        return None
+    if not _valid_range_end(start, end_part):
+        return None
+    tickets = [t for t in (mid_ticket, post_ticket) if t]
+    pre_match = _PRE_DATE_TICKET_RE.search(prefix)
+    if pre_match:
+        tickets.append(pre_match.group(1))
+        prefix = prefix[: pre_match.start()]
+    base = prefix + (cohort or "")
+    if not base:
+        return None
+    return (directory, base), tuple(tickets)
+
+
+def query_mentions_date(query: str) -> bool:
+    """Whether ``query`` explicitly asks for a calendar date (bypassing dated-series de-crowding)."""
+    return bool(_QUERY_DATE_RE.search(unicodedata.normalize("NFKC", query)))
+
+
+def series_crowd_penalties(
+    ordered_paths: Iterable[str],
+    query: str,
+    *,
+    seed_paths: Iterable[str] = (),
+    inactive_paths: set[str] | frozenset[str] = frozenset(),
+    factor: float = SERIES_CROWD_FACTOR,
+    floor: float = SERIES_CROWD_FLOOR,
+) -> dict[str, float]:
+    """Compute gentle multiplicative penalties (< 1.0) for 2nd+ active siblings of a dated series.
+
+    Bypasses completely when ``query`` contains an explicit calendar date. Candidates whose stripped
+    ticket token appears in ``query`` stay unpenalized while still counting toward their series slot,
+    and inactive candidates never consume an active sibling's unpenalized slot.
+    """
+    if not query or query_mentions_date(query):
+        return {}
+    padded_query = f" {_norm_tokens(query)} "
+    seen: Counter[tuple[str, str]] = Counter()
+    for path in seed_paths:
+        if path in inactive_paths:
+            continue
+        info = dated_series_info(path)
+        if info is not None:
+            seen[info[0]] += 1
+    penalties: dict[str, float] = {}
+    for path in ordered_paths:
+        if path in inactive_paths:
+            continue
+        info = dated_series_info(path)
+        if info is None:
+            continue
+        key, tickets = info
+        occ = seen[key]
+        seen[key] = occ + 1
+        if occ == 0:
+            continue
+        if tickets and any((nt := _norm_tokens(t)) and f" {nt} " in padded_query for t in tickets):
+            continue
+        penalties[path] = max(floor, factor ** occ)
+    return penalties
+
+
 def fuse(
     lexical: list[str],
     phrase: set[str],
@@ -431,7 +567,9 @@ def fuse(
     """Reciprocal rank fusion of the two lists, scaled by each concept's lifecycle/freshness
     multiplier (full demotion for inactive concepts <= RRF_INACTIVE_CAP; damped for active
     concepts so quality breaks ties without overriding strong RRF relevance leads); active
-    concepts with an exact identity-field lexical phrase stay first, in their lexical order."""
+    concepts with an exact identity-field lexical phrase stay first, in their lexical order.
+    On non-dated queries, 2nd+ active siblings of a dated series receive a gentle crowding
+    penalty (floored above RRF_INACTIVE_CAP) so they do not crowd out distinct concepts."""
     w_lex, w_vec = weights(query)
     mults = multipliers or {}
     score: dict[str, float] = {}
@@ -444,6 +582,12 @@ def fuse(
                 score[path] *= _fuse_multiplier(mults[path])
     first = [p for p in lexical if p in phrase]
     rest = sorted((p for p in score if p not in phrase), key=lambda p: (-score[p], p))
+    inactive = {p for p in (*first, *rest) if p in mults and mults[p] <= RRF_INACTIVE_CAP}
+    penalties = series_crowd_penalties(rest, query, seed_paths=first, inactive_paths=inactive)
+    if penalties:
+        for path, pen in penalties.items():
+            score[path] *= pen
+        rest.sort(key=lambda p: (-score[p], p))
     return first + rest
 
 

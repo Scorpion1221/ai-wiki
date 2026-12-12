@@ -1061,7 +1061,7 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
     vector, why = vec_future.result() if vec_future is not None else ([], "empty query")
     state = _vector_state(vstore.state(index))
     if not vector:
-        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True)
+        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True, query=query)
         rows = _lexical_rows(ranked[:top_k], query)
         _attach_navigation(rows, snapshot)
         for row in rows:
@@ -1314,14 +1314,18 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
     return scored
 
 
-def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> list[tuple]:
+def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, query: str = "") -> list[tuple]:
     """Scale raw lexical scores once: full demotion for inactive concepts (<= RRF_INACTIVE_CAP),
     damped active quality for pure lexical search and active identity-field exact-phrase hits
-    (which fuse() preserves in lexical order), or 1.0 for remaining active concepts before RRF."""
+    (which fuse() preserves in lexical order), or 1.0 for remaining active concepts before RRF.
+    When ``apply_active_quality`` is true (final pure-lexical ranking), also apply dated-series
+    de-crowding so multiple snapshots of one series do not crowd out distinct concepts."""
     ranked = []
+    inactive: set[str] = set()
     for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload in scored:
         if mult <= _vectors.RRF_INACTIVE_CAP:
             eff = mult
+            inactive.add(payload[0])
         elif apply_active_quality or active_phrase:
             eff = 1.0 + _LEXICAL_ACTIVE_DAMP * (mult - 1.0)
         else:
@@ -1329,6 +1333,20 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool) -> 
         ranked.append((active_phrase, round(raw_score * eff, 4), knowledge_rank, generated_at, payload))
     # Active identity-field exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
     ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+    if apply_active_quality and query and len(ranked) > 1:
+        first_paths = [entry[4][0] for entry in ranked if entry[0]]
+        rest_paths = [entry[4][0] for entry in ranked if not entry[0]]
+        penalties = _vectors.series_crowd_penalties(
+            rest_paths, query, seed_paths=first_paths, inactive_paths=inactive,
+        )
+        if penalties:
+            ranked = [
+                (ap, round(sc * penalties[pl[0]], 4), kr, ga, pl)
+                if (not ap and pl[0] in penalties)
+                else (ap, sc, kr, ga, pl)
+                for ap, sc, kr, ga, pl in ranked
+            ]
+            ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
     return ranked
 
 
@@ -1336,7 +1354,7 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
     """Every concept matching a query term, best first, as ``(phrase, score, rank, generated,
     (rel, fm, body, match, meta))`` without snippets: building a row's snippet is the costly part,
     so only the rows a caller returns get one (``_lexical_rows``)."""
-    return _rank_lexical_scored(_lexical_scored(root, query, snapshot), apply_active_quality=True)
+    return _rank_lexical_scored(_lexical_scored(root, query, snapshot), apply_active_quality=True, query=query)
 
 
 def _lexical_rows(ranked: list[tuple], query: str) -> list[dict]:
