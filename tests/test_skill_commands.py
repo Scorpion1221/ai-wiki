@@ -506,3 +506,23 @@ def test_installed_p4_triage_skills_and_prompts_align_multifile_repo_cap_and_sta
     assert "共 6 轮" in audit_prompt and "04:02" in audit_prompt and "22:02" in audit_prompt
     triage_bullet = next(line for line in audit_prompt.splitlines() if line.startswith("- 复核 skip/duplicate"))
     assert "已被后续轮次裁决覆盖的 Stage 0 预审开放问题或无新边界的 R2+ 增量复审回执" in triage_bullet
+
+
+def test_installed_maintainer_skill_covers_deprecation_429_batching_and_incremental_duplicate(tmp_path: Path) -> None:
+    """2026-12-12 (0.3.64): deprecations_per_day=10 429 aborted 4 runs early; 1-by-1 changesets
+    overran 3h slots; 97.5% of issue duplicate_of misses came from incremental updates on the same WAIO ID."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    batch_section = _section(maint, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "maint next --batch --json" in batch_section and "fixed" in batch_section
+
+    skip_bullet = _section(maint, "### 3.2 Triage", "\n- Too large for one pass")
+    assert "incremental" in skip_bullet.lower() and "duplicate_of" in skip_bullet
+
+    propose_section = _section(maint, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "ai-wiki-retire" in propose_section or "rolling" in propose_section.lower()
+    assert "deprecations_remaining" in propose_section
+    assert "deprecations_per_day" in propose_section and "exit `6`" in propose_section
+    assert "do not end the run" in propose_section.lower() or "never end the run" in propose_section.lower()

@@ -36,6 +36,8 @@ import json
 import os
 import re
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -138,12 +140,71 @@ def _well_formed(receipt: object, stem: str) -> bool:
         and isinstance(file, dict) and _str(file.get("name")) and isinstance(file.get("origin"), dict))
 
 
+_RECEIPT_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = OrderedDict()
+_RECEIPT_CACHE_LOCK = threading.Lock()
+_RECEIPT_CACHE_MAX = 32768
+_RACY_NS = 2_000_000_000
+
+
+def _invalidate_receipt(path: Path) -> None:
+    with _RECEIPT_CACHE_LOCK:
+        _RECEIPT_CACHE.pop(str(path), None)
+
+
+def _save_receipt(path: Path, receipt: dict) -> None:
+    M._write_json(path, receipt)
+    _invalidate_receipt(path)
+
+
 def receipts(bundle: Path, principal: str | None = None) -> list[dict]:
-    """The bundle's well-formed triage receipts, or one principal's; a malformed file is skipped."""
+    """The bundle's well-formed triage receipts, or one principal's; a malformed file is skipped.
+
+    Terminal receipts (``done``/``void``) are stat-cached with a 2 s racy-clean guard (matching
+    ``maint_state._scan``), while ``applying`` receipts are always read fresh so crash replay
+    never observes stale state.
+    """
+    triage_dir = bundle / ".okf" / "triage"
+    try:
+        with os.scandir(triage_dir) as listing:
+            entries = sorted((e for e in listing if e.name.startswith("tr_") and e.name.endswith(".json")),
+                             key=lambda e: e.name)
+    except OSError:
+        return []
+    now_ns = time.time_ns()
     found = []
-    for path in sorted((bundle / ".okf" / "triage").glob("tr_*.json")):
-        receipt = M._read_json(path)
-        if _well_formed(receipt, path.stem) and principal in (None, receipt.get("principal")):
+    for entry in entries:
+        key_str = entry.path
+        stem = entry.name[:-5]
+        try:
+            st = os.stat(key_str)
+        except OSError:
+            continue
+        stat_key = M._stat_key(st)
+        cacheable = (now_ns - st.st_ctime_ns) > _RACY_NS
+        receipt: dict | None = None
+        if cacheable:
+            with _RECEIPT_CACHE_LOCK:
+                hit = _RECEIPT_CACHE.get(key_str)
+                if hit is not None and hit[0] == stat_key:
+                    _RECEIPT_CACHE.move_to_end(key_str)
+                    receipt = hit[1]
+        if receipt is None:
+            loaded = M._read_json(Path(key_str))
+            if not _well_formed(loaded, stem):
+                continue
+            receipt = loaded
+            if cacheable and receipt.get("status") in ("done", "void"):
+                try:
+                    after = M._stat_key(os.stat(key_str))
+                except OSError:
+                    after = None
+                if after == stat_key:
+                    with _RECEIPT_CACHE_LOCK:
+                        _RECEIPT_CACHE[key_str] = (stat_key, receipt)
+                        _RECEIPT_CACHE.move_to_end(key_str)
+                        while len(_RECEIPT_CACHE) > _RECEIPT_CACHE_MAX:
+                            _RECEIPT_CACHE.popitem(last=False)
+        if principal in (None, receipt.get("principal")):
             found.append(receipt)
     return found
 
@@ -316,7 +377,7 @@ def _lead(receipt: dict) -> str:
 
 def _void(bundle: Path, receipt: dict, detail: str) -> dict:
     receipt.update(status="void", finished=M._iso(M._now()), detail=detail[:300])
-    M._write_json(_path(bundle, receipt["id"]), receipt)
+    _save_receipt(_path(bundle, receipt["id"]), receipt)
     return receipt
 
 
@@ -337,7 +398,7 @@ def _apply(bundle: Path, receipt: dict) -> dict:
             return _void(bundle, receipt, f"{exc.code}: {exc}")
         receipt["reopened"] = {"status": item["status"], "priority": item["priority"]}
     receipt.update(status="done", finished=M._iso(M._now()))
-    M._write_json(_path(bundle, receipt["id"]), receipt)
+    _save_receipt(_path(bundle, receipt["id"]), receipt)
     return receipt
 
 
@@ -441,7 +502,7 @@ def submit(bundle: Path, reviews: object, *, principal: str, actor: str, run: st
             receipt.update(at=at, service=service_identity())
             if receipt["verdict"] == "upheld":
                 del receipt["quotes"], receipt["file"]
-            M._write_json(_path(bundle, receipt["id"]), receipt)  # applying: durable before its effect
+            _save_receipt(_path(bundle, receipt["id"]), receipt)  # applying: durable before its effect
         answers += [(_apply(bundle, receipt), False) for receipt in fresh]
     return {"reviews": [_view(receipt, deduplicated) for receipt, deduplicated in answers],
             "applied": len(fresh), "deduplicated": len(answers) - len(fresh)}

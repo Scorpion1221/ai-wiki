@@ -1011,3 +1011,228 @@ def test_maint_end_infers_active_run_and_fails_closed_when_unmatched_or_ambiguou
     # 6. Explicit --run on a run without run.json still produces a blocked report (exit 4).
     code, report = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--run", "R-NEVER-BEGUN", "--state-dir", st)
     assert code == maint.PREFLIGHT and report["run"] == "R-NEVER-BEGUN" and report["issue_status"] == "blocked", report
+
+
+def test_deprecation_quota_429_returns_exit_6_updates_local_remaining_and_continues_run(loop, capsys) -> None:
+    st = loop["st"]
+    first = enqueue(loop, "repo:dep#a", "Retire old pages A and B.\n")
+    second = enqueue(loop, "repo:dep#b", "Also document new probe metric and try retiring C.\n")
+    code, begun = wiki_json(capsys, "maint", "begin", "--run", "R-DEP", "--only", "inbox", "--state-dir", st,
+                            "--config", loop["config"])
+    assert code == 0, begun
+    assert begun["quotas"]["deprecations_per_day"]["limit"] == 2
+    assert begun["quotas"]["deprecations_per_day"]["remaining"] == 2
+
+    code, a = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and a["item"] in {first, second} and a["quotas"]["deprecations_remaining"] == 2, a
+    assert "deprecation_hint" not in a
+    ws = a["commands"][0].split()[3]
+
+    # Retire 1 existing concept -> 1/2 deprecation quota used (remaining=1).
+    code, receipt = wiki_json(capsys, "propose", "--dir", ws, "--item", a["item"], "--state-dir", st,
+                              "--retire", "experiments/ai-study-deferred-login-ab.md:retired by dep#a")
+    assert code == 0 and receipt["status"] == "done", receipt
+
+    # Next item sees deprecations_remaining=1 (no deprecation_hint yet).
+    code, b = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and {a["item"], b["item"]} == {first, second}, b
+    assert b["quotas"]["deprecations_remaining"] == 1 and "deprecation_hint" not in b, b
+
+    # Create a new concept AND try 2 retirements at once (1+2 > 2 limit) -> exit 6 (NOT exit 11!),
+    # AND maint.record() clamps local run.json deprecations_per_day.remaining from 1 -> 0.
+    code, out = wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "Probe metric",
+                     "--description", "Tracks probe retries", "--tags", "metric,probe", "--source-id", "dep-probe")
+    assert code == 0, out
+    with (Path(ws) / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("Probe retries stay capped at 3.[^dep-probe]\n\n[^dep-probe]: dep#b\n")
+    code, refused = wiki_json(capsys, "propose", "--dir", ws, "--item", b["item"], "--state-dir", st,
+                              "--retire", "experiments/web-landing-page-aio-ab.md:retired by dep#b",
+                              "--retire", "metrics/web-landing-new-visitor-distribution-2026-09.md:retired by dep#b")
+    assert code == 6 and refused["quota_scope"] == "deprecations_per_day" and refused["run_should_continue"] is True
+    run_after_429 = json.loads((maint.run_dir(Path(st), "R-DEP") / "run.json").read_text(encoding="utf-8"))
+    assert run_after_429["quotas"]["deprecations_per_day"]["remaining"] == 0
+
+    # Dropping --retire succeeds in the SAME run!
+    code, ok_res = wiki_json(capsys, "propose", "--dir", ws, "--item", b["item"], "--state-dir", st)
+    assert code == 0 and ok_res["status"] == "done", ok_res
+    assert item(loop, b["item"])["status"] == "curated"
+
+    # Non-JSON TOON output of `maint status` renders the quotas table.
+    code, toon_status = wiki(capsys, "maint", "status")
+    assert code == 0 and "quotas[" in toon_status and "deprecations_per_day" in toon_status, toon_status
+
+
+def test_batch_commands_triage_hints_and_duplicate_target_guards(loop, capsys) -> None:
+    st, gate = loop["st"], loop["gate"]
+    # Enqueue 3 items: multi-file repo (>=3 files), incremental issue (origin.after set), small repo (1 file).
+    three_files = [{"name": f"S{i}-f{i}.md", "content_b64": base64.b64encode(f"change {i}\n".encode()).decode(),
+                    "origin": {"kind": "git-file", "path": f"f{i}.md"}} for i in (1, 2, 3)]
+    r1 = gate.client.post("/maint/items", params={"bundle": "kb-a"}, headers=gate.headers(), json={"items": [
+        {"topic_key": "repo:multi#batch", "origin": {"kind": "repo", "remote": "x"}, "priority": 35,
+         "brief": "Multi-file repo", "item_key": "a" * 64, "files": three_files},
+        {"topic_key": "issue:WAIO-999", "origin": {"kind": "issue", "identifier": "WAIO-999",
+         "after": "2026-12-11T00:00:00Z"}, "priority": 40, "brief": "Follow-up comments",
+         "item_key": "b" * 64, "files": [{"name": "S1-issue.md", "content_b64": base64.b64encode(b"delta\n").decode(),
+                                          "origin": {"kind": "issue-comment"}}]},
+        {"topic_key": "repo:small#one", "origin": {"kind": "repo", "remote": "x"}, "priority": 30,
+         "brief": "Small repo", "item_key": "c" * 64,
+         "files": [{"name": "S1-only.md", "content_b64": base64.b64encode(b"tiny\n").decode(),
+                    "origin": {"kind": "git-file", "path": "only.md"}}]},
+    ]})
+    assert r1.status_code == 200, r1.text
+    ids = {topic: row["id"] for topic, row in zip(("repo:multi#batch", "issue:WAIO-999", "repo:small#one"),
+                                                  r1.json()["items"], strict=True)}
+
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-GUARD", "--only", "inbox", "--state-dir", st,
+                        "--config", loop["config"])
+    assert code == 0
+
+    # 1. Incremental issue item (highest priority 40): gets incremental issue triage hint + batch command.
+    code, b1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and b1["item"] == ids["issue:WAIO-999"], b1
+    assert b1["batch"] == {"open": [ids["issue:WAIO-999"]], "size": 1}
+    assert any("maint next --batch" in cmd for cmd in b1["commands"])
+    assert any("Issue item" in h for h in b1.get("triage_hints") or []), b1
+    ws = Path(b1["commands"][0].split()[3])
+
+    # 2. Claim a second item via --batch (multi-file repo): gets multi-file hint + both --item flags in commands.
+    code, b2 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    assert code == 0 and b2["item"] == ids["repo:multi#batch"], b2
+    assert b2["batch"] == {"open": [ids["issue:WAIO-999"], ids["repo:multi#batch"]], "size": 2}
+    assert f"--item {ids['issue:WAIO-999']} --item {ids['repo:multi#batch']}" in b2["commands"][0]
+    assert f"--item {ids['issue:WAIO-999']} --item {ids['repo:multi#batch']}" in b2["commands"][1]
+    assert any("Multi-file repo" in h for h in b2.get("triage_hints") or []), b2
+
+    # 3. duplicate_of guards: nonexistent, '.', './', dir, non-concept, symlinks, .ai-wiki, and deprecated -> USAGE (2).
+    for bad_target in (
+        "metrics/does-not-exist.md",
+        "../outside.md",
+        ".",
+        "./",
+        "metrics",
+        "SCHEMA.md",
+        ".ai-wiki/workspace.json",
+    ):
+        code, err_bad = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                                  "--reason", f"duplicate_of:{bad_target}", "--state-dir", st)
+        assert code == 2, (bad_target, code, err_bad)
+    # Symlink inside concepts pointing into .ai-wiki/ must also be rejected after resolve().
+    sym = ws / "metrics" / "sneaky-link.md"
+    sym.symlink_to(ws / ".ai-wiki" / "workspace.json")
+    code, err_sym = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                              "--reason", "duplicate_of:metrics/sneaky-link.md", "--state-dir", st)
+    sym.unlink()
+    assert code == 2, err_sym
+    # Symlink escaping ws_root to a valid OKF concept file outside the workspace is also rejected.
+    outside_okf = ws.parent / "outside-concept.md"
+    outside_okf.write_text("---\ntitle: Outside\nstatus: stable\n---\n# Summary\nOutside.\n", encoding="utf-8")
+    sym_out = ws / "metrics" / "escape-link.md"
+    sym_out.symlink_to(outside_okf)
+    code, err_out = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                              "--reason", "duplicate_of:metrics/escape-link.md", "--state-dir", st)
+    sym_out.unlink()
+    outside_okf.unlink()
+    assert code == 2, err_out
+    # Non-concept file with valid frontmatter (e.g. under sources/) is rejected by changeset._path_error.
+    non_concept = ws / "sources" / "fake-frontmatter.md"
+    non_concept.parent.mkdir(parents=True, exist_ok=True)
+    non_concept.write_text("---\ntitle: Note\nstatus: stable\n---\n# Summary\nNot a concept.\n", encoding="utf-8")
+    code, err_nc = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                             "--reason", "duplicate_of:sources/fake-frontmatter.md", "--state-dir", st)
+    non_concept.unlink()
+    assert code == 2 and "valid concept path" in err_nc["error"], err_nc
+    # Retire one concept in the workspace copy to simulate a deprecated target.
+    dep_path = ws / "metrics" / "web-landing-new-visitor-distribution-2026-09.md"
+    dep_path.write_text(dep_path.read_text(encoding="utf-8").replace("status: stable", "status: deprecated", 1),
+                        encoding="utf-8")
+    code, err_dep = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                              "--reason", "duplicate_of:metrics/web-landing-new-visitor-distribution-2026-09.md",
+                              "--state-dir", st)
+    assert code == 2 and "deprecated" in err_dep["error"], err_dep
+
+    # Active existing concept succeeds (exit 0) and reconciles open_items to keep the still-held first item.
+    code, ok_skip = wiki_json(capsys, "maint", "skip", ids["repo:multi#batch"],
+                              "--reason", "duplicate_of:experiments/ai-study-deferred-login-ab.md", "--state-dir", st)
+    assert code == 0 and ok_skip["status"] == "duplicate", ok_skip
+    saved_state = json.loads((maint.run_dir(Path(st), "R-GUARD") / "run.json").read_text(encoding="utf-8"))
+    assert saved_state["open_items"] == [ids["issue:WAIO-999"]]
+
+    # Skip the first item and claim the small repo item: small repo (<3 files) emits NO triage_hints,
+    # and with ready == 0, _commands() omits --batch.
+    code, _ = wiki_json(capsys, "maint", "skip", ids["issue:WAIO-999"], "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 0
+    code, b3 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and b3["item"] == ids["repo:small#one"] and not b3.get("triage_hints"), b3
+    assert not any("--batch" in cmd for cmd in b3["commands"]), b3
+
+    # Calling --batch when queue is empty with an open item returns propose_first=True (never jump straight to end).
+    code, empty_batch = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    assert code == maint.EMPTY and empty_batch["propose_first"] is True, empty_batch
+    assert empty_batch["open_items"] == [ids["repo:small#one"]]
+    assert f"propose --dir {ws} --item {ids['repo:small#one']}" in empty_batch["next"]
+    assert "maint end --run R-GUARD" in empty_batch["then"]
+
+
+def test_batch_budget_cap_brief_bytes_and_record_bookkeeping_edge_cases(loop, capsys) -> None:
+    st = loop["st"]
+    # Enqueue 3 items, begin with --max-items 2 so item #2 reaches max_items with ready > 0.
+    i1 = enqueue(loop, "repo:cap#1", "one\n")
+    i2 = enqueue(loop, "repo:cap#2", "two\n")
+    enqueue(loop, "repo:cap#3", "three\n")
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-CAP", "--max-items", "2", "--only", "inbox",
+                        "--state-dir", st, "--config", loop["config"])
+    assert code == 0
+    code, b1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and any("--batch" in c for c in b1["commands"])
+    code, b2 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    # taken == 2 == max_items -> _commands() MUST NOT suggest --batch even though ready == 1!
+    assert code == 0 and b2["ready"] == 1 and not any("--batch" in c for c in b2["commands"]), b2
+    # If an agent still calls --batch at budget, it gets propose_first=True with both open items.
+    code, bud = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    assert code == maint.BUDGET and bud["propose_first"] is True and set(bud["open_items"]) == {b1["item"], b2["item"]}
+
+    # _fit_brief keeps a 4-item batch + 300-char Chinese brief + deprecation_hint + files <= BRIEF_BYTES (2048)
+    # while keeping at least 1 file entry.
+    huge_brief = {
+        "item": i1, "topic_key": "issue:WAIO-9999", "origin": "issue", "priority": 60,
+        "brief": "中文测试摘要边界条件核查" * 25, "resumed": False,
+        "attempts": {"started": 1, "counted": 0}, "ready": 50,
+        "budget": {"taken": 4, "max_items": 200, "deadline": "2026-12-12T23:59:59Z"},
+        "batch": {"open": [i1, i2, "it_333333333333", "it_444444444444"], "size": 4},
+        "quotas": {"deprecations_remaining": 0},
+        "deprecation_hint": ("deprecations_per_day=0: omit --deprecate/--retire "
+                             "(park deprecation-only items as capacity; keep running)."),
+        "triage_hints": ["Issue item: citing this WAIO ID != duplicate_of; check new boundaries/rulings/QA limits."],
+        "evidence_dir": "/home/ubuntu/.ai-wiki/state/runs/00000000-0000-7000-8000-000000000001/ws/.ai-wiki/items/" + i1,
+        "files_total": 3,
+        "files": [{"name": f"S{n}-very-long-filename-{n}.md", "bytes": 4096} for n in (1, 2, 3)],
+        "commands": [
+            f"ai-wiki validate --dir /home/ubuntu/.ai-wiki/state/runs/00000000/ws"
+            f" --item {i1} --item {i2} --item it_333333333333 --item it_444444444444",
+            f"ai-wiki propose --dir /home/ubuntu/.ai-wiki/state/runs/00000000/ws"
+            f" --item {i1} --item {i2} --item it_333333333333 --item it_444444444444",
+            f"ai-wiki maint skip {i1} --reason <reason>",
+        ],
+    }
+    fitted = maint._fit_brief(huge_brief)
+    assert len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")) <= maint.BRIEF_BYTES
+    assert len(fitted["files"]) >= 1
+
+    # maint.record() edge cases: --no-close keeps open_items, CONFLICT+done decrements once (not on deduplicated),
+    # and TRANSIENT removes auto-parked items from open_items.
+    run_file = maint.run_dir(Path(st), "R-CAP") / "run.json"
+    st_path = Path(st)
+    req_base = {"run": "R-CAP", "work_items": [b1["item"]], "files": [{"path": "x.md", "op": "deprecate"}]}
+    # --no-close keeps item open even when result omits closed_items.
+    maint.record(st_path, {**req_base, "close_items": False}, 0, {"status": "done", "id": "j1"})
+    s = json.loads(run_file.read_text(encoding="utf-8"))
+    assert b1["item"] in s["open_items"] and s["quotas"]["deprecations_per_day"]["remaining"] == 1
+    # Deduplicated resend does NOT double-decrement.
+    dup_res = {"status": "done", "deduplicated": True, "closed_items": [b1["item"]], "id": "j1"}
+    maint.record(st_path, req_base, 7, dup_res)
+    s = json.loads(run_file.read_text(encoding="utf-8"))
+    assert b1["item"] not in s["open_items"] and s["quotas"]["deprecations_per_day"]["remaining"] == 1
+    # TRANSIENT (8) clears auto-parked item from open_items.
+    maint.record(st_path, {"run": "R-CAP", "work_items": [b2["item"]], "files": []}, 8, {"error": "timeout"})
+    s = json.loads(run_file.read_text(encoding="utf-8"))
+    assert b2["item"] not in s["open_items"]

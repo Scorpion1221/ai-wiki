@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.63 -->
+<!-- ai-wiki:version 0.3.64 -->
 
 # AI Wiki Curating Maintainer
 
@@ -72,16 +72,17 @@ Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 
 - Exit `0`: a brief of at most 2 KB (`item`, `topic_key`, `origin`, `brief`, `attempts`,
   `evidence_dir`, `files`, `commands`). `resumed: true`: an earlier attempt of this run claimed
   it, start it again. `closed` (any exit): member links it could not read, closed; nothing to do.
-- Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): go to §5.
+- Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): propose any open batch first, then go to §5.
 - Exit `12`: the workspace holds edits. With an `item`, finish it (§3.4) or park it; without
   one, rerun the §2 `begin` command, which resets the workspace.
-- **Batch.** The writer's cost per changeset is fixed, so curate 3 to 8 items in one: after editing
-  for an item you will curate, `maint next --batch --json` claims one more and keeps the edits.
-  Then `validate`/`propose` with one `--item` per batch item; one evidence id for the batch, cited
-  beside each claim it supports. Every batch item must bring evidence of its own (an attention or
-  triage item needs `add-evidence` first). Skip or park a batch item whenever triage says so; the
-  others keep their edits. Keep a batch under 20 changed files; on a refusal you cannot fix,
-  `maint park` the item it names and propose the rest.
+- **Batch.** The writer's cost per changeset is fixed (~50 s/commit), so default to batching 3 to
+  6 items in one changeset instead of proposing 1-by-1: after editing for an item you will curate,
+  `maint next --batch --json` claims one more and keeps the edits. Then `validate`/`propose` with
+  one `--item` per batch item; one evidence id for the batch, cited beside each claim it supports.
+  Every batch item must bring evidence of its own (an attention or triage item needs `add-evidence`
+  first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a
+  batch under 20 changed files; on a refusal you cannot fix, `maint park` the item it names and
+  propose the rest.
 
 ### 3.2 Triage
 
@@ -93,7 +94,9 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   `--note "<why>"` names the files read. Judge every frozen file, not the brief or commit titles.
   `duplicate_of` only when that concept already states every number, status, date, decision,
   identifier and caveat of the evidence — for a multi-file `repo` batch, only when every frozen
-  file (including commit messages) is covered by that target concept; otherwise update it. When
+  file (including commit messages) is covered by that target concept; for an incremental `issue`
+  update, never mark `duplicate_of` merely because the target already cites that WAIO ID without
+  verifying every new boundary, ruling, QA limit or rollback caveat; otherwise update it. When
   the evidence adds durable knowledge it lacks (including any new boundary) and it already cites
   12 or more sources (`too_many_sources`) or its body is past 20000 characters (`body_too_long`),
   always write a dated sibling concept (`<topic>-<reading>-<date>`) linking it instead of marking
@@ -193,8 +196,9 @@ Follow okf-knowledge-curator in its remote maintainer mode. One item, one eviden
   keep identifiers, event names, prices, SQL, URLs and dates verbatim.
 - Every concept you write carries the curator's Signals (aliases, `stale_after`, a dated
   description); one the evidence retires or supersedes — including an earlier intermediate readout
-  or launch/pre-archive page superseded by a newer readout or archive/rollout decision — is
-  deprecated with `--deprecate` (§3.4), never left `stable`.
+  or launch/pre-archive page superseded by a newer readout or archive/rollout decision (except
+  rolling/daily readout snapshots retired nightly by `ai-wiki-retire`, or when `deprecations_remaining`
+  is `0`) — is deprecated with `--deprecate` (§3.4), never left `stable`.
 - Before `validate`, reread each changed sentence, title and description for the auditor's top four
   refusals: (1) a report or bounded check stated as fact: the sentence itself says who reported it,
   a footnote is not enough, and a title or description never states a reported claim as bare fact,
@@ -216,18 +220,19 @@ Pass the same extra flags to both, and only when true:
   to another concept or was wrong. Never to drop supported facts.
 - `--allow-grow <path>:<reason>`: a fix that must stay on a page past 20000 characters or 12 sources, or a split moving readings into another page at the source cap; a new reading never.
 - `--deprecate <path>:<superseded_by>:<reason>` when frozen evidence shows a live or same-changeset concept replaced it; `--retire <path>:<reason>`
-  when it shows the thing ended and nothing did (never on a note's word alone, or for a page needing a newer reading). At most 3 per changeset.
+  when it shows the thing ended and nothing did (never on a note's word alone, or for a page needing a newer reading). At most 3 per changeset. Never manually `--deprecate` older dated snapshots of a rolling/daily readout series (`ai-wiki-retire` handles those nightly without spending quota). Check `quotas.deprecations_remaining` from `maint begin`/`next`: when `0`, omit `--deprecate`/`--retire` (curate normally; park only a deprecation-only item `capacity` and continue).
 
 | Result | Action | Cap |
 |---|---|---|
 | validate exit `6` | fix by each error's `code`, `path`, `line` and `hint`; validate again | 5 rounds, then park `model_output` |
 | propose exit `0` | committed; the item is closed and the workspace re-pulled. Keep one line (item, changeset id, files) and forget the rest; back to §3.1 | - |
+| propose exit `6` (`deprecations_per_day`) | **do not end the run**: drop `--deprecate`/`--retire` and re-propose non-deprecation edits, or park only a deprecation-only item `capacity`, then back to §3.1 | - |
 | propose exit `6` (400/413/422) | fix as above, validate, propose again | 2 re-proposals, then park `model_output` |
 | propose exit `7` (409), `conflict` or `unknown_base` | `ai-wiki -b "$bundle" workspace pull --dir "$WS"` (exit `7` lists the `<path>.mine` copies); re-apply your intent from each to the new file; validate; propose | 2, then park `conflict` |
 | exit `7`, `lease_required` or `work_item_closed` | rerun the §2 `begin` command, then §3.1: an item still yours comes back (exit `12`); `begin` resets the edits of one already committed or taken back | - |
 | propose exit `8` | the writer was busy past `--wait`: the CLI parked it `transient` (uncounted) and reverted its edits | back to §3.1 |
 | the tool call timed out | never rerun it: `maint park <item> --class timeout --detail "propose cut off"`; a park refused as not in progress means it committed: as the row above | back to §3.1 |
-| propose exit `11` (429) | park `capacity`, then §5; the rest waits in the queue | - |
+| propose exit `11` (429 changesets) | park `capacity`, then §5; the rest waits in the queue | - |
 | propose exit `4` | the token lost its rights: go to §5 | - |
 
 Fixes by code: `yaml_parse`, `missing_key`, `invalid_value`, `legacy_key`, `invalid_status` fix the
