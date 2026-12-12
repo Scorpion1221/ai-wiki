@@ -834,3 +834,50 @@ def test_a_run_recorded_before_the_reserve_keeps_its_one_deadline(gate, capsys, 
     code, stopped = wiki(capsys, "review", "next", "--state-dir", state)
     assert (code, stopped["stopped"]) == (11, "deadline"), stopped
 
+
+def test_receipts_stat_cache_caches_terminal_skips_applying_and_invalidates(gate, monkeypatch) -> None:
+    """F8: triage.receipts() stat-caches terminal receipts, skips applying receipts, and invalidates on save."""
+    item_id = skipped(gate)
+    lease(gate, "auditor", AUD, "auditor")
+    assert send(gate, upheld(item_id)).status_code == 200
+    [done_path] = list((gate.writer / ".okf" / "triage").glob("tr_*.json"))
+    done_data = json.loads(done_path.read_text(encoding="utf-8"))
+    # Write a synthetic applying receipt alongside the done receipt.
+    applying_id = "tr_aaaaaaaaaaaa"
+    applying_path = gate.writer / ".okf" / "triage" / f"{applying_id}.json"
+    applying_data = {**done_data, "id": applying_id, "status": "applying"}
+    triage._save_receipt(applying_path, applying_data)
+
+    monkeypatch.setattr(triage, "_RACY_NS", -1)
+    with triage._RECEIPT_CACHE_LOCK:
+        triage._RECEIPT_CACHE.clear()
+
+    reads: list[str] = []
+    real_read = M._read_json
+
+    def spy_read(path: Path):
+        reads.append(path.name)
+        return real_read(path)
+
+    monkeypatch.setattr(M, "_read_json", spy_read)
+    first = triage.receipts(gate.writer)
+    assert {r["id"] for r in first} == {done_data["id"], applying_id}
+    assert sorted(reads) == sorted([done_path.name, applying_path.name])
+
+    # Second scan: terminal done receipt is served from cache; applying receipt is always re-read fresh.
+    reads.clear()
+    second = triage.receipts(gate.writer)
+    assert {r["id"] for r in second} == {done_data["id"], applying_id}
+    assert reads == [applying_path.name], reads
+
+    # Saving a terminal receipt invalidates its cache entry even if stat_key were unchanged.
+    with triage._RECEIPT_CACHE_LOCK:
+        assert str(done_path) in triage._RECEIPT_CACHE
+    triage._save_receipt(done_path, {**done_data, "note": "updated"})
+    with triage._RECEIPT_CACHE_LOCK:
+        assert str(done_path) not in triage._RECEIPT_CACHE
+    reads.clear()
+    third = triage.receipts(gate.writer)
+    assert sorted(reads) == sorted([done_path.name, applying_path.name])
+    assert next(r["note"] for r in third if r["id"] == done_data["id"]) == "updated"
+

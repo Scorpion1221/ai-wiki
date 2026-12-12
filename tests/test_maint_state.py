@@ -232,17 +232,26 @@ def test_item_key_is_stable_over_file_order_and_tracks_evidence():
     assert key != M.item_key("repos", "repo:x#docs", ["a", "b"])
 
 
-def test_aging_adds_five_per_whole_day_waited_so_nothing_starves(bundle, clock):
+def test_aging_adds_twenty_five_per_whole_day_waited_so_attention_never_starves_to_72h(bundle, clock):
     now = clock.now
 
     def aged(priority: int, age: timedelta) -> int:
         return M._effective_priority({"priority": priority, "created_at": M._iso(now - age)}, now)
 
+    assert M.AGING_PER_DAY == 25
     assert [aged(40, age) for age in (timedelta(0), timedelta(hours=23, minutes=59), timedelta(days=1),
-                                      timedelta(days=12, hours=5), -timedelta(days=1))] == [40, 40, 45, 100, 40]
-    waiting = {"repo:x#new-issue": (60, timedelta(hours=1)), "repo:x#old-code": (40, timedelta(days=5)),
-               "repo:x#new-member": (100, timedelta(0)), "repo:x#starved": (20, timedelta(days=17)),
-               "repo:x#old-memory": (80, timedelta(days=6)), "repo:x#older-code": (40, timedelta(days=13))}
+                                      timedelta(days=5, hours=5), -timedelta(days=1))] == [40, 40, 65, 165, 40]
+    # Day-0 preserves strict base priority order; Day-1 (24h) attention (50) and stale (45) still yield
+    # to fresh issue_signal (60) and task_doc (70); Day-2 (48h) pushes attention (75) and stale (70)
+    # ahead of issue_signal (60) and >= task_doc (70), 24h before the 72h watchdog threshold.
+    assert aged(20, timedelta(hours=23)) < aged(25, timedelta(hours=23)) < 35 < 40 < 60 < 70
+    assert aged(20, timedelta(days=1)) < aged(25, timedelta(days=1)) < 60 < 70
+    assert aged(25, timedelta(days=2)) > 70 and aged(20, timedelta(days=2)) >= 70 > 60
+
+    waiting = {"repo:x#new-issue-signal": (60, timedelta(hours=1)), "repo:x#new-task-doc": (70, timedelta(hours=1)),
+               "repo:x#new-member": (100, timedelta(0)), "repo:x#stale-48h": (20, timedelta(days=2)),
+               "repo:x#unverified-48h": (25, timedelta(days=2)), "repo:x#starved": (20, timedelta(days=8)),
+               "repo:x#old-memory": (80, timedelta(days=3))}
     for topic, (priority, age) in waiting.items():
         clock.now = now - age
         _enqueue(bundle, _item(topic, priority=priority))
@@ -253,11 +262,11 @@ def test_aging_adds_five_per_whole_day_waited_so_nothing_starves(bundle, clock):
         served.append(item["topic_key"])
         M.resolve(bundle, item["id"], {"outcome": "skipped", "reason": "out_of_scope"}, principal=P, run="WAIO-1")
 
-    # A member's fresh submission comes before any aged backlog (the starved item is at 105).
-    # Inside the backlog ageing stays linear, so the classes keep their offsets: memory aged 6
-    # days (110) still beats code aged 13 (105), then 20 + 17*5 = 105 by age, 65, 60.
-    assert served == ["repo:x#new-member", "repo:x#old-memory", "repo:x#starved", "repo:x#older-code",
-                      "repo:x#old-code", "repo:x#new-issue"]
+    # A member's fresh submission always comes before any aged backlog (starved=220, old-memory=155).
+    # Inside the backlog, 48h attention (75) beats fresh task_doc (70) & issue_signal (60), and 48h stale
+    # (70, older created_at) breaks ties ahead of fresh task_doc (70) and beats fresh issue_signal (60).
+    assert served == ["repo:x#new-member", "repo:x#starved", "repo:x#old-memory",
+                      "repo:x#unverified-48h", "repo:x#stale-48h", "repo:x#new-task-doc", "repo:x#new-issue-signal"]
 
 def test_item_key_is_idempotent_and_a_ready_topic_absorbs_newer_evidence(bundle, clock, monkeypatch):
     first = _item("repo:x#a", _file("S1-README.md", "v1"))

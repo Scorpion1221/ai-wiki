@@ -286,6 +286,145 @@ def test_a_deprecation_retry_after_waits_for_deprecations_to_age_out(gate) -> No
     assert 23 * 3600 < int(over.headers["Retry-After"]) <= 24 * 3600
 
 
+def test_maint_status_and_lease_report_caller_quotas_accurately(gate) -> None:
+    lease = gate.client.post("/maint/lease/maintainer", params={"bundle": "kb-a"}, headers=gate.headers(run="Q-1"))
+    assert lease.status_code == 200, lease.text
+    lq = lease.json()["quotas"]
+    assert lq["deprecations_per_day"] == {"limit": 2, "used": 0, "remaining": 2, "retry_after_s": 0}
+    assert lq["changesets_per_hour"]["remaining"] == lq["changesets_per_hour"]["limit"]
+
+    # Spend 1 deprecation as operator (gate.request uses upload -> operator token).
+    first = gate.post(gate.request(gate.deprecate(AI_STUDY, None)), run="Q-1")
+    assert first.status_code == 201, first.text
+    status_one = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("operator"))
+    assert status_one.status_code == 200, status_one.text
+    sq1 = status_one.json()["quotas"]
+    assert sq1["deprecations_per_day"]["limit"] == 2
+    assert sq1["deprecations_per_day"]["used"] == 1
+    assert sq1["deprecations_per_day"]["remaining"] == 1
+    assert sq1["changesets_per_hour"]["used"] >= 1
+
+    # Rejected changeset (409 stale base while quota still available) counts toward
+    # changesets_per_hour/day, NOT deprecations_per_day.
+    bad = gate.request(gate.deprecate(VISITORS, None))
+    bad["files"][0]["base"] = "ch1:" + "0" * 64
+    assert gate.post(bad).status_code == 409
+    sq2 = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("operator")).json()["quotas"]
+    assert sq2["deprecations_per_day"]["used"] == 1
+    assert sq2["changesets_per_hour"]["used"] == sq1["changesets_per_hour"]["used"] + 1
+
+    # Spend the 2nd daily deprecation slot and verify operator reaches remaining=0
+    # while curator stays isolated at 0 used.
+    second = gate.post(gate.request(gate.deprecate(AIO_AB, None)), run="Q-1")
+    assert second.status_code == 201, second.text
+    status_op = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("operator"))
+    assert status_op.status_code == 200, status_op.text
+    sq = status_op.json()["quotas"]
+    assert sq["deprecations_per_day"]["used"] == 2
+    assert sq["deprecations_per_day"]["remaining"] == 0
+    assert 23 * 3600 < sq["deprecations_per_day"]["retry_after_s"] <= 24 * 3600
+    status_cur = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("curator"))
+    assert status_cur.status_code == 200 and status_cur.json()["quotas"]["deprecations_per_day"]["used"] == 0
+
+    # Auditor lease and POST /maint/items/next MUST omit quotas (no extra per-item scan).
+    aud_lease = gate.client.post("/maint/lease/auditor", params={"bundle": "kb-a"},
+                                 headers=gate.headers("auditor", run="A-1"))
+    assert aud_lease.status_code == 200 and "quotas" not in aud_lease.json()
+    nxt = gate.client.post("/maint/items/next", params={"bundle": "kb-a"}, headers=gate.headers("curator", run="Q-1"))
+    assert nxt.status_code == 200 and "quotas" not in nxt.json()
+
+    # reviews_per_day in /maint/status reflects auditor triage receipts (via stat-cached triage.receipts).
+    gate.app(AIWIKI_TRIAGE_EPOCH="2026-01-01T00:00:00Z")
+    enq = gate.client.post("/maint/items", params={"bundle": "kb-a"}, headers=gate.headers("curator", run="Q-1"), json={
+        "items": [{"origin": {"kind": "repo"}, "topic_key": "repo:rev#1", "brief": "rev", "files": [
+            {"name": "n.md", "content_b64": "aGVsbG8K", "origin": {"kind": "git-file"}}]}]})
+    assert enq.status_code == 200
+    iid = enq.json()["items"][0]["id"]
+    assert gate.client.post("/maint/items/next", params={"bundle": "kb-a"},
+                            headers=gate.headers("curator", run="Q-1")).status_code == 200
+    assert gate.client.post(f"/maint/items/{iid}/resolve", params={"bundle": "kb-a"},
+                            headers=gate.headers("curator", run="Q-1"),
+                            json={"outcome": "skipped", "reason": "out_of_scope", "note": "none"}).status_code == 200
+    tr = gate.client.post("/audit/backlog/triage", params={"bundle": "kb-a"},
+                          headers=gate.headers("auditor", run="A-1"),
+                          json={"reviews": [{"item": iid, "verdict": "upheld", "note": "ok"}]})
+    assert tr.status_code == 200, tr.text
+    aq = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("auditor")).json()["quotas"]
+    rev = aq["reviews_per_day"]
+    assert rev["used"] == 1 and rev["remaining"] == rev["limit"] - 1
+
+
+def test_propose_maps_deprecation_429_to_rejected_not_rate_limited(tmp_path, monkeypatch) -> None:
+    from aiwiki.cli import workspace
+
+    ws = tmp_path / "ws"
+    (ws / workspace.META).mkdir(parents=True)
+    (ws / workspace.META / "workspace.json").write_text(
+        json.dumps({"bundle": "kb-a", "base_revision": "abc", "actor": "process:curator", "hashes": {}}),
+        encoding="utf-8",
+    )
+    req = {"kind": "curate", "base_revision": "abc", "files": [{"path": "metrics/a.md", "op": "deprecate"}],
+           "work_items": ["it_111111111111"], "run": "R-1"}
+    ev = workspace.Evidence({}, {})
+
+    # 1. deprecations_per_day-only 429 -> exit 6 (REJECTED), run_should_continue=True.
+    dep_body = {"status": "rejected", "http_status": 429,
+                "errors": [{"code": "rate_limited", "limit": "deprecations_per_day",
+                            "message": "deprecations_per_day quota of 10 is used up"}],
+                "failure": {"class": "capacity", "retry_after_s": 3600}}
+    monkeypatch.setattr(workspace, "_has_valid_cache", lambda *_a, **_kw: True)
+    monkeypatch.setattr(workspace, "submit", lambda *_a, **_kw: (429, dict(dep_body)))
+    code, res = workspace.propose(ws, req, ev)
+    assert code == workspace.REJECTED, (code, res)
+    assert res["quota_scope"] == "deprecations_per_day" and res["run_should_continue"] is True
+    assert "do NOT end the run" in res["hint"] and "--deprecate" in res["hint"]
+
+    # dry_run maps the same way.
+    dry_code, dry_res = workspace.propose(ws, req, ev, dry_run=True)
+    assert dry_code == workspace.REJECTED and dry_res["quota_scope"] == "deprecations_per_day"
+
+    # 2. changesets_per_hour / changesets_per_day / reviews_per_day / mixed / unknown 429 MUST stay RATE_LIMITED (11).
+    for payload in (
+        {"errors": [{"code": "rate_limited", "limit": "changesets_per_hour", "message": "used up"}]},
+        {"errors": [{"code": "rate_limited", "limit": "changesets_per_day", "message": "used up"}]},
+        {"errors": [{"code": "rate_limited", "limit": "reviews_per_day", "message": "used up"}]},
+        {"errors": [{"code": "rate_limited", "limit": "deprecations_per_day", "message": "x"},
+                    {"code": "rate_limited", "limit": "changesets_per_hour", "message": "y"}]},
+        {"errors": []},
+    ):
+        monkeypatch.setattr(workspace, "submit", lambda *_a, p=payload, **_kw: (429, dict(p)))
+        c, r = workspace.propose(ws, req, ev)
+        assert c == workspace.RATE_LIMITED and "quota_scope" not in r, (payload, c, r)
+
+
+def test_propose_toon_output_surfaces_deprecation_429_recovery_fields(tmp_path, monkeypatch, capsys) -> None:
+    import argparse
+
+    from aiwiki.cli import workspace
+
+    ws = tmp_path / "ws"
+    (ws / workspace.META).mkdir(parents=True)
+    (ws / workspace.META / "workspace.json").write_text(
+        json.dumps({"bundle": "kb-a", "base_revision": "abc", "actor": "process:curator", "hashes": {}}),
+        encoding="utf-8",
+    )
+    dep_body = {"status": "rejected", "http_status": 429,
+                "errors": [{"code": "rate_limited", "limit": "deprecations_per_day",
+                            "message": "deprecations_per_day quota of 10 is used up"}]}
+    monkeypatch.setattr(workspace, "build", lambda *_a, **_kw: ({"files": [], "run": None}, workspace.Evidence({}, {})))
+    monkeypatch.setattr(workspace, "propose", lambda *_a, **_kw: workspace._propose_outcome(429, dict(dep_body)))
+    ns = argparse.Namespace(cmd="propose", dir=str(ws), json=False, dry_run=True, wait=10,
+                            state_dir=str(tmp_path / "st"), item=None, upload=None, source_id=None,
+                            deprecate=None, retire=None, allow_shrink=None, allow_retype=None,
+                            allow_grow=None, run=None, no_close=False, stamped=False)
+    code = workspace.run(ns, "kb-a")
+    out = capsys.readouterr().out
+    assert code == workspace.REJECTED
+    assert 'quota_scope: "deprecations_per_day"' in out
+    assert "run_should_continue: true" in out
+    assert "do NOT end the run" in out
+
+
 # --- G3 idempotency ------------------------------------------------------------------------
 
 

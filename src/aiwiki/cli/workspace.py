@@ -733,6 +733,31 @@ def _status(job: dict) -> int:
     return 503 if cause.get("class") in ("transient", "capacity", "timeout", "interrupted") else 500
 
 
+def _is_deprecation_quota_only(status: int | None, result: dict) -> bool:
+    """True when HTTP 429 rejected ONLY the daily deprecation quota, not changeset quotas."""
+    if status != 429 or not isinstance(result, dict):
+        return False
+    errors = result.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    return all(isinstance(err, dict) and err.get("code") == "rate_limited"
+               and err.get("limit") == "deprecations_per_day" for err in errors)
+
+
+def _propose_outcome(status: int | None, result: dict) -> tuple[int, dict]:
+    """Map HTTP status to CLI exit code, keeping deprecation-only 429 recoverable (exit 6)."""
+    if _is_deprecation_quota_only(status, result):
+        return REJECTED, {
+            **result,
+            "quota_scope": "deprecations_per_day",
+            "run_should_continue": True,
+            "hint": ("deprecations_per_day quota is used up, NOT your changeset quota: do NOT end the run. "
+                     "Drop --deprecate/--retire and re-propose your non-deprecation edits, or park only a "
+                     "deprecation-only item with --class capacity and continue with maint next."),
+        }
+    return _exit(status), result
+
+
 def _exit(status: int | None) -> int:
     if status in (200, 201):
         return OK
@@ -840,7 +865,7 @@ def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = Fa
     bundle, data = state["bundle"], json.dumps(request, ensure_ascii=False).encode("utf-8")
     if dry_run:  # the server's verdict is the authority; a dry-run writes nothing, so ask it directly
         status, result = submit(bundle, data, dry_run=True, wait=wait)
-        return _exit(status), result
+        return _propose_outcome(status, result)
     with _locked(root):  # never judged on a base a pull is replacing
         state = load(root)
         if not state["actor"]:
@@ -853,7 +878,7 @@ def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = Fa
                 return verdict_code(local), local  # never sent
         _clear_validation(root)
     status, result = submit(bundle, data, wait=wait)
-    code = _exit(status)
+    code, result = _propose_outcome(status, result)
     if code == TRANSIENT:
         items = request.get("work_items") or []
         for item in items:
@@ -995,8 +1020,8 @@ def run(a, bundle: str | None) -> int:
 
         maint.record(Path(a.state_dir).expanduser().resolve(), request, code, result)  # for the run's report
     _print(result, a.json, name="changeset", fields=(
-        "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "error", "detail",
-        "park", "workspace"))
+        "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
+        "run_should_continue", "hint", "error", "detail", "park", "workspace"))
     return code
 
 
