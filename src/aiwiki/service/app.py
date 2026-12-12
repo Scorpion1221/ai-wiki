@@ -1084,21 +1084,31 @@ def _instant(value: object) -> datetime | None:
     return parsed if parsed.tzinfo else None
 
 
-def _throttle(principal: auth.Principal, request: dict, wanted: dict[str, int] | None = None) -> None:
-    """G2: the principal's changeset and deprecation quotas over all its bundles, else 429.
-    ``wanted`` replaces what ``request`` asks for (a triage review asks reviews_per_day only)."""
-    now = datetime.now(UTC)
+def _retry_after(used: list[tuple[datetime, int]], excess: int, window: timedelta, now: datetime) -> int:
+    """Seconds until enough oldest rolling-window uses age out for ``excess`` units to fit."""
+    if excess <= 0:
+        return 0
+    ages_out = now
+    for created, count in sorted(used):
+        excess, ages_out = excess - count, created
+        if excess <= 0:
+            break
+    return max(1, int((ages_out + window - now).total_seconds()))
+
+
+def _quota_usage(principal: auth.Principal, now: datetime,
+                 names: tuple[str, ...] | None = None) -> dict[str, tuple[int, list[tuple[datetime, int]], timedelta]]:
+    """Rolling-window usage per quota for ``principal`` across all its allowed bundles."""
+    selected = tuple(QUOTAS) if names is None else tuple(n for n in names if n in QUOTAS)
+    if not selected:
+        return {}
     allowed = [path for name, path in _registry().items() if principal.allows(name)]
     jobs = [job for path in allowed for job in I.changeset_jobs(path, principal.id)]
-    wanted = wanted or {
-        "changesets_per_hour": 1, "changesets_per_day": 1,
-        "deprecations_per_day": sum(entry.get("op") == "deprecate" for entry in request.get("files") or []),
-        "reviews_per_day": len(request.get("reviews") or [])}
-    for name, (window, env, default) in QUOTAS.items():
-        if not wanted.get(name):
-            continue
+    result: dict[str, tuple[int, list[tuple[datetime, int]], timedelta]] = {}
+    for name in selected:
+        window, env, default = QUOTAS[name]
         limit = principal.limits.get(name, int(os.environ.get(env, default)))
-        used = []
+        used: list[tuple[datetime, int]] = []
         if name == "reviews_per_day":  # a triage review is a review too: one budget (service/triage.py)
             used += [(created, 1) for path in allowed for receipt in triage.receipts(path, principal.id)
                      if receipt.get("status") in ("applying", "done")
@@ -1111,15 +1121,39 @@ def _throttle(principal: auth.Principal, request: dict, wanted: dict[str, int] |
                 used.append((created, 1))
             elif job.get("status") not in ("rejected", "failed") and job.get(_COUNTED[name]):
                 used.append((created, int(job[_COUNTED[name]])))  # rejected and failed changed nothing
+        result[name] = (limit, used, window)
+    return result
+
+
+def _quota_snapshot(principal: auth.Principal, now: datetime | None = None) -> dict[str, dict]:
+    """Caller's live rolling-window quota snapshot (exact same accounting as ``_throttle``)."""
+    instant = now or datetime.now(UTC)
+    snapshot: dict[str, dict] = {}
+    for name, (limit, used, window) in _quota_usage(principal, instant).items():
+        total = sum(count for _created, count in used)
+        remaining = max(0, limit - total)
+        snapshot[name] = {
+            "limit": limit,
+            "used": total,
+            "remaining": remaining,
+            "retry_after_s": _retry_after(used, total + 1 - limit, window, instant),
+        }
+    return snapshot
+
+
+def _throttle(principal: auth.Principal, request: dict, wanted: dict[str, int] | None = None) -> None:
+    """G2: the principal's changeset and deprecation quotas over all its bundles, else 429.
+    ``wanted`` replaces what ``request`` asks for (a triage review asks reviews_per_day only)."""
+    now = datetime.now(UTC)
+    wanted = wanted or {
+        "changesets_per_hour": 1, "changesets_per_day": 1,
+        "deprecations_per_day": sum(entry.get("op") == "deprecate" for entry in request.get("files") or []),
+        "reviews_per_day": len(request.get("reviews") or [])}
+    active = tuple(name for name in QUOTAS if wanted.get(name))
+    for name, (limit, used, window) in _quota_usage(principal, now, active).items():
         excess = sum(count for _created, count in used) + wanted[name] - limit
         if excess > 0:
-            # Retry once enough of the oldest uses have aged out of the window for this one to fit.
-            ages_out = now
-            for created, count in sorted(used):
-                excess, ages_out = excess - count, created
-                if excess <= 0:
-                    break
-            retry = max(1, int((ages_out + window - now).total_seconds()))
+            retry = _retry_after(used, excess, window, now)
             message = f"{name} quota of {limit} is used up"
             raise _Rejected({"status": "rejected", "http_status": 429,
                              "errors": [{"code": "rate_limited", "limit": name, "message": message}],
@@ -1418,8 +1452,8 @@ def _intake(path: Path, request: object, header_run: str | None,
 
 
 @contextmanager
-def _maint(bundle: str | None, authorization: str | None, scope: str, *, area: str = "maint",
-           write: bool = False):
+def _maint_principal(bundle: str | None, authorization: str | None, scope: str, *, area: str = "maint",
+                     write: bool = False):
     """Authorize, resolve the bundle inside the lifecycle window, and map state errors to HTTP.
 
     The state lives on the writer's disk, so a read deployment (AIWIKI_CURATE=off) refuses
@@ -1437,9 +1471,16 @@ def _maint(bundle: str | None, authorization: str | None, scope: str, *, area: s
     try:
         with worker.serialized_lifecycle():  # a bundle being deleted never regains .okf/maint
             _name, path = _resolve(bundle, principal)
-            yield path, principal.id
+            yield path, principal
     except M.MaintError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail()) from None
+
+
+@contextmanager
+def _maint(bundle: str | None, authorization: str | None, scope: str, *, area: str = "maint",
+           write: bool = False):
+    with _maint_principal(bundle, authorization, scope, area=area, write=write) as (path, principal):
+        yield path, principal.id
 
 
 def _lease_scope(role: str) -> str:
@@ -1500,9 +1541,12 @@ def maint_lease_acquire(role: str, bundle: str | None = None, x_aiwiki_run: str 
 
     A new maintainer run also queues the attention items due; ``attention`` counts them.
     """
-    with _maint(bundle, authorization, _lease_scope(role), write=True) as (path, principal):
-        return M.acquire_lease(path, role, principal=principal, run=x_aiwiki_run,
-                               attention=(lambda: _attention(path)) if role == "maintainer" else None)
+    with _maint_principal(bundle, authorization, _lease_scope(role), write=True) as (path, principal):
+        result = M.acquire_lease(path, role, principal=principal.id, run=x_aiwiki_run,
+                                 attention=(lambda: _attention(path)) if role == "maintainer" else None)
+    if role == "maintainer":
+        result["quotas"] = _quota_snapshot(principal)
+    return result
 
 
 @app.delete("/maint/lease/{role}")
@@ -1599,7 +1643,7 @@ def maint_item_resolve(item_id: str, body: dict, bundle: str | None = None,
 @app.get("/maint/status")
 def maint_status(bundle: str | None = None, authorization: str | None = Header(default=None)):
     """SLO snapshot: cursor ages, item counts and oldest ages, needs_human, leases, audit backlog."""
-    with _maint(bundle, authorization, "read") as (path, _principal_id):
+    with _maint_principal(bundle, authorization, "read") as (path, principal):
         # What the triage review (service/triage.py) has yet to judge, and the skips it reopened:
         # from the same scan of the items.
         status = M.status(path, triage=lambda items: triage.summary(path, items, epoch=TRIAGE_EPOCH))
@@ -1617,6 +1661,7 @@ def maint_status(bundle: str | None = None, authorization: str | None = Header(d
             status["audit"].update(pending=len(found["concepts"]), seed=found["seed"], epoch=found["epoch"],
                                    oldest_finished=min(due, key=audit_runtime._instant, default=None),
                                    held={key: found["held"][key] for key in ("after", "count")})
+    status["quotas"] = _quota_snapshot(principal)
     return status
 
 

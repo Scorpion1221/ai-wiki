@@ -63,7 +63,10 @@ COUNTED = frozenset({"model_output", "context", "internal"})
 NOT_RETRYABLE = frozenset(cls for cls, (retryable, _after) in CLASSES.items() if not retryable)
 MAX_COUNTED = 3
 MAX_STARTED = 8
-AGING_PER_DAY = 5
+# 12/day (up from 5/day in 0.3.64): Day 0 keeps base priority strictly (member 100 > issue 40 > repo 35 >
+# audit_unverified 25 > stale 20), while by Day 2 (48h) both audit_unverified (49) and stale (44) overtake
+# fresh issues (40), 24h before ai-wiki-watchdog's 72h stale-ready threshold.
+AGING_PER_DAY = 12
 MEMBER_PRIORITY = 100  # planner.PRIORITY["member"]: served before any aged backlog
 DEFAULT_PRIORITY = 40
 TERMINAL = frozenset({"curated", "skipped", "duplicate", "split", "needs_access", "needs_conversion",

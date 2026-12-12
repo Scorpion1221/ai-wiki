@@ -286,6 +286,71 @@ def test_a_deprecation_retry_after_waits_for_deprecations_to_age_out(gate) -> No
     assert 23 * 3600 < int(over.headers["Retry-After"]) <= 24 * 3600
 
 
+def test_maint_status_and_lease_report_caller_quotas_accurately(gate) -> None:
+    lease = gate.client.post("/maint/lease/maintainer", params={"bundle": "kb-a"}, headers=gate.headers(run="Q-1"))
+    assert lease.status_code == 200, lease.text
+    lq = lease.json()["quotas"]
+    assert lq["deprecations_per_day"] == {"limit": 2, "used": 0, "remaining": 2, "retry_after_s": 0}
+    assert lq["changesets_per_hour"]["remaining"] == lq["changesets_per_hour"]["limit"]
+
+    # Spend both daily deprecation slots as operator (gate.request uses upload -> operator token)
+    # and verify operator's /maint/status reflects remaining=0 while curator stays isolated at 0 used.
+    first = gate.post(gate.request(gate.deprecate(AI_STUDY, None), gate.deprecate(AIO_AB, None)), run="Q-1")
+    assert first.status_code == 201, first.text
+    status_op = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("operator"))
+    assert status_op.status_code == 200, status_op.text
+    sq = status_op.json()["quotas"]
+    assert sq["deprecations_per_day"]["limit"] == 2
+    assert sq["deprecations_per_day"]["used"] == 2
+    assert sq["deprecations_per_day"]["remaining"] == 0
+    assert 23 * 3600 < sq["deprecations_per_day"]["retry_after_s"] <= 24 * 3600
+    assert sq["changesets_per_hour"]["used"] >= 1
+    status_cur = gate.client.get("/maint/status", params={"bundle": "kb-a"}, headers=gate.headers("curator"))
+    assert status_cur.status_code == 200 and status_cur.json()["quotas"]["deprecations_per_day"]["used"] == 0
+
+
+def test_propose_maps_deprecation_429_to_rejected_not_rate_limited(tmp_path, monkeypatch) -> None:
+    from aiwiki.cli import workspace
+
+    ws = tmp_path / "ws"
+    (ws / workspace.META).mkdir(parents=True)
+    (ws / workspace.META / "workspace.json").write_text(
+        json.dumps({"bundle": "kb-a", "base_revision": "abc", "actor": "process:curator", "hashes": {}}),
+        encoding="utf-8",
+    )
+    req = {"kind": "curate", "base_revision": "abc", "files": [{"path": "metrics/a.md", "op": "deprecate"}],
+           "work_items": ["it_111111111111"], "run": "R-1"}
+    ev = workspace.Evidence({}, {})
+
+    # 1. deprecations_per_day-only 429 -> exit 6 (REJECTED), run_should_continue=True.
+    dep_body = {"status": "rejected", "http_status": 429,
+                "errors": [{"code": "rate_limited", "limit": "deprecations_per_day",
+                            "message": "deprecations_per_day quota of 10 is used up"}],
+                "failure": {"class": "capacity", "retry_after_s": 3600}}
+    monkeypatch.setattr(workspace, "_has_valid_cache", lambda *_a, **_kw: True)
+    monkeypatch.setattr(workspace, "submit", lambda *_a, **_kw: (429, dict(dep_body)))
+    code, res = workspace.propose(ws, req, ev)
+    assert code == workspace.REJECTED, (code, res)
+    assert res["quota_scope"] == "deprecations_per_day" and res["run_should_continue"] is True
+    assert "do NOT end the run" in res["hint"] and "--deprecate" in res["hint"]
+
+    # dry_run maps the same way.
+    dry_code, dry_res = workspace.propose(ws, req, ev, dry_run=True)
+    assert dry_code == workspace.REJECTED and dry_res["quota_scope"] == "deprecations_per_day"
+
+    # 2. changesets_per_hour / changesets_per_day / mixed / unknown 429 MUST stay RATE_LIMITED (11).
+    for payload in (
+        {"errors": [{"code": "rate_limited", "limit": "changesets_per_hour", "message": "used up"}]},
+        {"errors": [{"code": "rate_limited", "limit": "changesets_per_day", "message": "used up"}]},
+        {"errors": [{"code": "rate_limited", "limit": "deprecations_per_day", "message": "x"},
+                    {"code": "rate_limited", "limit": "changesets_per_hour", "message": "y"}]},
+        {"errors": []},
+    ):
+        monkeypatch.setattr(workspace, "submit", lambda *_a, p=payload, **_kw: (429, dict(p)))
+        c, r = workspace.propose(ws, req, ev)
+        assert c == workspace.RATE_LIMITED and "quota_scope" not in r, (payload, c, r)
+
+
 # --- G3 idempotency ------------------------------------------------------------------------
 
 

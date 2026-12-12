@@ -283,6 +283,41 @@ def _touch_run(state_dir: Path, run: str) -> None:
             os.utime(path, None)
 
 
+def _dep_remaining(state: dict) -> int | None:
+    quotas = state.get("quotas")
+    dep = quotas.get("deprecations_per_day") if isinstance(quotas, dict) else None
+    if isinstance(dep, dict) and isinstance(dep.get("remaining"), int):
+        return max(0, dep["remaining"])
+    return None
+
+
+def _validate_duplicate_target(root: Path, reason: str) -> None:
+    """Verify ``duplicate_of:<path>`` points to an existing, non-deprecated file inside ``root``."""
+    from pathlib import PurePosixPath
+
+    from aiwiki.cli import workspace
+    from aiwiki.engine.document import OKFDocumentError, parse_document
+
+    if not (root / workspace.META / "workspace.json").is_file():
+        return
+    target = reason[len("duplicate_of:"):].strip()
+    parts = PurePosixPath(target).parts if target else ()
+    if not target or target.startswith("/") or ".." in parts or parts[0] == workspace.META:
+        raise MaintError(f"duplicate_of target {target!r} must be a concept path inside the workspace", USAGE)
+    ws_root = root.resolve()
+    candidate = (ws_root / target).resolve()
+    if not candidate.is_relative_to(ws_root) or candidate == ws_root or not candidate.is_file():
+        raise MaintError(f"duplicate_of target {target!r} does not exist in workspace; verify the concept path or "
+                         "curate instead", USAGE)
+    try:
+        doc = parse_document(candidate.read_text(encoding="utf-8"))
+    except (OKFDocumentError, OSError, UnicodeDecodeError):
+        return
+    if doc.frontmatter.get("status") == "deprecated":
+        raise MaintError(f"duplicate_of target {target!r} is deprecated; cite its active replacement or curate "
+                         "instead", USAGE)
+
+
 def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
     """Note what ``propose`` sent during a current run, for its report; outside a run, nothing."""
     current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == request.get("run")), None)
@@ -298,6 +333,33 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as out:
         out.write(json.dumps(row, ensure_ascii=False) + "\n")
+    state = _read(run_dir(state_dir, current["run"]) / "run.json")
+    if state is None:
+        return
+    dirty = False
+    if code == OK:
+        closed = set(request.get("work_items") or [])
+        if closed and isinstance(state.get("open_items"), list):
+            remaining_open = [item_id for item_id in state["open_items"] if item_id not in closed]
+            if remaining_open != state["open_items"]:
+                state["open_items"] = remaining_open
+                dirty = True
+        dep_count = sum(1 for entry in request.get("files") or []
+                        if isinstance(entry, dict) and entry.get("op") == "deprecate")
+        dep = (state.get("quotas") or {}).get("deprecations_per_day") if isinstance(state.get("quotas"), dict) else None
+        if dep_count and isinstance(dep, dict) and isinstance(dep.get("limit"), int):
+            dep["used"] = int(dep.get("used") or 0) + dep_count
+            dep["remaining"] = max(0, dep["limit"] - dep["used"])
+            dirty = True
+    elif result.get("quota_scope") == "deprecations_per_day":
+        dep = (state.get("quotas") or {}).get("deprecations_per_day") if isinstance(state.get("quotas"), dict) else None
+        if isinstance(dep, dict):
+            dep["remaining"] = 0
+            if isinstance(dep.get("limit"), int):
+                dep["used"] = max(int(dep.get("used") or 0), dep["limit"])
+            dirty = True
+    if dirty:
+        _save_run(state_dir, state)
 
 
 def _proposals(state_dir: Path, run: str) -> list[dict]:
@@ -553,6 +615,9 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     state.update(workspace=str((workspace_dir or folder / "ws").expanduser().resolve()),
                  config=str(cfg),
                  swept={key: lease.get(key) or [] for key in ("interrupted", "unparked", "build_retry")})
+    if isinstance(lease.get("quotas"), dict):
+        state["quotas"] = lease["quotas"]
+    state.setdefault("open_items", [])
     # What the run start queued (design §5.3); a begin repeated within the run keeps those counts.
     if (lease.get("attention") or {}).get("status") != "not_run" or "attention" not in state:
         state["attention"] = lease.get("attention")
@@ -570,6 +635,7 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
         reclaimed = []
         if (Path(state["workspace"]) / workspace.META / "workspace.json").is_file() and _held(bundle, run) is None:
             reclaimed = _reset(state)  # edits of an item the writer took back (an expired lease)
+            state["open_items"] = []
         pulled = workspace.pull(Path(state["workspace"]), bundle)
     except (MaintError, workspace.WorkspaceError, OSError) as exc:
         with contextlib.suppress(MaintError):  # let the next run take the lease at once
@@ -581,9 +647,11 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     collected = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir, config=settings, only=only,
                         config_path=cfg)
     state["collect"] = _merged(state.get("collect") or {}, collected)
-    _save_run(state_dir, state)
     unread: list[str] = []
     queue = _status(bundle, unread)  # only the summary's ready counts: unread, they are null
+    if isinstance((queue or {}).get("quotas"), dict) and "quotas" not in state:
+        state["quotas"] = queue["quotas"]
+    _save_run(state_dir, state)
     # A summary of at most ~2 KB; the lists behind its counts are in run.json.
     return _collect_code(collected), {
         "run": run, "bundle": bundle, "workspace": state["workspace"], "base_revision": pulled["base_revision"],
@@ -596,6 +664,7 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
                     for name, result in collected.items()},
         "ready": None if queue is None else {
             kind: group["count"] for kind, group in sorted((queue.get("ready_by_origin") or {}).items())},
+        **({"quotas": state["quotas"]} if isinstance(state.get("quotas"), dict) else {}),
         **({"status_error": unread[0]} if unread else {}),
         "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"])},
         "record": str(folder / "run.json"),
@@ -606,11 +675,30 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
 # --- the item loop -------------------------------------------------------------------------------
 
 
-def _commands(state: dict, state_dir: Path, item_id: str) -> list[str]:
+def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[str] | None = None,
+              ready: int | None = None) -> list[str]:
     tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
     ws = state["workspace"]
-    return [f"ai-wiki validate --dir {ws} --item {item_id}", f"ai-wiki propose --dir {ws} --item {item_id}{tail}",
+    items = open_items if open_items else [item_id]
+    flags = " ".join(f"--item {i}" for i in items)
+    cmds = [f"ai-wiki validate --dir {ws} {flags}", f"ai-wiki propose --dir {ws} {flags}{tail}",
             f"ai-wiki maint skip {item_id} --reason <reason>{tail}"]
+    if ready and len(items) < 4:
+        cmds.append(f"ai-wiki maint next --batch{tail} --json")
+    return cmds
+
+
+def _triage_hints(item: dict, files_total: int) -> list[str]:
+    """Short data-backed hints for the two highest-overturn duplicate_of patterns (2026-12-12 backtest)."""
+    origin = item.get("origin") or {}
+    kind = origin.get("kind")
+    hints: list[str] = []
+    if kind == "repo" and files_total >= 3:
+        hints.append(f"Multi-file repo batch ({files_total} files): inspect all frozen files before duplicate_of.")
+    if kind == "issue" and origin.get("after"):
+        hints.append("Incremental issue update: do not mark duplicate_of merely because this WAIO ID is cited; "
+                     "check new boundaries/rulings/QA limits (dated sibling if target nears 20k chars/12 sources).")
+    return hints
 
 
 def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tuple[int, dict]:
@@ -659,8 +747,19 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         _call("POST", f"/maint/items/{quote(item['id'], safe='')}/resolve", bundle=state["bundle"], run=state["run"],
               body=resolution)
         closed.append({"item": item["id"], "status": resolution["outcome"]})
+    if batch:
+        open_items = list(state.get("open_items") or [])
+        if item["id"] not in open_items:
+            open_items.append(item["id"])
+    else:
+        open_items = [item["id"]]
+    if state.get("open_items") != open_items:
+        state["open_items"] = open_items
+        _save_run(state_dir, state)
     files, _claimed = workspace._item_evidence(root, state["bundle"], item["id"])
     history = item["attempts"]["history"]
+    dep_rem = _dep_remaining(state)
+    hints = _triage_hints(item, len(files))
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
         "priority": item["priority"], "brief": item["brief"][:300], "resumed": answer.get("resumed"),
@@ -668,9 +767,15 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
                      **({"last_class": history[-1].get("class")} if history else {})},
         "ready": answer.get("ready"), "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
                                                  "deadline": state["deadline"]},
+        "batch": {"open": open_items, "size": len(open_items)},
+        **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
+        **({"deprecation_hint": ("deprecations_per_day quota is 0: omit --deprecate/--retire "
+                                 "(curate normally; park only deprecation-only items with --class capacity "
+                                 "and keep running).")} if dep_rem == 0 else {}),
+        **({"triage_hints": hints} if hints else {}),
         "evidence_dir": str(root / workspace.META / "items" / item["id"]), "files_total": len(files),
         "files": [{"name": file.name.split("/", 1)[1], "bytes": len(file.data)} for file in files],
-        "commands": _commands(state, state_dir, item["id"]),
+        "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=answer.get("ready")),
         **({"closed": closed} if closed else {}),
     }
     while len(json.dumps(brief, ensure_ascii=False).encode()) > BRIEF_BYTES and brief["files"]:
@@ -737,6 +842,9 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     Repeating the verb after its answer was lost finds the item resolved and only resets.
     """
     state = load_run(state_dir, bundle=bundle)
+    if (body.get("outcome") in ("duplicate", "skipped")
+            and isinstance(body.get("reason"), str) and body["reason"].startswith("duplicate_of:")):
+        _validate_duplicate_target(Path(state["workspace"]), body["reason"])
     route = f"/maint/items/{quote(item_id, safe='')}"
     try:
         item = _call("POST", f"{route}/resolve", bundle=state["bundle"], run=state["run"], body=body)[1]
@@ -747,9 +855,15 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
         if not _resolved(item, state["run"], body):
             raise
     resolution = item.get("resolution") or {}
-    _touch_run(state_dir, state["run"])
+    still_held = _held(state["bundle"], state["run"])
+    open_items = [i for i in (state.get("open_items") or []) if i != item_id] if still_held else []
+    if state.get("open_items") != open_items:
+        state["open_items"] = open_items
+        _save_run(state_dir, state)
+    else:
+        _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
-    reverted = [] if _held(state["bundle"], state["run"]) else _reset(state)
+    reverted = [] if still_held else _reset(state)
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
                 "next": "ai-wiki maint next --json"}
@@ -1009,6 +1123,9 @@ def _status_lines(status: dict) -> list[list[str]]:
                     ("role", "holder", "run", "expires_at", "active")),
         object_lines("audit", {key: audit.get(key) for key in ("mode", "pending", "oldest_finished", "queued")}),
         object_lines("triage", status.get("triage") or {}),
+        *([table_lines("quotas", ({"name": name, **vals} for name, vals in sorted(status["quotas"].items())),
+                       ("name", "used", "limit", "remaining", "retry_after_s"))]
+          if isinstance(status.get("quotas"), dict) and status["quotas"] else []),
     ]
 
 
