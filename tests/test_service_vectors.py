@@ -696,3 +696,191 @@ def test_rank_matches_a_reference_scan_and_builds_the_matrix_once(tmp_path, embe
     ranked = results[0]
     assert sorted(ranked) == sorted(reference)
     assert all(round(best[a], 5) >= round(best[b], 5) for a, b in zip(ranked, ranked[1:], strict=False))
+
+
+def test_fuse_decrowds_dated_series_siblings_on_non_dated_queries() -> None:
+    """2026-12-12: on non-dated queries, 2nd+ siblings of the same dated series yield to distinct
+    high-relevance concepts instead of filling Top-3, without colliding distinct HTTP status slugs."""
+    s1 = "references/web-ads-daily-spend-handoff-report-day-2026-12-07-waio-6952.md"
+    s2 = "references/web-ads-daily-spend-handoff-report-day-2026-12-08-waio-7144.md"
+    s3 = "references/web-ads-daily-spend-handoff-report-day-2026-12-09-waio-7308.md"
+    contract = "decisions/web-financial-reporting-spend-reconciliation-gate-waio-5655-2026-12-01.md"
+    native = "references/web-ads-spend-reconciliation-2026-11-native-utc-waio-5655.md"
+
+    lexical = [s1, s2, s3, native, contract]
+    vector = [native, s1, s3, s2, contract]
+    mults = {s1: 1.05, s2: 1.05, s3: 1.05, native: 1.05, contract: 1.05}
+
+    ranked = V.fuse(lexical, set(), vector, "现金流日报 Web 投放 daily_spend 对账", multipliers=mults)
+    assert ranked[0] == s1
+    assert native in ranked[:3] and contract in ranked[:3]
+    assert ranked.index(contract) < ranked.index(s2) and ranked.index(contract) < ranked.index(s3)
+
+    # Distinct pre-date HTTP status codes (session-404 vs session-500) must NOT be grouped as one series.
+    e404 = "risks/auth-session-404-2026-12-01.md"
+    e500 = "risks/auth-session-500-2026-12-02.md"
+    other = "decisions/auth-overview.md"
+    assert V.dated_series_info(e404)[0] != V.dated_series_info(e500)[0]
+    err_ranked = V.fuse([e404, e500, other], set(), [e404, e500, other], "auth session error")
+    assert err_ranked[:2] == [e404, e500]
+
+    # Pre-date 4-digit ticket, -to- range, -HHMM, and -cohort still group properly.
+    assert V.dated_series_info("metrics/sem-reading-2026-11-25-cohort.md")[0] == (
+        V.dated_series_info("metrics/sem-reading-2026-12-03-cohort.md")[0]
+    )
+    assert V.dated_series_info("references/sync-2026-12-08.md")[0] == (
+        V.dated_series_info("references/sync-2026-12-10-2207.md")[0]
+    )
+    assert V.dated_series_info("metrics/handoff-waio-6364-2026-12-01-to-04.md")[0] == (
+        V.dated_series_info("metrics/handoff-waio-7025-2026-12-04-to-10.md")[0]
+    )
+
+
+def test_fuse_preserves_order_for_explicit_date_and_requested_tickets() -> None:
+    """Explicit calendar dates bypass de-crowding; explicit ticket tokens exempt those specific
+    candidates while still damping unrequested siblings; non-date numbers do not trigger bypass."""
+    s1 = "references/daily-spend-2026-12-07-waio-6952.md"
+    s2 = "references/daily-spend-2026-12-08-waio-7144.md"
+    s3 = "references/daily-spend-2026-12-09-waio-7308.md"
+    other = "decisions/spend-contract.md"
+
+    for dated_q in (
+        "daily spend 2026-12-08",
+        "daily spend 2026/12/8",
+        "daily spend 2026.12.08",
+        "daily spend 2026-12",
+        "daily spend 20261208",
+        "daily spend 12-09",
+        "daily spend 12/09",
+        "2026年 daily spend",
+        "12月8日 daily spend",
+        "8月 daily spend",
+    ):
+        assert V.query_mentions_date(dated_q), dated_q
+        ranked = V.fuse([s1, s2, s3, other], set(), [s1, s2, s3, other], dated_q)
+        assert ranked[:3] == [s1, s2, s3], dated_q
+
+    for non_dated_q in (
+        "2-3 天 留存",
+        "1-2 周 续费",
+        "1/2 占比",
+        "3个月 周期",
+        "Whiteboard 4408 断连",
+        "Meta iOS-012 读数",
+    ):
+        assert not V.query_mentions_date(non_dated_q), non_dated_q
+
+    # Single requested ticket: requested stays #1, unrequested sibling damped behind other.
+    one_t = V.fuse([s2, s3, other, s1], set(), [s2, s3, other, s1], "WAIO-7144 daily spend")
+    assert one_t[:2] == [s2, other]
+
+    # Multi-ticket query: both requested tickets stay #1-#2, unrequested s3 damped behind other.
+    two_t = V.fuse([s2, s1, s3, other], set(), [s2, s1, s3, other], "daily spend WAIO-6952 WAIO-7144")
+    assert two_t[:3] == [s2, s1, other]
+
+
+def test_fuse_decrowd_respects_phrase_seed_inactive_non_consumption_and_lifecycle_floor() -> None:
+    s1 = "references/daily-report-2026-12-07.md"
+    s2 = "references/daily-report-2026-12-08.md"
+    s3 = "references/daily-report-2026-12-09.md"
+    s4 = "references/daily-report-2026-12-10.md"
+    s5 = "references/daily-report-2026-12-11.md"
+    other = "decisions/report-policy.md"
+
+    # Active phrase hit in first seeds series count so s2 in rest yields to other.
+    seeded = V.fuse([s1, s2, other], {s1}, [s1, s2, other], "daily report")
+    assert seeded == [s1, other, s2]
+
+    # Inactive sibling preceding an active sibling must never consume slot 0 from the active sibling.
+    # Here s1 (draft, 0.65) is rank 1 in both lists (0.0213), while s2 and other are lexical-only
+    # (0.0164 vs 0.0161): s1 precedes s2 in rest, yet s2 must stay unpenalized ahead of other.
+    inactive_first = V.fuse(
+        [s1, s2, other],
+        set(),
+        [s1],
+        "中文查询",
+        multipliers={s1: 0.65, s2: 1.00, other: 1.00},
+    )
+    assert inactive_first == [s1, s2, other]
+    assert V.series_crowd_penalties([s1, s2], "中文查询", inactive_paths={s1}) == {}
+
+    # Even the 5th active sibling (floored at SERIES_CROWD_FLOOR > RRF_INACTIVE_CAP) stays strictly
+    # above an equally-relevant draft/stale/deprecated page.
+    for inactive_path, mult in (("draft.md", 0.65), ("stale.md", 0.60), ("dep.md", 0.20)):
+        paths = [s1, s2, s3, s4, s5, inactive_path]
+        ranked = V.fuse(
+            paths,
+            set(),
+            paths,
+            "daily report",
+            multipliers={s1: 0.75, s2: 0.75, s3: 0.75, s4: 0.75, s5: 0.75, inactive_path: mult},
+        )
+        assert ranked.index(s5) < ranked.index(inactive_path)
+
+
+def test_dated_series_info_rejects_invalid_calendar_dates() -> None:
+    assert V.dated_series_info("references/daily-2026-02-31.md") is None
+    assert V.dated_series_info("references/daily-2026-11-31.md") is None
+    assert V.dated_series_info("references/daily-2026-11-28-to-31.md") is None
+    assert V.dated_series_info("references/daily-2027-03-05-to-02-29.md") is None
+    assert V.dated_series_info("references/daily-2026-11-20-to-10-18.md") is None
+    assert V.dated_series_info("metrics/-waio-1234-2026-12-01-cohort.md") is None
+    # Same-year -to-MM-DD spans >120d stay valid (120d cap applies only to cross-year rollover).
+    assert V.dated_series_info("references/ytd-report-2026-01-01-to-06-30.md") == (("references", "ytd-report"), ())
+    assert V.dated_series_info("references/daily-2026-12-28-to-01-03.md") == (("references", "daily"), ())
+    assert V.dated_series_info("references/daily-2027-11-01-to-02-29.md") == (("references", "daily"), ())
+    assert V.dated_series_info("references/evergreen-policy.md") is None
+    assert V.series_crowd_penalties(["references/daily-2026-12-07.md", "references/daily-2026-12-08.md"], "") == {}
+
+
+def test_hybrid_search_passes_undecrowded_lexical_input_to_fuse_once(tmp_path, embedder, monkeypatch) -> None:
+    """Hybrid search must not double-damp dated series: lexical_paths enters fuse() un-crowded and
+    fuse() applies dated-series de-crowding once."""
+    root = _bundle(tmp_path / "kb")
+    pricing_v2 = root / "experiments" / "pricing-v2.md"
+    pricing_v2.write_text(
+        pricing_v2.read_text(encoding="utf-8")
+        .replace("title: 本地化定价 V2", "title: Regional pricing guide and needle policy")
+        .replace("五国本地化定价实验。", "Regional policy overview.")
+        .replace("tags: [test]", "tags: [pricing, needle]")
+        .replace("定价 实验 needle。", "pricing overview needle."),
+        encoding="utf-8",
+    )
+    for day in ("07", "08", "09"):
+        p = root / "references" / f"daily-pricing-handoff-2026-12-{day}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            f"---\ntype: Reference\ntitle: Daily pricing guide and needle 2026-12-{day}\n"
+            "description: Pricing and needle handoff snapshot.\ntags: [pricing, needle]\nstatus: stable\n"
+            "generated: {by: process:test, at: 2026-12-10T00:00:00Z}\nstale_after: 2099-01-01\n"
+            f"sources: [{{id: s-{day}, resource: /sources/{day}.md.source}}]\n---\n\n"
+            "# Summary\n\n" + "pricing handoff needle " * 6 + ".\n",
+            encoding="utf-8",
+        )
+    _ready(root)
+    captured_lexical: list[list[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical_paths, phrase, vector, query, multipliers=None):
+        captured_lexical.append(list(lexical_paths))
+        return real_fuse(lexical_paths, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+    rows, _total, retrieval = B.hybrid_search_page(root, "pricing needle", 10)
+    assert retrieval["mode"] == "hybrid"
+    assert captured_lexical
+    # All three daily handoffs sit ahead of experiments/pricing-v2.md in raw hybrid lexical input
+    # (no pre-fuse lexical crowding), while fused output puts experiments/pricing-v2.md in Top-2.
+    lex_in = captured_lexical[0]
+    assert lex_in.index("experiments/pricing-v2.md") == 3
+    assert [r["path"] for r in rows[:2]].count("experiments/pricing-v2.md") == 1
+
+    # Lexical fallback path inside hybrid_search_page (when embedder returns no vectors) must
+    # apply dated-series de-crowding with exact (path, score) parity against _lexical_search_page.
+    store = V._stores[root]
+    monkeypatch.setattr(store, "rank", lambda _index, _query: ([], "query embedding paused"))
+    fb_rows, fb_total, fb_retrieval = B.hybrid_search_page(root, "pricing needle", 10)
+    lex_rows, lex_total = B._lexical_search_page(root, "pricing needle", 10)
+    assert fb_retrieval["mode"] == "lexical" and fb_total == lex_total
+    assert [r["path"] for r in fb_rows[:2]].count("experiments/pricing-v2.md") == 1
+    assert [(r["path"], r["score"]) for r in fb_rows] == [(r["path"], r["score"]) for r in lex_rows]
