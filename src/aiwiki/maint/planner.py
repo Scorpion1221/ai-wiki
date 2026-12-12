@@ -32,7 +32,7 @@ PRIORITY = {
     "hygiene": 30,
     # A concept the auditor judged unverified in its current version (service.attention). Owner,
     # 2026-11-01: new knowledge first; fixing what the bundle already says waits behind every new
-    # increment, and ageing (5 a day) still serves it within about three days.
+    # increment, and service.maint_state.AGING_PER_DAY ages it so it does not starve.
     "attention": 25,
     "refresh": 20,  # refresh, and a concept whose freshness elapsed (service.attention)
 }

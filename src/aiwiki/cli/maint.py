@@ -162,10 +162,28 @@ def _move(bundle: str, run: str | None, name: str, record: dict | None, value: d
     return _call("PUT", f"/maint/cursors/{name}", bundle=bundle, run=run, body={"value": value}, headers=condition)[1]
 
 
+def _held_all(bundle: str, run: str) -> list[str]:
+    """Every item ``run`` currently has in progress on the writer."""
+    rows = _call("GET", "/maint/items", bundle=bundle, params={"status": "in_progress", "limit": LIST_LIMIT})[1]
+    return [row["id"] for row in rows.get("items") or [] if row.get("current_run") == run]
+
+
 def _held(bundle: str, run: str) -> str | None:
     """The item ``run`` has in progress on the writer, if any."""
-    rows = _call("GET", "/maint/items", bundle=bundle, params={"status": "in_progress", "limit": LIST_LIMIT})[1]
-    return next((row["id"] for row in rows.get("items") or [] if row.get("current_run") == run), None)
+    ids = _held_all(bundle, run)
+    return ids[0] if ids else None
+
+
+def _reconcile_open(existing: list[str] | None, held: list[str]) -> list[str]:
+    """Keep existing batch ordering for items still held on the writer, plus any other held items."""
+    held_set = set(held)
+    ordered = [item_id for item_id in (existing or ()) if item_id in held_set]
+    seen = set(ordered)
+    for item_id in held:
+        if item_id not in seen:
+            ordered.append(item_id)
+            seen.add(item_id)
+    return ordered
 
 
 def _enqueue(bundle: str, run: str | None, items: list[dict]) -> dict:
@@ -292,21 +310,28 @@ def _dep_remaining(state: dict) -> int | None:
 
 
 def _validate_duplicate_target(root: Path, reason: str) -> None:
-    """Verify ``duplicate_of:<path>`` points to an existing, non-deprecated file inside ``root``."""
-    from pathlib import PurePosixPath
-
+    """Verify ``duplicate_of:<path>`` points to an existing, non-deprecated concept inside ``root``."""
     from aiwiki.cli import workspace
     from aiwiki.engine.document import OKFDocumentError, parse_document
+    from aiwiki.runtime import changeset
 
     if not (root / workspace.META / "workspace.json").is_file():
         return
     target = reason[len("duplicate_of:"):].strip()
     parts = PurePosixPath(target).parts if target else ()
-    if not target or target.startswith("/") or ".." in parts or parts[0] == workspace.META:
+    if not target or not parts or target.startswith("/") or ".." in parts or parts[0] == workspace.META:
         raise MaintError(f"duplicate_of target {target!r} must be a concept path inside the workspace", USAGE)
+    path_err = changeset._path_error(target)
+    if path_err is not None:
+        raise MaintError(f"duplicate_of target {target!r} is not a valid concept path: {path_err['message']}", USAGE)
     ws_root = root.resolve()
     candidate = (ws_root / target).resolve()
-    if not candidate.is_relative_to(ws_root) or candidate == ws_root or not candidate.is_file():
+    if not candidate.is_relative_to(ws_root) or candidate == ws_root:
+        raise MaintError(f"duplicate_of target {target!r} must be a concept path inside the workspace", USAGE)
+    resolved_parts = candidate.relative_to(ws_root).parts
+    if not resolved_parts or resolved_parts[0] == workspace.META:
+        raise MaintError(f"duplicate_of target {target!r} must be a concept path inside the workspace", USAGE)
+    if not candidate.is_file():
         raise MaintError(f"duplicate_of target {target!r} does not exist in workspace; verify the concept path or "
                          "curate instead", USAGE)
     try:
@@ -320,6 +345,8 @@ def _validate_duplicate_target(root: Path, reason: str) -> None:
 
 def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
     """Note what ``propose`` sent during a current run, for its report; outside a run, nothing."""
+    from aiwiki.cli import workspace
+
     current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == request.get("run")), None)
     if current is None:
         return
@@ -337,8 +364,14 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
     if state is None:
         return
     dirty = False
-    if code == OK:
-        closed = set(request.get("work_items") or [])
+    committed = code == OK or (code == workspace.CONFLICT and result.get("status") == "done")
+    if committed:
+        if isinstance(result.get("closed_items"), list):
+            closed = set(result["closed_items"])
+        elif request.get("close_items", True) is False:
+            closed = set()
+        else:
+            closed = set(request.get("work_items") or [])
         if closed and isinstance(state.get("open_items"), list):
             remaining_open = [item_id for item_id in state["open_items"] if item_id not in closed]
             if remaining_open != state["open_items"]:
@@ -347,10 +380,17 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
         dep_count = sum(1 for entry in request.get("files") or []
                         if isinstance(entry, dict) and entry.get("op") == "deprecate")
         dep = (state.get("quotas") or {}).get("deprecations_per_day") if isinstance(state.get("quotas"), dict) else None
-        if dep_count and isinstance(dep, dict) and isinstance(dep.get("limit"), int):
+        if dep_count and not result.get("deduplicated") and isinstance(dep, dict) and isinstance(dep.get("limit"), int):
             dep["used"] = int(dep.get("used") or 0) + dep_count
             dep["remaining"] = max(0, dep["limit"] - dep["used"])
             dirty = True
+    elif code == workspace.TRANSIENT:
+        parked = set(request.get("work_items") or [])
+        if parked and isinstance(state.get("open_items"), list):
+            remaining_open = [item_id for item_id in state["open_items"] if item_id not in parked]
+            if remaining_open != state["open_items"]:
+                state["open_items"] = remaining_open
+                dirty = True
     elif result.get("quota_scope") == "deprecations_per_day":
         dep = (state.get("quotas") or {}).get("deprecations_per_day") if isinstance(state.get("quotas"), dict) else None
         if isinstance(dep, dict):
@@ -683,7 +723,8 @@ def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[st
     flags = " ".join(f"--item {i}" for i in items)
     cmds = [f"ai-wiki validate --dir {ws} {flags}", f"ai-wiki propose --dir {ws} {flags}{tail}",
             f"ai-wiki maint skip {item_id} --reason <reason>{tail}"]
-    if ready and len(items) < 4:
+    has_budget = len(state.get("taken") or ()) < state.get("max_items", 0) and _iso(_now()) < state.get("deadline", "")
+    if ready and len(items) < 4 and has_budget:
         cmds.append(f"ai-wiki maint next --batch{tail} --json")
     return cmds
 
@@ -694,11 +735,30 @@ def _triage_hints(item: dict, files_total: int) -> list[str]:
     kind = origin.get("kind")
     hints: list[str] = []
     if kind == "repo" and files_total >= 3:
-        hints.append(f"Multi-file repo batch ({files_total} files): inspect all frozen files before duplicate_of.")
+        hints.append(f"Multi-file repo ({files_total} files): check every frozen file before duplicate_of.")
     if kind == "issue" and origin.get("after"):
-        hints.append("Incremental issue update: do not mark duplicate_of merely because this WAIO ID is cited; "
-                     "check new boundaries/rulings/QA limits (dated sibling if target nears 20k chars/12 sources).")
+        hints.append("Issue item: citing this WAIO ID != duplicate_of; check new boundaries/rulings/QA limits.")
     return hints
+
+
+def _fit_brief(brief: dict) -> dict:
+    """Keep the next_item() payload <= BRIEF_BYTES without starving files behind hints or long prose."""
+    def size() -> int:
+        return len(json.dumps(brief, ensure_ascii=False).encode("utf-8"))
+
+    if size() > BRIEF_BYTES and len(brief.get("brief", "")) > 120:
+        brief["brief"] = brief["brief"][:120]
+    if size() > BRIEF_BYTES and "triage_hints" in brief:
+        brief.pop("triage_hints", None)
+    while size() > BRIEF_BYTES and len(brief.get("files") or []) > 1:
+        brief["files"].pop()  # the rest are in evidence_dir
+    if size() > BRIEF_BYTES and len(brief.get("brief", "")) > 40:
+        brief["brief"] = brief["brief"][:40]
+    if size() > BRIEF_BYTES and "deprecation_hint" in brief:
+        brief.pop("deprecation_hint", None)
+    while size() > BRIEF_BYTES and brief.get("files"):
+        brief["files"].pop()
+    return brief
 
 
 def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tuple[int, dict]:
@@ -725,8 +785,16 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         if stop:
             state["stopped"] = stop
             _save_run(state_dir, state)
+            open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
+                          if batch else [])
+            end_cmd = "ai-wiki maint end --run " + state["run"]
+            if open_batch:
+                propose_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[1]
+                return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
+                                "deadline": state["deadline"], "open_items": open_batch, "propose_first": True,
+                                "next": propose_cmd, "then": end_cmd, **({"closed": closed} if closed else {})}
             return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
-                            "deadline": state["deadline"], "next": "ai-wiki maint end --run " + state["run"],
+                            "deadline": state["deadline"], "next": end_cmd,
                             **({"closed": closed} if closed else {})}
         answer = _call("POST", "/maint/items/next", bundle=state["bundle"], run=state["run"],
                        params={"more": "true"} if batch else None)[1]
@@ -734,7 +802,14 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         if not item:
             state["stopped"] = "queue_empty"
             _save_run(state_dir, state)
-            return EMPTY, {"stopped": "queue_empty", "ready": 0, "next": "ai-wiki maint end --run " + state["run"],
+            open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
+                          if batch else [])
+            end_cmd = "ai-wiki maint end --run " + state["run"]
+            if open_batch:
+                propose_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[1]
+                return EMPTY, {"stopped": "queue_empty", "ready": 0, "open_items": open_batch, "propose_first": True,
+                               "next": propose_cmd, "then": end_cmd, **({"closed": closed} if closed else {})}
+            return EMPTY, {"stopped": "queue_empty", "ready": 0, "next": end_cmd,
                            **({"closed": closed} if closed else {})}
         if item["id"] not in state["taken"]:
             state["taken"].append(item["id"])
@@ -751,6 +826,10 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         open_items = list(state.get("open_items") or [])
         if item["id"] not in open_items:
             open_items.append(item["id"])
+    elif answer.get("resumed"):
+        open_items = _reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
+        if item["id"] not in open_items:
+            open_items.insert(0, item["id"])
     else:
         open_items = [item["id"]]
     if state.get("open_items") != open_items:
@@ -769,18 +848,15 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
                                                  "deadline": state["deadline"]},
         "batch": {"open": open_items, "size": len(open_items)},
         **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
-        **({"deprecation_hint": ("deprecations_per_day quota is 0: omit --deprecate/--retire "
-                                 "(curate normally; park only deprecation-only items with --class capacity "
-                                 "and keep running).")} if dep_rem == 0 else {}),
+        **({"deprecation_hint": ("deprecations_per_day=0: omit --deprecate/--retire "
+                                 "(park deprecation-only items as capacity; keep running).")} if dep_rem == 0 else {}),
         **({"triage_hints": hints} if hints else {}),
         "evidence_dir": str(root / workspace.META / "items" / item["id"]), "files_total": len(files),
         "files": [{"name": file.name.split("/", 1)[1], "bytes": len(file.data)} for file in files],
         "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=answer.get("ready")),
         **({"closed": closed} if closed else {}),
     }
-    while len(json.dumps(brief, ensure_ascii=False).encode()) > BRIEF_BYTES and brief["files"]:
-        brief["files"].pop()  # the rest are in evidence_dir
-    return OK, brief
+    return OK, _fit_brief(brief)
 
 
 def _read_link(state: dict, item: dict) -> dict | None:
@@ -855,15 +931,15 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
         if not _resolved(item, state["run"], body):
             raise
     resolution = item.get("resolution") or {}
-    still_held = _held(state["bundle"], state["run"])
-    open_items = [i for i in (state.get("open_items") or []) if i != item_id] if still_held else []
+    held = _held_all(state["bundle"], state["run"])
+    open_items = _reconcile_open(state.get("open_items"), held) if held else []
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
         _save_run(state_dir, state)
     else:
         _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
-    reverted = [] if still_held else _reset(state)
+    reverted = [] if held else _reset(state)
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
                 "next": "ai-wiki maint next --json"}

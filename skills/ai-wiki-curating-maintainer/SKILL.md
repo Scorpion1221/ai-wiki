@@ -72,7 +72,7 @@ Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 
 - Exit `0`: a brief of at most 2 KB (`item`, `topic_key`, `origin`, `brief`, `attempts`,
   `evidence_dir`, `files`, `commands`). `resumed: true`: an earlier attempt of this run claimed
   it, start it again. `closed` (any exit): member links it could not read, closed; nothing to do.
-- Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): go to §5.
+- Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): propose any open batch first, then go to §5.
 - Exit `12`: the workspace holds edits. With an `item`, finish it (§3.4) or park it; without
   one, rerun the §2 `begin` command, which resets the workspace.
 - **Batch.** The writer's cost per changeset is fixed (~50 s/commit), so default to batching 3 to
@@ -196,8 +196,9 @@ Follow okf-knowledge-curator in its remote maintainer mode. One item, one eviden
   keep identifiers, event names, prices, SQL, URLs and dates verbatim.
 - Every concept you write carries the curator's Signals (aliases, `stale_after`, a dated
   description); one the evidence retires or supersedes — including an earlier intermediate readout
-  or launch/pre-archive page superseded by a newer readout or archive/rollout decision — is
-  deprecated with `--deprecate` (§3.4), never left `stable`.
+  or launch/pre-archive page superseded by a newer readout or archive/rollout decision (except
+  rolling/daily readout snapshots retired nightly by `ai-wiki-retire`, or when `deprecations_remaining`
+  is `0`) — is deprecated with `--deprecate` (§3.4), never left `stable`.
 - Before `validate`, reread each changed sentence, title and description for the auditor's top four
   refusals: (1) a report or bounded check stated as fact: the sentence itself says who reported it,
   a footnote is not enough, and a title or description never states a reported claim as bare fact,

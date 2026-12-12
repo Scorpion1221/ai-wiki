@@ -1020,8 +1020,8 @@ def run(a, bundle: str | None) -> int:
 
         maint.record(Path(a.state_dir).expanduser().resolve(), request, code, result)  # for the run's report
     _print(result, a.json, name="changeset", fields=(
-        "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "error", "detail",
-        "park", "workspace"))
+        "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
+        "run_should_continue", "hint", "error", "detail", "park", "workspace"))
     return code
 
 
