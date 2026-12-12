@@ -772,3 +772,45 @@ def test_created_bundle_first_ingest_has_clean_git_preflight(tmp_path: Path) -> 
     # The first job JSON and inbox source are operational, not knowledge changes;
     # curate.run's real Git-mode clean-tree gate therefore accepts this bundle.
     assert curate._working_files(root) == []
+
+
+def test_lexical_search_decrowds_dated_series_without_affecting_explicit_date_queries(tmp_path: Path) -> None:
+    """2026-12-12: pure lexical search applies the same dated-series de-crowding as hybrid fusion
+    so multiple daily snapshots do not crowd out a distinct policy doc on generic topic queries,
+    while explicit-date queries keep unpenalized rankings."""
+    verified = "verified: {by: process:audit, at: 2026-12-10T00:00:00Z}\n"
+    for slug in (
+        "web-ads-daily-spend-handoff-2026-12-07-waio-6952",
+        "web-ads-daily-spend-handoff-2026-12-08-waio-7144",
+        "web-ads-daily-spend-handoff-2026-12-09-waio-7308",
+    ):
+        _concept(tmp_path, slug, verified=verified, mentions=12)
+        p = tmp_path / "topics" / f"{slug}.md"
+        p.write_text(
+            p.read_text(encoding="utf-8")
+            .replace(f"title: {slug}", f"title: Cashflow daily spend handoff {slug[-10:]}")
+            .replace("needle", "cashflow spend reconciliation handoff report"),
+            encoding="utf-8",
+        )
+    _concept(tmp_path, "web-spend-reconciliation-gate-2026-12-01", verified=verified, mentions=2)
+    policy = tmp_path / "topics" / "web-spend-reconciliation-gate-2026-12-01.md"
+    policy.write_text(
+        policy.read_text(encoding="utf-8")
+        .replace("title: web-spend-reconciliation-gate-2026-12-01", "title: Spend reconciliation gate")
+        .replace("needle", "cashflow spend reconciliation policy"),
+        encoding="utf-8",
+    )
+
+    generic = B.search(tmp_path, "cashflow spend reconciliation", top_k=None)
+    generic_paths = [r["path"] for r in generic]
+    assert "topics/web-spend-reconciliation-gate-2026-12-01.md" in generic_paths[:2]
+    assert all(a["score"] >= b["score"] for a, b in zip(generic, generic[1:], strict=False))
+
+    dated = B.search(tmp_path, "cashflow spend reconciliation 2026-12-08", top_k=None)
+    dated_paths = [r["path"] for r in dated]
+    assert dated_paths[0] == "topics/web-ads-daily-spend-handoff-2026-12-08-waio-7144.md"
+    assert dated_paths[:3] == [
+        "topics/web-ads-daily-spend-handoff-2026-12-08-waio-7144.md",
+        "topics/web-ads-daily-spend-handoff-2026-12-09-waio-7308.md",
+        "topics/web-ads-daily-spend-handoff-2026-12-07-waio-6952.md",
+    ]
