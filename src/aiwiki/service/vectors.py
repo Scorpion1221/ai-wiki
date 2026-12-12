@@ -466,10 +466,12 @@ def _valid_range_end(start: datetime.date, end_part: str | None) -> bool:
             except ValueError:
                 if end_part != "02-29":
                     return False
-                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+                rolled = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+                return (rolled - start).days <= 120
             if end < start:
-                end = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
-            return (end - start).days <= 120
+                rolled = datetime.date.fromisoformat(f"{start.year + 1:04d}-{end_part}")
+                return (rolled - start).days <= 120
+            return True
         if len(end_part) == 10:
             return datetime.date.fromisoformat(end_part) >= start
     except ValueError:
@@ -503,9 +505,9 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
     if pre_match:
         tickets.append(pre_match.group(1))
         prefix = prefix[: pre_match.start()]
-    base = prefix + (cohort or "")
-    if not base:
+    if not prefix:
         return None
+    base = prefix + (cohort or "")
     return (directory, base), tuple(tickets)
 
 

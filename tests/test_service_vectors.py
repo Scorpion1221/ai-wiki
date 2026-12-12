@@ -823,6 +823,10 @@ def test_dated_series_info_rejects_invalid_calendar_dates() -> None:
     assert V.dated_series_info("references/daily-2026-11-31.md") is None
     assert V.dated_series_info("references/daily-2026-11-28-to-31.md") is None
     assert V.dated_series_info("references/daily-2027-03-05-to-02-29.md") is None
+    assert V.dated_series_info("references/daily-2026-11-20-to-10-18.md") is None
+    assert V.dated_series_info("metrics/-waio-1234-2026-12-01-cohort.md") is None
+    # Same-year -to-MM-DD spans >120d stay valid (120d cap applies only to cross-year rollover).
+    assert V.dated_series_info("references/ytd-report-2026-01-01-to-06-30.md") == (("references", "ytd-report"), ())
     assert V.dated_series_info("references/daily-2026-12-28-to-01-03.md") == (("references", "daily"), ())
     assert V.dated_series_info("references/daily-2027-11-01-to-02-29.md") == (("references", "daily"), ())
     assert V.dated_series_info("references/evergreen-policy.md") is None
@@ -870,3 +874,13 @@ def test_hybrid_search_passes_undecrowded_lexical_input_to_fuse_once(tmp_path, e
     lex_in = captured_lexical[0]
     assert lex_in.index("experiments/pricing-v2.md") == 3
     assert [r["path"] for r in rows[:2]].count("experiments/pricing-v2.md") == 1
+
+    # Lexical fallback path inside hybrid_search_page (when embedder returns no vectors) must
+    # apply dated-series de-crowding with exact (path, score) parity against _lexical_search_page.
+    store = V._stores[root]
+    monkeypatch.setattr(store, "rank", lambda _index, _query: ([], "query embedding paused"))
+    fb_rows, fb_total, fb_retrieval = B.hybrid_search_page(root, "pricing needle", 10)
+    lex_rows, lex_total = B._lexical_search_page(root, "pricing needle", 10)
+    assert fb_retrieval["mode"] == "lexical" and fb_total == lex_total
+    assert [r["path"] for r in fb_rows[:2]].count("experiments/pricing-v2.md") == 1
+    assert [(r["path"], r["score"]) for r in fb_rows] == [(r["path"], r["score"]) for r in lex_rows]
