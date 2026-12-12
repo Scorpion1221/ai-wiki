@@ -63,11 +63,13 @@ COUNTED = frozenset({"model_output", "context", "internal"})
 NOT_RETRYABLE = frozenset(cls for cls, (retryable, _after) in CLASSES.items() if not retryable)
 MAX_COUNTED = 3
 MAX_STARTED = 8
-# Raised from 5/day in 0.3.64 (see planner.py PRIORITY bands: refresh=20, attention=25, tooling=35,
-# delta=40, triage=45, doc=50, issue_signal=60, task_doc=70, memory=80, member=100). Day 0 keeps base
-# priority order verbatim; at 48h attention (49) and stale (44) overtake delta (40) and fresh member (100)
-# still always wins unconditionally.
-AGING_PER_DAY = 12
+# Raised from 5/day to 25/day in 0.3.64 (see planner.py PRIORITY bands: refresh=20, attention=25,
+# tooling=35, delta=40, triage=45, doc=50, issue_signal=60, task_doc=70, memory=80, member=100).
+# Day 0 keeps base priority order verbatim; Day 1 (24h) attention (50) and stale (45) still yield to
+# fresh issue_signal (60) and task_doc (70); by Day 2 (48h) attention (75) and stale (70) overtake
+# issue_signal (60) and beat/tie task_doc (70) 24h before the 72h watchdog alert, while fresh
+# member (100) still always wins unconditionally via _serve_order's priority < MEMBER_PRIORITY key.
+AGING_PER_DAY = 25
 MEMBER_PRIORITY = 100  # planner.PRIORITY["member"]: served before any aged backlog
 DEFAULT_PRIORITY = 40
 TERMINAL = frozenset({"curated", "skipped", "duplicate", "split", "needs_access", "needs_conversion",
