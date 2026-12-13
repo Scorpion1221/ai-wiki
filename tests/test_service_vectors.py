@@ -884,3 +884,85 @@ def test_hybrid_search_passes_undecrowded_lexical_input_to_fuse_once(tmp_path, e
     assert fb_retrieval["mode"] == "lexical" and fb_total == lex_total
     assert [r["path"] for r in fb_rows[:2]].count("experiments/pricing-v2.md") == 1
     assert [(r["path"], r["score"]) for r in fb_rows] == [(r["path"], r["score"]) for r in lex_rows]
+
+
+# --- identifier-aware fusion weights (2026-12-13, 0.3.66) -----------------------------------------
+
+
+def test_weights_distinguish_non_cjk_identifiers_from_english_prose() -> None:
+    """2026-12-13 (0.3.66): non-CJK exact identifiers/tickets/numeric IDs/single entities switch to
+    lexical-first (2.0, 1.0) so L#1 is never mathematically buried at #101+ by w_vec=3.0/160 > 1.0/61,
+    while CJK keeps (1.0, 1.0) and multi-word natural English prose keeps (1.0, 3.0)."""
+    # CJK & mixed stay balanced (1.0, 1.0).
+    for q in ("手机端 流量", "WAIO-1350 原因", "Humanizer DOCX 结构化保护 protectedBlocks"):
+        assert V.weights(q) == (1.0, 1.0), q
+
+    # Multi-word natural English prose keeps semantic-leading (1.0, 3.0).
+    for q in (
+        "mobile traffic share",
+        "english words",
+        "where are WAIO gateway call traces stored and how long are they kept",
+        "does the literature review demo page call the research API",
+        "what share of ai-detector page views come from mobile",
+        "how does iOS subscription renewal work",
+        "iPhone iPad mSPRT tCPA conversion lift",
+        "annual retention upgrade 3DS returns 500",
+        "daily spend 2026-12-08",
+        "EU bank payments NL BE",
+        "ZeroGPT Cross check",
+        "",
+        "   ",
+    ):
+        assert V.weights(q) == (1.0, 3.0), q
+
+    # Single-token non-CJK identifiers / entities / tickets / numeric IDs / CamelCase -> (2.0, 1.0).
+    for q in (
+        "WAIO-1350",
+        "7154260228",
+        "productWeb",
+        "Khanmigo",
+        "pauseCollection",
+        "memoryUsage",
+        "TopicQuiz",
+        "ACK_ASK_ANSWERED",
+        "ZeroGPT",
+        "ui-humanizer-en-chains__v1",
+    ):
+        assert V.weights(q) == (2.0, 1.0), q
+
+    # Multi-word non-CJK queries carrying an explicit identifier -> (2.0, 1.0).
+    for q in (
+        "WAIO-7057 all_protected_noop",
+        "ZeroGPT Cross check WAIO-5070",
+        "campaign 24118318762",
+        "Whiteboard 4408 reconnect",
+        "daily spend 20261208",
+        "server_event_tracking questionInitRequest",
+        "answer is empty gemini MAX_TOKENS",
+        "Humanizer minWords",
+        "Humanizer protectedBlockBoundaries reference section",
+    ):
+        assert V.weights(q) == (2.0, 1.0), q
+
+
+def test_fuse_never_buries_exact_identifier_l1_behind_100_vector_only_pages() -> None:
+    """Under (1.0, 3.0), V#100 (3.0/160=0.01875) strictly beat L#1 (1.0/61=0.01639), burying
+    rare non-CJK identifiers at #101+. With (2.0, 1.0), L#1 cleanly beats all 100 vector-only
+    pages even when V#1 has a higher active quality multiplier."""
+    target = "references/parent-ai-tutor-opportunity-assessment-waio-7090-2026-12-08.md"
+    vector_only = [f"risks/unrelated-{i:03d}.md" for i in range(100)]
+    mults = {target: 1.04, **{p: 1.155 for p in vector_only}}
+
+    for ident_q in ("Khanmigo", "7154260228", "productWeb", "WAIO-1350", "Humanizer minWords"):
+        ranked = V.fuse([target], set(), vector_only, ident_q, multipliers=mults)
+        assert ranked[0] == target, ident_q
+
+    # Multi-word English natural question still lets vector #1 lead when L#1 is absent from vector.
+    prose_ranked = V.fuse(
+        [target],
+        set(),
+        vector_only,
+        "where are gateway call traces stored",
+        multipliers=mults,
+    )
+    assert prose_ranked[0] == vector_only[0]
