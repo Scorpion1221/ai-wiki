@@ -526,3 +526,23 @@ def test_installed_maintainer_skill_covers_deprecation_429_batching_and_incremen
     assert "deprecations_remaining" in propose_section
     assert "deprecations_per_day" in propose_section and "exit `6`" in propose_section
     assert "do not end the run" in propose_section.lower() or "never end the run" in propose_section.lower()
+
+
+def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason(tmp_path: Path) -> None:
+    """2026-12-13 (0.3.65): 3/5 auditor runs on 2026-12-12 ended voluntarily with 79-116m left and 0 errors.
+    The auditor skill must forbid voluntary early exit, document exit 2 lease retention, and restrict
+    --early-reason strictly to unrecoverable service/runtime failures."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    loop_intro = _section(auditor, "## 3. The review loop", "\n### 3.1 Take")
+    assert "never stop" in loop_intro.lower() or "do not end" in loop_intro.lower()
+    assert "exit `10` or `11`" in loop_intro or "exits `10` or `11`" in loop_intro
+
+    end_section = _section(auditor, "## 4. End and report", "\n## 5. Blocked")
+    assert "exit `2`" in end_section.lower()
+    assert "lease" in end_section
+    assert "--early-reason" in end_section
+    assert "unrecoverable" in end_section.lower()
+    assert "never" in end_section.lower()

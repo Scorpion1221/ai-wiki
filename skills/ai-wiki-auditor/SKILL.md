@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.64 -->
+<!-- ai-wiki:version 0.3.65 -->
 
 # AI Wiki Auditor
 
@@ -75,7 +75,7 @@ shell cannot write `~/.ai-wiki`; no lease was taken), `lease` (`holder` shows wh
 
 ## 3. The review loop
 
-Read `$WS/SCHEMA.md` once. Then repeat. **Never emit a plain-text progress summary without a tool call while the review or triage loop is still running**: an assistant message with no tool call ends the Multica run immediately, skipping `review end` and leaving the lease held. Keep invoking tools until `review next` and `review triage next` stop and §4 `review end` + issue comment/status complete.
+Read `$WS/SCHEMA.md` once. Then repeat. **Never emit a plain-text progress summary without a tool call while the review or triage loop is still running**: an assistant message with no tool call ends the Multica run immediately, skipping `review end` and leaving the lease held. Never stop concepts or triage voluntarily before `review next` and `review triage next` exit `10` or `11` (or budget/deadline is spent); keep invoking tools until both loops finish and §4 `review end` + issue comment/status complete.
 
 ### 3.1 Take
 
@@ -234,6 +234,8 @@ It releases the lease and summarizes: `reviewed`, `verified` (verified outcomes 
 count under `corrected`), `corrected`, `unverified`, `downgraded` codes, `dropped`, `unsubmitted`
 (must be empty: submit first), `backlog_remaining`, `dry_run` (what the writer would have
 concluded for each dry-run) and `triage` (`upheld`, `missed`, `dropped`, `unfetched`, `unsubmitted`: empty).
+Exit `2` refuses premature end (keeping the lease) if verdicts remain unsubmitted or concepts/triage still have budget,
+time and reviewable backlog: follow its printed `next` command instead; pass `--early-reason "<why>"` only for an unrecoverable service/runtime error (never to end a healthy run early).
 Post a comment with those counts (in a shadow run, also the `dry_run` rows as a JSON code block)
 and at most 5 lines on notable findings, then set the issue done with `--no-start`:
 

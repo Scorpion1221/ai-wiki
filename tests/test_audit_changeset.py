@@ -2415,3 +2415,266 @@ def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Pa
     toon = capsys.readouterr().out
     assert "derived_concept" in toon and "Stable Feature" in toon
 
+
+# --- premature end guard (2026-12-13, 0.3.65) -----------------------------------------------------
+
+
+def test_review_end_refuses_premature_exit_keeps_lease_and_allows_early_reason(
+    gate, capsys, monkeypatch,
+) -> None:
+    """2026-12-12: 3/5 auditor runs ended early (42/3/20 of max 100) with 79-116m left and 0 errors.
+    `review end` must refuse with exit 2 and keep the lease/pointer/workspace when concepts remain,
+    while allowing explicit --early-reason (non-empty) and --as-human."""
+    from aiwiki.service import maint_state as M
+
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    # Seed a second concept in backlog so 1 remains after taking AIO_AB.
+    push(gate, METRIC, gate.read(METRIC).replace("# Summary", "# Summary\n\nUpdated boundary.", 1))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+    start = datetime(2026, 12, 12, 11, 40, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    code, begun = wiki(capsys, "review", "begin", "--run", RUN, "--max", 10, "--deadline", "150m",
+                       "--triage-reserve", "30m", "--state-dir", state)
+    assert code == 0 and begun["backlog"] >= 2, begun
+    code, taken = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, taken
+    assert wiki(capsys, "review", "verdict", taken["path"], "unverified", "--note", "needs source",
+                "--state-dir", state)[0] == 0
+
+    # Place a sentinel related-index.sqlite to prove refused end does not prune housekeeping files.
+    idx_file = review_cli._folder(state, RUN) / review_cli._RELATED_INDEX
+    idx_file.write_bytes(b"keep-me")
+    ptr = review_cli._pointer(state, "kb-a")
+    assert ptr.is_file()
+
+    # 1. Refused while concept verdict is still unsubmitted (pending > 0); lease & pointer remain intact.
+    code, refused_pending = wiki(capsys, "review", "end", "--run", RUN, "--state-dir", state)
+    assert code == 2 and refused_pending["detail"]["code"] == "unsubmitted_verdicts", refused_pending
+    assert "review submit" in refused_pending["detail"]["next"] and "review submit" in refused_pending["error"]
+    assert ptr.is_file() and idx_file.is_file()
+    assert M.active_lease(gate.writer, "auditor")["run"] == RUN
+
+    # Submit pending verdict; 1/10 taken, >=1 reviewable concept left, 115m before concept_deadline.
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    clock["now"] = start + timedelta(minutes=5)
+
+    # 2. Refused on premature end with structured detail & actionable next command; lease kept.
+    code, refused = wiki(capsys, "review", "end", "--run", RUN, "--state-dir", state)
+    assert code == 2, refused
+    detail = refused["detail"]
+    assert detail["code"] == "premature_end"
+    assert detail["next"] == "ai-wiki -b kb-a review next --json"
+    assert detail["concepts"]["done"] is False
+    assert detail["concepts"]["taken"] == 1 and detail["concepts"]["max"] == 10
+    assert detail["concepts"]["remaining_budget"] == 9
+    assert detail["concepts"]["remaining_minutes"] == 115
+    assert detail["concepts"]["reviewable_backlog"] >= 1
+    assert "review next --json" in refused["error"] and "--early-reason" in refused["error"]
+    assert ptr.is_file() and idx_file.is_file()
+    assert M.active_lease(gate.writer, "auditor")["run"] == RUN
+
+    # 3. Empty/whitespace-only --early-reason is also refused without releasing the lease.
+    code, blank = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "   ", "--state-dir", state)
+    assert code == 2 and "--early-reason must be non-empty" in blank["error"] and blank["detail"] is None, blank
+    assert ptr.is_file() and M.active_lease(gate.writer, "auditor")["run"] == RUN
+
+    # 4. Non-empty --early-reason releases lease, records early_reason in review.json and JSON/TOON output.
+    code, ended = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "writer 524 outage",
+                       "--state-dir", state)
+    assert code == 0 and ended["lease"]["released"] is True and ended["early_reason"] == "writer 524 outage", ended
+    assert not ptr.is_file() and not idx_file.is_file()
+    assert M.active_lease(gate.writer, "auditor") is None
+    saved = json.loads((review_cli._folder(state, RUN) / "review.json").read_text(encoding="utf-8"))
+    assert saved["early_reason"] == "writer 524 outage"
+    maint._print(ended, False, "end")
+    assert "writer 524 outage" in capsys.readouterr().out
+
+
+def test_review_next_persists_concepts_done_routes_to_triage_and_fast_path_releases_lease(
+    gate, capsys, monkeypatch,
+) -> None:
+    """`review next` persists concepts_done on exit 10/11, clears on exit 0, points non-human runs to
+    `review triage next --json` when pending is empty, allows ending on `taken == max` without a redundant
+    extra next call, and releases the lease before any backlog read on the locally-finished fast path."""
+    from aiwiki.service import maint_state as M
+
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    push(gate, METRIC, gate.read(METRIC).replace("# Summary", "# Summary\n\nUpdated boundary.", 1))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+
+    # Part A: taken == max without calling a redundant extra `review next` passes end().
+    assert wiki(capsys, "review", "begin", "--run", "AUD-MAX", "--max", 1, "--state-dir", state)[0] == 0
+    code, taken = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, taken
+    assert wiki(capsys, "review", "verdict", taken["path"], "verified", "--note", "ok", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    # Triage route is 404 (disabled); taken == max satisfies concepts locally; end() succeeds.
+    code, rep = wiki(capsys, "review", "end", "--run", "AUD-MAX", "--state-dir", state)
+    assert code == 0 and rep["lease"]["released"] is True and "early_reason" not in rep, rep
+
+    # Part B: next_concept exit 11 persists concepts_done and points to `review triage next --json` when pending empty.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-TRANS", "--max", 1, "--state-dir", state)[0] == 0
+    code, taken2 = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, taken2
+    assert wiki(capsys, "review", "verdict", taken2["path"], "verified", "--note", "ok", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    code, stopped = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 11 and stopped["stopped"] == "budget", stopped
+    assert stopped["next"] == "ai-wiki -b kb-a review triage next --json", stopped
+    saved = json.loads((review_cli._folder(state, "AUD-TRANS") / "review.json").read_text(encoding="utf-8"))
+    assert saved["concepts_done"] == "budget"
+    # Taking a new concept later (e.g. raised max + new concept) clears stale concepts_done.
+    push(gate, AI_STUDY, gate.read(AI_STUDY).replace("# Summary", "# Summary\n\nExtra line.", 1))
+    saved["max"] = 5
+    (review_cli._folder(state, "AUD-TRANS") / "review.json").write_text(json.dumps(saved), encoding="utf-8")
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 0
+    saved = json.loads((review_cli._folder(state, "AUD-TRANS") / "review.json").read_text(encoding="utf-8"))
+    assert "concepts_done" not in saved
+    saved["concepts_done"] = "budget"
+
+    # Part C: locally finished fast-path releases lease BEFORE _backlog() even if _backlog raises 524.
+    saved["triage_done"] = "backlog_empty"
+    (review_cli._folder(state, "AUD-TRANS") / "review.json").write_text(json.dumps(saved), encoding="utf-8")
+    events: list[str] = []
+    real_call = maint._call
+
+    def spy_call(method, route, **kwargs):
+        events.append(f"{method} {route}")
+        if route == "/audit/backlog":
+            raise maint.MaintError("GET /audit/backlog answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", spy_call)
+    code, ended = wiki(capsys, "review", "end", "--run", "AUD-TRANS", "--state-dir", state)
+    assert code == 0 and ended["lease"]["released"] is True and ended["backlog_remaining"] is None, ended
+    assert events[0] == "DELETE /maint/lease/auditor", events
+
+    # Part D: when NOT locally finished, a failing /audit/backlog fails closed (exit 2, lease kept).
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert wiki(capsys, "review", "begin", "--run", "AUD-FAIL", "--max", 5, "--state-dir", state)[0] == 0
+
+    def fail_backlog(method, route, **kwargs):
+        if route == "/audit/backlog":
+            raise maint.MaintError("GET /audit/backlog answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", fail_backlog)
+    code, err = wiki(capsys, "review", "end", "--run", "AUD-FAIL", "--state-dir", state)
+    assert code == 2 and "524" in err["error"] and "--early-reason" in err["error"], err
+    assert M.active_lease(gate.writer, "auditor")["run"] == "AUD-FAIL"
+    # Passing --early-reason releases lease cleanly even while /audit/backlog returns 524.
+    code, forced = wiki(capsys, "review", "end", "--run", "AUD-FAIL", "--early-reason", "524 on backlog",
+                        "--state-dir", state)
+    assert code == 0 and forced["lease"]["released"] is True and forced["early_reason"] == "524 on backlog", forced
+
+
+def test_review_end_allows_human_run_with_unfinished_backlog_and_pending(gate, capsys, monkeypatch) -> None:
+    """`--as-human` runs are exempt from the premature-end guard and route exit 10/11 straight to review end."""
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    gate.connect("owner")
+    state = gate.tmp / "owner-state"
+    assert wiki(capsys, "review", "begin", "--run", "HUM-1", "--as-human", "--max", 10, "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "next", "--path", METRIC, "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "verdict", METRIC, "verified", "--note", "spot check", "--state-dir", state)[0] == 0
+    # Even with unsubmitted verdict and unfinished backlog, --as-human can end cleanly,
+    # and hitting budget on --as-human routes directly to `review end` (not `review triage next`).
+    code, ended = wiki(capsys, "review", "end", "--run", "HUM-1", "--state-dir", state)
+    assert code == 0 and ended["lease"]["released"] is True and ended["unsubmitted"] == [METRIC], ended
+    assert wiki(capsys, "review", "begin", "--run", "HUM-2", "--as-human", "--max", 1, "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "next", "--path", METRIC, "--state-dir", state)[0] == 0
+    code, hstop = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 11 and hstop["next"] == "ai-wiki -b kb-a review end --run HUM-2", hstop
+    assert wiki(capsys, "review", "end", "--run", "HUM-2", "--state-dir", state)[0] == 0
+
+
+def test_review_end_guard_filters_cooldown_own_corrections_and_honors_concept_deadline_and_naive_ts(
+    gate, capsys, monkeypatch,
+) -> None:
+    """R1-1 & R1-3: `_check_end_guard` filters 12h-cooldown (`reviewable_at > now`) and own-run
+    (`corrected_run == run`) corrections when `concepts_done` is unset, honors `now >= concept_deadline`
+    before `deadline` without persisted `concepts_done`, and handles naive ISO timestamps without TypeError."""
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+
+    # 1. Produce an own-run correction in /audit/backlog (corrected_run=AUD-CORR, reviewable_at=+12h).
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CORR", "--max", 10, "--state-dir", state)[0] == 0
+    code, taken = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0 and taken["path"] == AIO_AB, taken
+    concept = Path(taken["concept"])
+    concept.write_text(narrowed(concept.read_text(encoding="utf-8")), encoding="utf-8")
+    assert wiki(capsys, "review", "verdict", AIO_AB, "corrected", "--note", "narrowed", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    # Clear taken & omit concepts_done so _check_end_guard must call _reviewable_concept_count() live.
+    rec_path = review_cli._folder(state, "AUD-CORR") / "review.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["taken"] = []
+    rec.pop("concepts_done", None)
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    code, rep_own = wiki(capsys, "review", "end", "--run", "AUD-CORR", "--state-dir", state)
+    assert code == 0 and rep_own["backlog_remaining"] == 1 and rep_own["lease"]["released"] is True, rep_own
+
+    # 2. Another run before reviewable_at (12h cooldown) with concepts_done unset -> filtered to 0 -> allowed.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-COOL", "--max", 10, "--state-dir", state)[0] == 0
+    code, rep_cool = wiki(capsys, "review", "end", "--run", "AUD-COOL", "--state-dir", state)
+    assert code == 0 and rep_cool["backlog_remaining"] == 1 and rep_cool["lease"]["released"] is True, rep_cool
+
+    # 3. Past 12h cooldown: another run MUST be refused, whereas the originating run (corrected_run == run) passes.
+    later(monkeypatch, 13, review_cli)
+    assert wiki(capsys, "review", "begin", "--run", "AUD-LATE", "--max", 10, "--state-dir", state)[0] == 0
+    code, ref_late = wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)
+    assert code == 2 and ref_late["detail"]["concepts"]["reviewable_backlog"] == 1, ref_late
+    # Naive ISO timestamp in corrupt/hand-edited review.json must not raise TypeError in _remaining_minutes.
+    late_path = review_cli._folder(state, "AUD-LATE") / "review.json"
+    late_rec = json.loads(late_path.read_text(encoding="utf-8"))
+    late_rec["concept_deadline"] = "2099-12-13T12:00:00"
+    late_rec["deadline"] = "2099-12-13"
+    late_path.write_text(json.dumps(late_rec), encoding="utf-8")
+    code, ref_naive = wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)
+    assert code == 2 and ref_naive["detail"]["code"] == "premature_end", ref_naive
+    assert ref_naive["detail"]["concepts"]["remaining_minutes"] is None
+    assert wiki(capsys, "review", "end", "--run", "AUD-LATE", "--early-reason", "cleanup", "--state-dir", state)[0] == 0
+
+    # Originating run AUD-CORR after 13h (reviewable_at <= now, but corrected_run == "AUD-CORR") still passes!
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CORR", "--max", 10, "--state-dir", state)[0] == 0
+    rec_path = review_cli._folder(state, "AUD-CORR") / "review.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["taken"] = []
+    rec.pop("concepts_done", None)
+    rec.pop("early_reason", None)
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    code, rep_same = wiki(capsys, "review", "end", "--run", "AUD-CORR", "--state-dir", state)
+    assert code == 0 and rep_same["backlog_remaining"] == 1, rep_same
+
+    # 4. concept_deadline reached (now >= concept_deadline, now < deadline) with concepts_done UNSET passes.
+    start = datetime(2026, 12, 13, 4, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CD", "--max", 10, "--deadline", "150m",
+                "--triage-reserve", "30m", "--state-dir", state)[0] == 0
+    clock["now"] = start + timedelta(minutes=125)  # past 120m concept_deadline, before 150m deadline
+    code, rep_cd = wiki(capsys, "review", "end", "--run", "AUD-CD", "--state-dir", state)
+    assert code == 0 and rep_cd["lease"]["released"] is True and rep_cd["backlog_remaining"] == 1, rep_cd
