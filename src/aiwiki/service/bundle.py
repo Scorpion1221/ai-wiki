@@ -757,6 +757,7 @@ def grep(root: Path, pattern: str, subdir: str | None = None, fixed: bool = Fals
 
 _LATIN_CJK_BOUNDARY = re.compile(rf"(?<=[a-z0-9])(?=[{_CJK}])|(?<=[{_CJK}])(?=[a-z0-9])")
 _LATIN_TERM_RE = re.compile(r"[a-z0-9]+")
+_LATIN_PHRASE_RE = re.compile(r"[a-z0-9]+(?: [a-z0-9]+)+")
 _CJK_BIGRAM_RE = re.compile(rf"[{_CJK}]{{2}}")
 _COMPOUND_ID_RE = re.compile(r"[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+")
 _CAMEL_BOUNDARY_RE = re.compile(r"[a-z][A-Z]|[A-Z0-9][A-Z][a-z]")
@@ -804,15 +805,17 @@ def _subphrases(q: str, full_phrase: str) -> tuple[str, ...]:
 
 
 def _term_count(text: str, term: str) -> int:
-    """Count Latin terms on word boundaries; CJK bigrams remain substring matches."""
-    if _LATIN_TERM_RE.fullmatch(term):
+    """Count Latin terms and space-separated Latin phrases on word boundaries; CJK bigrams remain substring matches."""
+    if _LATIN_TERM_RE.fullmatch(term) or _LATIN_PHRASE_RE.fullmatch(term):
         padded = f" {text} "
         needle = f" {term} "
         if needle not in padded:
             return 0
         if f" {term} {term} " not in padded:
             return padded.count(needle)
-        return text.split().count(term)
+        if " " not in term:
+            return text.split().count(term)
+        return len(re.findall(rf"(?<= ){re.escape(term)}(?= )", padded))
     return text.count(term)
 
 
@@ -855,7 +858,13 @@ def _camel_fields(rel: str, fm: dict, body: str) -> tuple[str, ...]:
     )
 
 
-def _snippet(body: str, phrase: str, terms: tuple[str, ...], width: int = 160) -> str:
+def _snippet(
+    body: str,
+    phrase: str,
+    terms: tuple[str, ...],
+    width: int = 160,
+    camel_fallback: bool = False,
+) -> str:
     """Best-matching body line — lets the caller judge relevance without a cat."""
     best, best_rank = "", (-1, -1, -1)
     for line in body.splitlines():
@@ -863,16 +872,18 @@ def _snippet(body: str, phrase: str, terms: tuple[str, ...], width: int = 160) -
         if not stripped:
             continue
         low = _normalize_search_text(stripped)
-        camel = _camel_field_text(stripped) if _CAMEL_BOUNDARY_RE.search(stripped) else ""
-        counts = [
-            _term_count(low, term)
-            + (
-                camel.count(f" {term} ")
-                if camel and (" " in term or _LATIN_TERM_RE.fullmatch(term))
-                else 0
+        if camel_fallback:
+            camel = (
+                ""
+                if stripped.isascii() and not _CAMEL_BOUNDARY_RE.search(stripped)
+                else _camel_field_text(stripped)
             )
-            for term in terms
-        ]
+            counts = [
+                _term_count(low, term) + (_term_count(camel, term) if camel else 0)
+                for term in terms
+            ]
+        else:
+            counts = [_term_count(low, term) for term in terms]
         matched = sum(1 for count in counts if count)
         hits = sum(counts)
         rank = (1 if len(terms) > 1 and phrase and phrase in low else 0, matched, hits)
@@ -1196,10 +1207,14 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
     lexical_paths = [entry[4][0] for entry in ranked]
     by_path = {entry[4][0]: entry for entry in ranked}
     phrase = {entry[4][0] for entry in ranked if entry[0]}
-    top_non_phrase = max((entry[1] for entry in ranked if not entry[0]), default=0.0)
-    if top_non_phrase > 0.0:
-        score_floor = top_non_phrase * _RRF_LEX_SCORE_FLOOR
-        rrf_lexical = [entry[4][0] for entry in ranked if entry[0] or entry[1] >= score_floor]
+    # Anchor the lexical RRF tail-noise floor to the top raw non-phrase BM25+subphrase score
+    # across ALL candidates (including active_phrase and deprecated matches) so phrase_score
+    # never inflates the floor on prose queries while identity-field exact ticket matches still
+    # filter ubiquitous-prefix tail noise (e.g. waio-only hits on WAIO-7057).
+    top_base = max((entry[5] for entry in ranked), default=0.0)
+    if top_base > 0.0:
+        score_floor = top_base * _RRF_LEX_SCORE_FLOOR
+        rrf_lexical = [entry[4][0] for entry in ranked if entry[0] or entry[5] >= score_floor]
     else:
         rrf_lexical = lexical_paths
     records = {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
@@ -1460,6 +1475,7 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
         if use_idf_cov and total_idf > 0.0:
             base_lex *= 0.75 + 0.25 * (matched_idf[doc] / total_idf)
         meta = metas[doc]
+        non_phrase_score = round(base_lex + sub_score, 4)
         raw_score = base_lex + phrase_score + sub_score
         knowledge_rank = ranks[doc]
         # Hard exact-phrase pinning applies only to identity fields (path, title, aliases) so
@@ -1474,7 +1490,7 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
             "terms": mterms,
         }
         scored.append((active_phrase, raw_score, mults[doc], knowledge_rank, meta["generated_at"],
-                       (rel, fm, body, match, meta)))
+                       (rel, fm, body, match, meta), non_phrase_score))
     return scored
 
 
@@ -1486,7 +1502,7 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, que
     de-crowding so multiple snapshots of one series do not crowd out distinct concepts."""
     ranked = []
     inactive: set[str] = set()
-    for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload in scored:
+    for active_phrase, raw_score, mult, knowledge_rank, generated_at, payload, non_phrase_score in scored:
         if mult <= _vectors.RRF_INACTIVE_CAP:
             eff = mult
             inactive.add(payload[0])
@@ -1494,7 +1510,8 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, que
             eff = 1.0 + _LEXICAL_ACTIVE_DAMP * (mult - 1.0)
         else:
             eff = 1.0
-        ranked.append((active_phrase, round(raw_score * eff, 4), knowledge_rank, generated_at, payload))
+        ranked.append((active_phrase, round(raw_score * eff, 4), knowledge_rank, generated_at, payload,
+                       non_phrase_score))
     # Active identity-field exact-phrase hits secure recall first; lifecycle-weighted score ranks everything else.
     ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
     if apply_active_quality and query and len(ranked) > 1:
@@ -1505,10 +1522,10 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, que
         )
         if penalties:
             ranked = [
-                (ap, round(sc * penalties[pl[0]], 4), kr, ga, pl)
+                (ap, round(sc * penalties[pl[0]], 4), kr, ga, pl, nps)
                 if (not ap and pl[0] in penalties)
-                else (ap, sc, kr, ga, pl)
-                for ap, sc, kr, ga, pl in ranked
+                else (ap, sc, kr, ga, pl, nps)
+                for ap, sc, kr, ga, pl, nps in ranked
             ]
             ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
     return ranked
@@ -1516,22 +1533,33 @@ def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, que
 
 def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
     """Every concept matching a query term, best first, as ``(phrase, score, rank, generated,
-    (rel, fm, body, match, meta))`` without snippets: building a row's snippet is the costly part,
-    so only the rows a caller returns get one (``_lexical_rows``)."""
+    (rel, fm, body, match, meta), non_phrase_score)`` without snippets: building a row's snippet
+    is the costly part, so only the rows a caller returns get one (``_lexical_rows``)."""
     return _rank_lexical_scored(_lexical_scored(root, query, snapshot), apply_active_quality=True, query=query)
 
 
 def _lexical_rows(ranked: list[tuple], query: str) -> list[dict]:
     """Search rows for ``ranked`` entries of ``_lexical_ranking``, each with its snippet."""
-    phrase, terms = _normalize_search_text(query), _tokens(query)
-    return [{
-        "path": rel, "title": fm.get("title"), "type": fm.get("type"),
-        "tags": list(fm.get("tags") or []), "score": score,
-        "match": match,
-        "description": fm.get("description"),
-        "snippet": _snippet(body, phrase, tuple(match["terms"]) or terms),
-        **meta,
-    } for _phrase, score, _rank, _generated, (rel, fm, body, match, meta) in ranked]
+    phrase, base_terms = _normalize_search_text(query), _tokens(query)
+    base_term_set = set(base_terms)
+    rows = []
+    for _phrase, score, _rank, _generated, (rel, fm, body, match, meta), _nps in ranked:
+        mterms = tuple(match["terms"])
+        use_camel_snip = any(t not in base_term_set for t in mterms)
+        snippet = (
+            _snippet(body, phrase, mterms, 160, True)
+            if use_camel_snip
+            else _snippet(body, phrase, mterms or base_terms)
+        )
+        rows.append({
+            "path": rel, "title": fm.get("title"), "type": fm.get("type"),
+            "tags": list(fm.get("tags") or []), "score": score,
+            "match": match,
+            "description": fm.get("description"),
+            "snippet": snippet,
+            **meta,
+        })
+    return rows
 
 
 def _knowledge_rank(meta: dict) -> int:

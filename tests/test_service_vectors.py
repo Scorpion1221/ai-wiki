@@ -908,6 +908,11 @@ def test_weights_distinguish_non_cjk_identifiers_from_english_prose() -> None:
         "iPhone iPad mSPRT tCPA conversion lift",
         "annual retention upgrade 3DS returns 500",
         "daily spend 2026-12-08",
+        "revenue forecast 2026",
+        "policy since 1999",
+        "daily spend 2026/12/08",
+        "daily spend 2026.12.08",
+        "p-value threshold 0.0001 significance",
         "EU bank payments NL BE",
         "ZeroGPT Cross check",
         "",
@@ -915,14 +920,16 @@ def test_weights_distinguish_non_cjk_identifiers_from_english_prose() -> None:
     ):
         assert V.weights(q) == (1.0, 3.0), q
 
-    # Single-token non-CJK identifiers / entities / tickets / numeric IDs / CamelCase -> (2.0, 1.0).
+    # Single-token non-CJK identifiers / entities / tickets / numeric IDs / CamelCase (incl. NFKC fullwidth).
     for q in (
         "WAIO-1350",
+        "ＷＡＩＯ-1350",
         "7154260228",
         "productWeb",
         "Khanmigo",
         "pauseCollection",
         "memoryUsage",
+        "ｍｅｍｏｒｙＵｓａｇｅ",
         "TopicQuiz",
         "ACK_ASK_ANSWERED",
         "ZeroGPT",
@@ -935,6 +942,7 @@ def test_weights_distinguish_non_cjk_identifiers_from_english_prose() -> None:
         "WAIO-7057 all_protected_noop",
         "ZeroGPT Cross check WAIO-5070",
         "campaign 24118318762",
+        "campaign ２４１１８３１８７６２",
         "Whiteboard 4408 reconnect",
         "daily spend 20261208",
         "server_event_tracking questionInitRequest",

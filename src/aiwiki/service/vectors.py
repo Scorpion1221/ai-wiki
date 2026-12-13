@@ -46,7 +46,7 @@ QUERY_KEY_MAX = 1000  # characters: a longer query is embedded but not kept (age
 _CJK = re.compile(r"[一-鿿]")
 _TICKET_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2,8}-\d{2,6}(?![A-Za-z0-9])")
 _NUMERIC_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?!19\d{2}(?![A-Za-z0-9])|20\d{2}(?![A-Za-z0-9]))\d{4,}(?![A-Za-z0-9-])"
+    r"(?<![A-Za-z0-9.-])(?!19\d{2}(?![A-Za-z0-9])|20\d{2}(?![A-Za-z0-9]))\d{4,}(?![A-Za-z0-9-])"
 )
 _SNAKE_ID_RE = re.compile(r"[A-Za-z0-9]+_[A-Za-z0-9_]+")
 _CAMEL_LOWER_ID_RE = re.compile(r"(?<![A-Za-z0-9])[a-z][a-z0-9]+[A-Z][A-Za-z0-9]*(?![A-Za-z0-9])")
