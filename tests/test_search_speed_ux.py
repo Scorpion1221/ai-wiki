@@ -1044,3 +1044,271 @@ def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monk
     assert seen_phrase == [{stale_doc, draft_doc}]
     assert set(r["path"] for r in rows[:2]) == {stale_doc, draft_doc}
     assert rows[-1]["path"] == dep_doc
+
+
+# --- lexical RRF noise floor & zero-pollution CamelCase retrieval (2026-12-13, 0.3.66) ------------
+
+
+def test_hybrid_search_filters_ubiquitous_prefix_tail_noise_from_rrf(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-13 (0.3.66): on ticket lookups like WAIO-1350, ubiquitous-prefix hits matching only
+    'waio' (score < 5% of top non-phrase lexical score) must not steal lexical RRF rank credit from
+    real matches, while remaining in total/order and leaving normal lexical scores intact."""
+    target = "features/support-inbox-split-2026-12-03.md"
+    _write_concept(
+        tmp_path,
+        target,
+        "Support Inbox Thread Split",
+        "Follow-up referencing WAIO-1350 routing edge case in production.",
+    )
+    # 40 ubiquitous WAIO-only docs so idf('waio') << idf('1350'), creating a >20x score cliff.
+    noise_docs = []
+    for i in range(40):
+        rel = f"features/waio-generic-{i:02d}.md"
+        _write_concept(tmp_path, rel, f"WAIO Generic Note {i}", f"Standard WAIO note number {i}.")
+        noise_docs.append(rel)
+
+    vec_order = [noise_docs[0], noise_docs[1], noise_docs[2]]
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
+
+    captured_lex: list[list[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        captured_lex.append(list(lexical))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+    rows, total, retrieval = B.hybrid_search_page(tmp_path, "WAIO-1350", top_k=5)
+
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert rows[0]["path"] == target
+    assert total == 41  # all lexical matches remain counted in total / reachable after fused
+    assert captured_lex == [[target]]  # ubiquitous waio-only tail (< 5% of L#1) excluded from RRF
+
+
+def test_hybrid_rrf_floor_anchored_across_identity_phrase_and_deprecated_matches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R1-P1-1: anchoring the lexical RRF floor to raw non-phrase BM25 score across ALL candidates
+    keeps ubiquitous-prefix noise filtered even when (a) all exact matches are active identity-field
+    phrase hits (e.g. standalone WAIO-7057 in path/title) or (b) the only non-phrase exact match is
+    deprecated (mult=0.20), so vector #1 stays at rank #2 instead of being buried by 40+ noise docs."""
+    id_target = "features/writing-noop-waio-7057-2026-12-08.md"
+    dep_target = "risks/legacy-waio-7058-archived.md"
+    vec_neighbor = "features/related-semantic-neighbor.md"
+    _write_concept(
+        tmp_path,
+        id_target,
+        "Writing All Protected Noop WAIO-7057",
+        "Implements fallback for WAIO-7057.",
+    )
+    _write_concept(
+        tmp_path,
+        dep_target,
+        "Legacy Archive",
+        "Deprecated follow-up referencing WAIO-7058.",
+        status="deprecated",
+    )
+    _write_concept(
+        tmp_path,
+        vec_neighbor,
+        "Semantic Neighbor",
+        "Semantically related concept without prefix token.",
+    )
+    noise_docs = []
+    for i in range(40):
+        rel = f"features/waio-generic-{i:02d}.md"
+        _write_concept(tmp_path, rel, f"WAIO Generic Note {i}", f"Standard WAIO note number {i}.")
+        noise_docs.append(rel)
+
+    vec_order = [vec_neighbor, noise_docs[0], noise_docs[1]]
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
+    captured_lex: list[list[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_fuse(lexical, phrase, vector, query, multipliers=None):
+        captured_lex.append(list(lexical))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
+
+    # (a) Identity-field exact ticket match (active_phrase=True): noise stays filtered and V#1 stays #2.
+    rows, total, _ = B.hybrid_search_page(tmp_path, "WAIO-7057", top_k=5)
+    assert captured_lex[-1] == [id_target]
+    assert [r["path"] for r in rows[:2]] == [id_target, vec_neighbor]
+    assert total == 43  # 42 lexical matches + 1 vector-only neighbor
+
+    # (b) Deprecated non-phrase exact match: raw base score still anchors floor so noise stays filtered.
+    rows_dep, _total_dep, _ = B.hybrid_search_page(tmp_path, "WAIO-7058", top_k=5)
+    assert captured_lex[-1] == [dep_target]
+    assert rows_dep[0]["path"] == vec_neighbor  # active V#1 cleanly leads deprecated doc; no noise in Top-2
+    assert rows_dep[1]["path"] == noise_docs[0]  # V#2 (from vector, not lexical tail noise)
+
+
+def test_camelcase_companion_index_phrase_first_and_zero_pollution(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-13 (0.3.66): CamelCase queries with 0 exact postings (memoryUsage, usdAmount,
+    chatContext, epPractice, identityKey, TopicQuiz) match compound CamelCase and snake_case
+    concepts via contiguous phrase first, falling back to individual parts only when the phrase
+    also has 0 hits, while leaving normal self.fields postings (e.g. 'query' vs BigQuery) untouched."""
+    import time as _time
+    from types import SimpleNamespace
+
+    # Deterministic settled clock so incremental _SearchIndex reuse never flakes on coarse filesystems.
+    clock = SimpleNamespace(time_ns=lambda: _time.time_ns() + 10**10, monotonic_ns=_time.monotonic_ns)
+    monkeypatch.setattr(B, "time", clock)
+
+    mem_alias = "risks/memory-sampler-2026-12-08.md"
+    mem_snake = "risks/snake-metric-2026-12-08.md"
+    mem_split = "risks/unrelated-memory-and-usage.md"
+    usd_doc = "analytics/payment-usd-cutover.md"
+    chat_doc = "features/plugin-chat-context.md"
+    ep_doc = "features/exam-prep-practice-rounds.md"
+    id_doc = "decisions/experiment-identity-key.md"
+    quiz_doc = "features/topic-quiz-player.md"
+    bq_doc = "analytics/bigquery-warehouse.md"
+    ts_doc = "references/timestamps-and-ios.md"
+
+    _write_concept(
+        tmp_path,
+        mem_alias,
+        "Web Server Memory Sampler",
+        "Intro paragraph.\nLine capturing memoryUsageSample metrics every 30s.",
+        aliases=["memoryUsageSample"],
+    )
+    _write_concept(tmp_path, mem_snake, "Snake Memory", "Tracks memory_usage threshold alerts.")
+    _write_concept(
+        tmp_path,
+        mem_split,
+        "Unrelated Memory Note",
+        "Memory allocation overview.\n" + ("Filler sentence.\n" * 10) + "Token usage dashboard.",
+    )
+    _write_concept(tmp_path, usd_doc, "Payment Cutover", "Uses getUsdAmount helper for conversion.")
+    _write_concept(tmp_path, chat_doc, "Plugin History", "Reads foo_pluginChatContext payload.")
+    _write_concept(
+        tmp_path,
+        ep_doc,
+        "Exam Prep Rounds",
+        "Step practices and deep practice and app/service/ep/practiceRound.js.\nPersists epPracticeRound entries.",
+    )
+    _write_concept(tmp_path, id_doc, "Experiment Hashing", "Stores assignedIdentityKey per user.")
+    _write_concept(tmp_path, quiz_doc, "Course Quiz", "Renders TopicQuizPlayer with v5Dual and HTTPServer.")
+    _write_concept(tmp_path, bq_doc, "BigQuery Warehouse", "BigQuery tables with PayPal settlement rows.")
+    _write_concept(tmp_path, ts_doc, "Timestamps", "Logged at 2026-12-13T06:00:00Z on iOS via sGTM.")
+
+    # 1. Zero exact postings -> contiguous phrase matches memoryUsageSample & memory_usage ONLY (not unrelated split).
+    mem_hits = B.search(tmp_path, "memoryUsage", top_k=10)
+    assert [r["path"] for r in mem_hits] == [mem_alias, mem_snake]
+    assert mem_hits[0]["match"]["coverage"] == 1.0
+    assert mem_hits[0]["match"]["terms"] == ["memory usage"]
+    assert "memoryUsageSample" in mem_hits[0]["snippet"]
+
+    # 2. All other spotlight CamelCase / PascalCase / underscore-prefixed / digit-to-Word queries hit cleanly;
+    # epPractice snippet selects the real epPracticeRound line rather than 'step practices' / 'ep/practiceRound'.
+    assert B.search(tmp_path, "usdAmount", top_k=5)[0]["path"] == usd_doc
+    assert B.search(tmp_path, "chatContext", top_k=5)[0]["path"] == chat_doc
+    ep_hits = B.search(tmp_path, "epPractice", top_k=5)
+    assert ep_hits[0]["path"] == ep_doc
+    assert "Persists epPracticeRound entries." in ep_hits[0]["snippet"]
+    assert B.search(tmp_path, "identityKey", top_k=5)[0]["path"] == id_doc
+    assert B.search(tmp_path, "TopicQuiz", top_k=5)[0]["path"] == quiz_doc
+    assert B.search(tmp_path, "v5Dual", top_k=5)[0]["path"] == quiz_doc
+    assert B.search(tmp_path, "HTTPServer", top_k=5)[0]["path"] == quiz_doc
+
+    # 3. Individual-parts fallback when contiguous phrase ALSO has 0 hits, deduplicated against base terms
+    # regardless of token ordering ('memory MemorySamplerAlerts' vs 'MemorySamplerAlerts memory').
+    for fb_q in ("memory MemorySamplerAlerts", "MemorySamplerAlerts memory"):
+        fb_hits = B.search(tmp_path, fb_q, top_k=5)
+        assert fb_hits and fb_hits[0]["path"] == mem_alias, fb_q
+        assert fb_hits[0]["match"]["coverage"] <= 1.0, fb_q
+        assert fb_hits[0]["match"]["terms"].count("memory") == 1, fb_q
+
+    # 4. Zero index-side pollution: BigQuery / PayPal must NOT pollute ordinary 'query' / 'pay' postings,
+    # and _normalize_search_text remains untouched.
+    assert B.search(tmp_path, "query", top_k=10) == []
+    assert B.search(tmp_path, "pay", top_k=10) == []
+    assert B._normalize_search_text("PostHog Web_In_App_Purchase") == "posthog web in app purchase"
+
+    # 5. ISO timestamps (00Z) and single-char prefixes (iOS / sGTM) are NOT split in camel_fields.
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+    ts_i = next(i for i, rec in enumerate(idx.records) if rec[1] == ts_doc)
+    assert idx.camel_fields[ts_i] == ("", "", "", "", "", "")
+
+    # 6. Incremental _SearchIndex reuse shares previous.camel_fields[i] on unchanged records
+    # while snap remains held alive as basis.
+    _write_concept(tmp_path, ts_doc, "Timestamps Updated", "Updated at 2026-12-13T07:00:00Z with newFieldName.")
+    snap2 = B._snapshot(tmp_path)
+    assert snap2 is not snap and snap2.basis is not None and snap2.basis() is snap
+    idx2 = B._derived(snap2, B._SearchIndex)
+    mem_i1 = next(i for i, rec in enumerate(idx.records) if rec[1] == mem_alias)
+    mem_i2 = next(i for i, rec in enumerate(idx2.records) if rec[1] == mem_alias)
+    ts_i2 = next(i for i, rec in enumerate(idx2.records) if rec[1] == ts_doc)
+    assert idx2.camel_fields[mem_i2] is idx.camel_fields[mem_i1]
+    assert "new field name" in idx2.camel_fields[ts_i2][5]
+
+
+def test_camelcase_subphrase_snippet_boundaries_and_postings_edge_cases(tmp_path: Path) -> None:
+    """R1-P2-1, R1-P2-2, R1-P2-3: verify (1) ordinary non-CamelCase snippets are never hijacked by
+    BigQuery/PayPal mentions, (2) fullwidth NFKC CamelCase lines are selected by _snippet,
+    (3) snake_case subphrase bonus measurably boosts camel_fields hits on twin docs, and
+    (4) phrase_postings / camel_term_postings handle adjacent repeats, memo hits, and >64-char bounds."""
+    # (1) Ordinary 'query' search must pick the real SQL query line, not a 3x BigQuery line.
+    sql_doc = "analytics/sql-latency.md"
+    _write_concept(
+        tmp_path,
+        sql_doc,
+        "Warehouse Latency",
+        "BigQuery BigQuery BigQuery sync runs hourly.\nSlow SQL query takes 800ms.",
+    )
+    sql_hits = B.search(tmp_path, "query", top_k=5)
+    assert sql_hits and sql_hits[0]["path"] == sql_doc
+    assert "Slow SQL query takes 800ms." in sql_hits[0]["snippet"]
+    # _term_count enforces word boundaries on space-separated Latin phrases and handles adjacent repeats.
+    assert B._term_count("step practices deep practice ep practiceround", "ep practice") == 0
+    assert B._term_count("tracks ep practice ep practice rounds", "ep practice") == 2
+
+    # (2) Fullwidth NFKC CamelCase in body is indexed and located by _snippet on CamelCase fallback.
+    fw_doc = "risks/fullwidth-camel.md"
+    fw_token = "\uff4d\uff45\uff4d\uff4f\uff52\uff59\uff35\uff53\uff41\uff47\uff45Sample"
+    _write_concept(
+        tmp_path,
+        fw_doc,
+        "Fullwidth Note",
+        f"Intro line with nothing relevant.\nAlert for {fw_token} spike.",
+    )
+    fw_hits = B.search(tmp_path, "memoryUsage", top_k=5)
+    assert fw_hits and fw_hits[0]["path"] == fw_doc
+    assert fw_token in fw_hits[0]["snippet"]
+
+    # (3) Twin docs differing ONLY in memoryUsageSample prove snake_case subphrase scores camel_fields.
+    twin_camel = "features/twin-a-2026-12-08.md"
+    twin_plain = "features/twin-b-2026-12-08.md"
+    _write_concept(tmp_path, twin_camel, "Server Memory Guide", "Server memory metric memoryUsageSample note.")
+    _write_concept(tmp_path, twin_plain, "Server Memory Guide", "Server memory metric plainPlaceholder note.")
+    sub_hits = {r["path"]: r["score"] for r in B.search(tmp_path, "server memory_usage", top_k=5)}
+    assert sub_hits[twin_camel] - sub_hits[twin_plain] >= 0.5
+
+    # (4) phrase_postings & camel_term_postings: adjacent repeats (double branch), memo hits, >64-char skip.
+    rep_doc = "references/adjacent-repeats.md"
+    _write_concept(
+        tmp_path,
+        rep_doc,
+        "Repeat Metrics",
+        "Tracks alpha_beta alpha_beta and gammaDelta gammaDelta and deltaDelta.",
+    )
+    B.drop_snapshots()
+    idx = B._derived(B._snapshot(tmp_path), B._SearchIndex)
+    p1 = idx.phrase_postings("alpha beta")
+    p2 = idx.phrase_postings("alpha beta")
+    assert p1 is p2 and len(p1[0]) == 1 and "\x01p:alpha beta" in idx.memo
+    c1 = idx.camel_term_postings("delta")
+    c2 = idx.camel_term_postings("delta")
+    assert c1 is c2 and len(c1[0]) == 1 and "\x01c:delta" in idx.memo
+    # >64-char phrase/term bypasses memo storage without error.
+    long_ph = " ".join(["longtoken"] * 10)
+    assert len(f"\x01p:{long_ph}") > B._MEMO_TERM_CHARS
+    idx.phrase_postings(long_ph)
+    assert f"\x01p:{long_ph}" not in idx.memo
+    long_term = "a" * (B._MEMO_TERM_CHARS + 5)
+    idx.camel_term_postings(long_term)
+    assert f"\x01c:{long_term}" not in idx.memo
