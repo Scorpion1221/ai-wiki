@@ -343,3 +343,313 @@ def test_the_service_warmer_hands_a_pull_over_before_a_read_sees_it(tmp_path, em
         assert answer["retrieval"]["mode"] == "hybrid" and answer["results"][0]["path"] == "features/tutor-init.md"
         assert builds.calls == []
         _builder_idle(root)
+
+
+def test_prepared_ready_requires_live_view_indexes_and_matrix(tmp_path, embedder, monkeypatch) -> None:
+    """prepared_ready() is False until warm() delivers a live prepared view with SearchIndex,
+    LinkGraph, Listing, and (when embedding is enabled) a complete built chunk matrix."""
+    root = _bundle(tmp_path / "kb")
+    time.sleep(0.15)
+    B.embedding_state(root)
+    end = time.monotonic() + 5
+    while not V._stores[root].state()["ready"]:
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    _builder_idle(root)
+
+    # Disk/memory vectors are ready, but warm() has not handed over _prepared yet.
+    assert B.embedding_state(root)["ready"] is True
+    assert B.prepared_ready(root) is False
+
+    assert B.warm(root) is False
+    assert B.prepared_ready(root) is True
+
+    # Missing any required derived index makes prepared_ready() False.
+    view = B._prepared[root]
+    for cls in (B._SearchIndex, B._LinkGraph, B._Listing):
+        saved = view.snapshot.derived.pop(cls)
+        assert B.prepared_ready(root) is False, cls.__name__
+        view.snapshot.derived[cls] = saved
+        assert B.prepared_ready(root) is True
+
+    # Missing matrix or pending chunks makes prepared_ready() False.
+    real_matrix = view.index.matrix
+    view.index.matrix = None
+    assert B.prepared_ready(root) is False
+    view.index.matrix = real_matrix
+    assert B.prepared_ready(root) is True
+
+    view.index.pending[999] = "unembedded"
+    assert B.prepared_ready(root) is False
+    del view.index.pending[999]
+    assert B.prepared_ready(root) is True
+
+    # Expired view or drop_snapshots() clears prepared_ready().
+    view.checked_at -= B.WARMER_STALE_S + 1
+    assert B.prepared_ready(root) is False
+    view.checked_at += B.WARMER_STALE_S + 1
+    assert B.prepared_ready(root) is True
+
+    # prepared_ready() must stay side-effect-free (never construct a new vector Store).
+    V._stores.clear()
+    assert B.prepared_ready(root) is True
+    assert root not in V._stores
+
+    B.drop_snapshots()
+    assert B.prepared_ready(root) is False
+
+    # Without embedding configured, prepared_ready() still tracks warm()'s derived indexes.
+    for name in ("AIWIKI_EMBED_URL", "AIWIKI_EMBED_MODEL", "AIWIKI_EMBED_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    assert B.prepared_ready(root) is False
+    assert B.warm(root) is False
+    assert B.prepared_ready(root) is True
+
+
+def test_warm_handover_stamps_completion_time_not_pass_entry_time(tmp_path, embedder, monkeypatch) -> None:
+    """2026-12-13: a cold-start or busy-host warm() pass longer than WARMER_STALE_S (30s) must
+    not hand over an already-expired _Prepared view whose checked_at was captured at pass entry."""
+    root = _bundle(tmp_path / "kb")
+    time.sleep(0.15)
+    B.embedding_state(root)
+    end = time.monotonic() + 5
+    while not V._stores[root].state()["ready"]:
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    _builder_idle(root)
+
+    clock = [1000.0]
+    monkeypatch.setattr(B.time, "monotonic", lambda: clock[0])
+    real_init = B._SearchIndex.__init__
+
+    def slow_search_index(index, snapshot):
+        clock[0] += B.WARMER_STALE_S + 5.0  # pass outlives WARMER_STALE_S (e.g. 35s cold build)
+        real_init(index, snapshot)
+
+    monkeypatch.setattr(B._SearchIndex, "__init__", slow_search_index)
+
+    assert B.warm(root) is False
+    assert B._ready_view(root) is not None
+    assert B.prepared_ready(root) is True
+
+    builds = _Builds(monkeypatch)
+    rows, _total, retrieval = B.hybrid_search_page(root, QUESTION, 5)
+    assert retrieval["mode"] == "hybrid" and rows[0]["path"] == "features/tutor-init.md"
+    assert builds.calls == []
+
+
+def test_warm_registers_vector_store_before_building_derived_indexes(tmp_path, embedder, monkeypatch) -> None:
+    """warm() loads/ensures the vector store before building _SearchIndex so disk cache loading
+    avoids GIL contention with /health and missing chunks embed concurrently with CPU indexing."""
+    root = _bundle(tmp_path / "kb")
+    time.sleep(0.15)
+    order: list[str] = []
+    real_ensure = V.Store.ensure
+    real_init = B._SearchIndex.__init__
+
+    def spy_ensure(store, *args, **kwargs):
+        order.append("ensure")
+        return real_ensure(store, *args, **kwargs)
+
+    def spy_init(index, snapshot):
+        order.append("SearchIndex")
+        real_init(index, snapshot)
+
+    monkeypatch.setattr(V.Store, "ensure", spy_ensure)
+    monkeypatch.setattr(B._SearchIndex, "__init__", spy_init)
+
+    B.warm(root)
+    _builder_idle(root)
+    assert order[:2] == ["ensure", "SearchIndex"]
+
+
+def test_health_gates_readiness_on_prepared_view_and_warms_default_bundle_immediately(
+    tmp_path, embedder, monkeypatch
+) -> None:
+    """2026-12-13: on mirror restart with warm disk embed cache, lifespan starts warming the
+    default bundle immediately (without waiting EMBED_WARM_S or a first request), /health keeps
+    search_ready=False and embedding.ready=False until _prepared is delivered, and the first
+    post-ready /search executes with zero cold builds."""
+    from test_smoke import AUTH, _client
+
+    root = _bundle(tmp_path / "kb")
+    time.sleep(0.15)
+    # Populate disk embed cache, then simulate a fresh mirror process restart.
+    B.embedding_state(root)
+    end = time.monotonic() + 5
+    while not V._stores[root].state()["ready"]:
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    _builder_idle(root)
+    V._stores.clear()
+    B.drop_snapshots()
+
+    indexing_started = threading.Event()
+    release_indexing = threading.Event()
+    real_init = B._SearchIndex.__init__
+
+    def gated_init(index, snapshot):
+        if threading.current_thread().name == "embedding-warmer":
+            indexing_started.set()
+            release_indexing.wait(10)
+        real_init(index, snapshot)
+
+    monkeypatch.setattr(B._SearchIndex, "__init__", gated_init)
+    client = _client(root, monkeypatch)
+    from aiwiki.service import app as appmod
+
+    monkeypatch.setattr(appmod, "EMBED_WARM_S", 60.0, raising=False)
+    monkeypatch.setattr(appmod, "PREPARE_POLL_S", 0.02, raising=False)
+
+    try:
+        with client:
+            # Warmer started immediately at boot without any request and despite EMBED_WARM_S=60s.
+            assert indexing_started.wait(3.0), "warmer did not start immediately on lifespan startup"
+
+            # Disk cache already has all vectors, yet /health must NOT report ready before _prepared.
+            h_cold = client.get("/health", headers=AUTH).json()
+            assert h_cold["search_ready"] is False
+            assert h_cold["embedding"]["chunks"] == 3 and h_cold["embedding"]["embedded"] == 3
+            assert h_cold["embedding"]["prepared"] is False
+            assert h_cold["embedding"]["ready"] is False
+
+            release_indexing.set()
+            end = time.monotonic() + 5
+            while True:
+                h_warm = client.get("/health", headers=AUTH).json()
+                if h_warm.get("search_ready") and h_warm["embedding"]["ready"]:
+                    break
+                assert time.monotonic() < end, h_warm
+                time.sleep(0.02)
+
+            assert h_warm["search_ready"] is True
+            assert h_warm["embedding"]["prepared"] is True
+            assert h_warm["embedding"]["ready"] is True
+
+            builds = _Builds(monkeypatch)
+            answer = client.get("/search", params={"q": QUESTION}, headers=AUTH).json()
+            assert answer["retrieval"]["mode"] == "hybrid"
+            assert answer["results"][0]["path"] == "features/tutor-init.md"
+            assert builds.calls == []
+            _builder_idle(root)
+        assert appmod._WARMER_ACTIVE is False and appmod._WARMER_WAKE is None
+    finally:
+        release_indexing.set()
+
+
+def test_startup_warmer_only_seeds_default_bundle_and_wakes_for_explicit_non_default(
+    tmp_path, embedder, monkeypatch
+) -> None:
+    """In multi-bundle mode, startup warms only the default bundle (never non-default bundles like
+    solvely-wiki-shadow), and an explicit /health for a non-default bundle wakes the warmer promptly."""
+    import importlib
+
+    from fastapi.testclient import TestClient
+    from test_smoke import AUTH
+
+    bundles = tmp_path / "bundles"
+    prod = _bundle(bundles / "prod")
+    shadow = _bundle(bundles / "shadow")
+    time.sleep(0.15)
+
+    monkeypatch.setenv("AIWIKI_BUNDLES", str(bundles))
+    monkeypatch.delenv("AIWIKI_BUNDLE", raising=False)
+    monkeypatch.setenv("AIWIKI_DEFAULT_BUNDLE", "prod")
+    monkeypatch.setenv("AIWIKI_TOKEN", "testtok")
+    monkeypatch.setenv("AIWIKI_CURATE", "off")
+    from aiwiki.service import app as appmod
+
+    importlib.reload(appmod)
+    monkeypatch.setattr(appmod, "EMBED_WARM_S", 60.0, raising=False)
+    monkeypatch.setattr(appmod, "PREPARE_POLL_S", 0.02, raising=False)
+
+    with TestClient(appmod.app) as client:
+        end = time.monotonic() + 5
+        while not B.prepared_ready(prod):
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        assert B.prepared_ready(shadow) is False
+        assert shadow not in V._stores
+        assert shadow not in B._prepared
+
+        # Querying /health for the non-default bundle wakes the warmer immediately (despite 60s interval).
+        h_shadow = client.get("/health", params={"bundle": "shadow"}, headers=AUTH).json()
+        assert h_shadow["bundle"] == "shadow"
+        end = time.monotonic() + 5
+        while not client.get("/health", params={"bundle": "shadow"}, headers=AUTH).json().get("search_ready"):
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        assert B.prepared_ready(shadow) is True
+        _builder_idle(prod)
+        _builder_idle(shadow)
+
+
+def test_startup_warmer_retries_unsettled_default_bundle_without_dropping_seed(
+    tmp_path, embedder, monkeypatch
+) -> None:
+    """If the default bundle's files are still within the racy mtime window on pass 1, the warmer
+    keeps the seed and prepares it once settled without waiting for EMBED_WARM_S or any request."""
+    from test_smoke import AUTH, _client
+
+    root = _bundle(tmp_path / "kb")  # intentionally NO sleep(0.15): unsettled on pass 1
+    client = _client(root, monkeypatch)
+    from aiwiki.service import app as appmod
+
+    monkeypatch.setattr(appmod, "EMBED_WARM_S", 60.0, raising=False)
+    monkeypatch.setattr(appmod, "PREPARE_POLL_S", 0.02, raising=False)
+
+    with client:
+        end = time.monotonic() + 5
+        while not B.prepared_ready(root):
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        h = client.get("/health", headers=AUTH).json()
+        assert h["search_ready"] is True and h["embedding"]["ready"] is True
+        _builder_idle(root)
+
+
+def test_startup_warmer_retries_promptly_after_read_busy_and_handles_empty_bundle(
+    tmp_path, embedder, monkeypatch
+) -> None:
+    """Transient worker.ReadBusy on startup triggers prompt retry (PREPARE_POLL_S, not EMBED_WARM_S),
+    and an empty v0.2 bundle reports search_ready=True, embedding.prepared=True, embedding.ready=False."""
+    from contextlib import contextmanager
+
+    from test_smoke import AUTH, _client
+
+    from aiwiki.service import worker as workermod
+
+    empty = tmp_path / "empty-kb"
+    empty.mkdir()
+    (empty / "index.md").write_text('---\nokf_version: "0.2"\n---\n\n# Empty\n', encoding="utf-8")
+    time.sleep(0.15)
+
+    real_read = workermod.serialized_read
+    busy_once = [True]
+
+    @contextmanager
+    def busy_first():
+        if threading.current_thread().name == "embedding-warmer" and busy_once[0]:
+            busy_once[0] = False
+            raise workermod.ReadBusy()
+        with real_read():
+            yield
+
+    monkeypatch.setattr(workermod, "serialized_read", busy_first)
+    client = _client(empty, monkeypatch)
+    from aiwiki.service import app as appmod
+
+    monkeypatch.setattr(appmod, "EMBED_WARM_S", 60.0, raising=False)
+    monkeypatch.setattr(appmod, "PREPARE_POLL_S", 0.02, raising=False)
+
+    with client:
+        end = time.monotonic() + 5
+        while not B.prepared_ready(empty):
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        assert busy_once[0] is False
+        h = client.get("/health", headers=AUTH).json()
+        assert h["concepts"] == 0
+        assert h["search_ready"] is True
+        assert h["embedding"]["prepared"] is True
+        assert h["embedding"]["ready"] is False
