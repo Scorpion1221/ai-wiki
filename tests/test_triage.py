@@ -1003,3 +1003,60 @@ def test_review_end_guards_unfinished_triage_and_allows_budget_or_unfetched_empt
     assert M.active_lease(gate.writer, "auditor")["run"] == "AUD-3"
     monkeypatch.setattr(maint, "_call", real_call)
     assert wiki(capsys, "review", "end", "--run", "AUD-3", "--state-dir", state)[0] == 0
+
+
+def test_review_end_guard_honors_reserve_concept_deadline_triage_deadline_and_unseen_counts(
+    gate, capsys, monkeypatch, tmp_path,
+) -> None:
+    """R1-2, R1-4 & R1-5: in the triage reserve window with concepts_done unset and live concepts in backlog,
+    concept_deadline passes concepts (reporting reviewable_backlog=None since unchecked) while blocking on
+    unfinished triage; non-truncated unseen count excludes taken items still present in backlog; once
+    now >= deadline with triage_done unset and unseen triage items remaining, `review end` succeeds."""
+    from aiwiki.cli import maint
+    from aiwiki.cli import review as review_cli
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    # Keep AIO_AB in the live concept backlog (2026-09-20 < AIO_AB 2026-09-23).
+    gate.app(AIWIKI_TRIAGE_EPOCH=EPOCH, AIWIKI_AUDIT="external", AIWIKI_BACKLOG_EPOCH="2026-09-20T00:00:00Z")
+    first = skipped(gate)
+    skipped(gate, "repo:x#second", {"S1.md": b"second\n"}, run="WAIO-2")
+    gate.connect("auditor")
+    state = tmp_path / "auditor-state"
+    start = datetime(2026, 12, 13, 4, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    code, begun = wiki(capsys, "review", "begin", "--run", "AUD-DL", "--max", 10, "--triage-max", 10,
+                       "--deadline", "60m", "--triage-reserve", "20m", "--state-dir", state)
+    assert code == 0 and begun["backlog"] >= 1 and begun["triage"]["backlog"] == 2, begun
+
+    # At +45m (past 40m concept_deadline, before 60m deadline), without calling review next or triage next:
+    # concepts pass via concept_deadline (reviewable_backlog=None), triage still refuses with backlog=2.
+    clock["now"] = start + timedelta(minutes=45)
+    code, ref_res = wiki(capsys, "review", "end", "--run", "AUD-DL", "--state-dir", state)
+    assert code == 2 and ref_res["detail"]["code"] == "premature_end", ref_res
+    assert ref_res["detail"]["next"] == "ai-wiki -b kb-a review triage next --json"
+    assert ref_res["detail"]["concepts"]["done"] is True
+    assert ref_res["detail"]["concepts"]["reviewable_backlog"] is None
+    assert ref_res["detail"]["triage"]["done"] is False
+    assert ref_res["detail"]["triage"]["backlog"] == 2
+
+    # R1-4: take 1 triage item (no verdict recorded -> still in writer backlog, but in taken); non-truncated
+    # unseen count must report exactly 1 (not inflated to 2).
+    assert wiki(capsys, "review", "triage", "next", "--state-dir", state)[1]["item"] == first
+    code, ref_one = wiki(capsys, "review", "end", "--run", "AUD-DL", "--state-dir", state)
+    assert code == 2 and ref_one["detail"]["triage"]["backlog"] == 1, ref_one
+    assert review_cli._unseen_triage_count(
+        {"total": 81, "truncated": True, "items": [{"item": "it_1"}, {"item": "it_2"}]},
+        {"taken": ["it_1"], "unfetched": []},
+    ) == 80
+
+    # At +65m (past 60m deadline), with triage_done UNSET, taken < max, and unseen items left -> end() succeeds!
+    clock["now"] = start + timedelta(minutes=65)
+    code, rep_dl = wiki(capsys, "review", "end", "--run", "AUD-DL", "--state-dir", state)
+    assert code == 0 and rep_dl["lease"]["released"] is True and rep_dl["triage"]["backlog_remaining"] == 2, rep_dl

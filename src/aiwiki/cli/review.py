@@ -243,13 +243,11 @@ def _unseen_triage_count(found: dict | None, record: dict) -> int:
     seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
     items = found.get("items") or []
     unseen = sum(1 for row in items if row["item"] not in seen)
+    if not found.get("truncated"):
+        return unseen
     total = int(found.get("total") or 0)
-    if unseen > 0:
-        est = max(unseen, total - len(record["unfetched"]) - len(record["pending"]))
-        return min(est, total) if total >= unseen else unseen
-    if found.get("truncated") and total > len(items):
-        return total - len(items)
-    return 0
+    seen_in_page = len(items) - unseen
+    return max(unseen, total - seen_in_page)
 
 
 def _remaining_minutes(deadline_iso: str | None) -> int | None:
@@ -258,6 +256,8 @@ def _remaining_minutes(deadline_iso: str | None) -> int | None:
     try:
         target = datetime.fromisoformat(str(deadline_iso).replace("Z", "+00:00"))
     except ValueError:
+        return None
+    if target.tzinfo is None:
         return None
     return max(0, int((target - maint._now()).total_seconds() // 60))
 
@@ -1267,7 +1267,7 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
 
     prefetched_backlog: dict | None = None
     backlog_checked = False
-    reviewable_concepts: int | None = 0 if concepts_done else None
+    reviewable_concepts: int | None = None
     backlog_error: str | None = None
 
     if not concepts_done:
@@ -1283,7 +1283,7 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
 
     prefetched_triaged: dict | None = None
     triage_checked = False
-    triage_unseen: int | None = 0 if triage_done else None
+    triage_unseen: int | None = None
     triage_error: str | None = None
 
     if not triage_done:

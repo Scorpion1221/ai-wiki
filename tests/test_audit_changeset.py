@@ -2603,3 +2603,78 @@ def test_review_end_allows_human_run_with_unfinished_backlog_and_pending(gate, c
     code, hstop = wiki(capsys, "review", "next", "--state-dir", state)
     assert code == 11 and hstop["next"] == "ai-wiki -b kb-a review end --run HUM-2", hstop
     assert wiki(capsys, "review", "end", "--run", "HUM-2", "--state-dir", state)[0] == 0
+
+
+def test_review_end_guard_filters_cooldown_own_corrections_and_honors_concept_deadline_and_naive_ts(
+    gate, capsys, monkeypatch,
+) -> None:
+    """R1-1 & R1-3: `_check_end_guard` filters 12h-cooldown (`reviewable_at > now`) and own-run
+    (`corrected_run == run`) corrections when `concepts_done` is unset, honors `now >= concept_deadline`
+    before `deadline` without persisted `concepts_done`, and handles naive ISO timestamps without TypeError."""
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+
+    # 1. Produce an own-run correction in /audit/backlog (corrected_run=AUD-CORR, reviewable_at=+12h).
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CORR", "--max", 10, "--state-dir", state)[0] == 0
+    code, taken = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0 and taken["path"] == AIO_AB, taken
+    concept = Path(taken["concept"])
+    concept.write_text(narrowed(concept.read_text(encoding="utf-8")), encoding="utf-8")
+    assert wiki(capsys, "review", "verdict", AIO_AB, "corrected", "--note", "narrowed", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    # Clear taken & omit concepts_done so _check_end_guard must call _reviewable_concept_count() live.
+    rec_path = review_cli._folder(state, "AUD-CORR") / "review.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["taken"] = []
+    rec.pop("concepts_done", None)
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    code, rep_own = wiki(capsys, "review", "end", "--run", "AUD-CORR", "--state-dir", state)
+    assert code == 0 and rep_own["backlog_remaining"] == 1 and rep_own["lease"]["released"] is True, rep_own
+
+    # 2. Another run before reviewable_at (12h cooldown) with concepts_done unset -> filtered to 0 -> allowed.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-COOL", "--max", 10, "--state-dir", state)[0] == 0
+    code, rep_cool = wiki(capsys, "review", "end", "--run", "AUD-COOL", "--state-dir", state)
+    assert code == 0 and rep_cool["backlog_remaining"] == 1 and rep_cool["lease"]["released"] is True, rep_cool
+
+    # 3. Past 12h cooldown: another run MUST be refused, whereas the originating run (corrected_run == run) passes.
+    later(monkeypatch, 13, review_cli)
+    assert wiki(capsys, "review", "begin", "--run", "AUD-LATE", "--max", 10, "--state-dir", state)[0] == 0
+    code, ref_late = wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)
+    assert code == 2 and ref_late["detail"]["concepts"]["reviewable_backlog"] == 1, ref_late
+    # Naive ISO timestamp in corrupt/hand-edited review.json must not raise TypeError in _remaining_minutes.
+    late_path = review_cli._folder(state, "AUD-LATE") / "review.json"
+    late_rec = json.loads(late_path.read_text(encoding="utf-8"))
+    late_rec["concept_deadline"] = "2099-12-13T12:00:00"
+    late_rec["deadline"] = "2099-12-13"
+    late_path.write_text(json.dumps(late_rec), encoding="utf-8")
+    code, ref_naive = wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)
+    assert code == 2 and ref_naive["detail"]["code"] == "premature_end", ref_naive
+    assert ref_naive["detail"]["concepts"]["remaining_minutes"] is None
+    assert wiki(capsys, "review", "end", "--run", "AUD-LATE", "--early-reason", "cleanup", "--state-dir", state)[0] == 0
+
+    # Originating run AUD-CORR after 13h (reviewable_at <= now, but corrected_run == "AUD-CORR") still passes!
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CORR", "--max", 10, "--state-dir", state)[0] == 0
+    rec_path = review_cli._folder(state, "AUD-CORR") / "review.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["taken"] = []
+    rec.pop("concepts_done", None)
+    rec.pop("early_reason", None)
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    code, rep_same = wiki(capsys, "review", "end", "--run", "AUD-CORR", "--state-dir", state)
+    assert code == 0 and rep_same["backlog_remaining"] == 1, rep_same
+
+    # 4. concept_deadline reached (now >= concept_deadline, now < deadline) with concepts_done UNSET passes.
+    start = datetime(2026, 12, 13, 4, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+    assert wiki(capsys, "review", "begin", "--run", "AUD-CD", "--max", 10, "--deadline", "150m",
+                "--triage-reserve", "30m", "--state-dir", state)[0] == 0
+    clock["now"] = start + timedelta(minutes=125)  # past 120m concept_deadline, before 150m deadline
+    code, rep_cd = wiki(capsys, "review", "end", "--run", "AUD-CD", "--state-dir", state)
+    assert code == 0 and rep_cd["lease"]["released"] is True and rep_cd["backlog_remaining"] == 1, rep_cd
