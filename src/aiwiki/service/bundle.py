@@ -1261,6 +1261,24 @@ def embedding_state(root: Path) -> dict | None:
     return vstore.state(index)
 
 
+def prepared_ready(root: Path) -> bool:
+    """Whether the warmer currently serves a live prepared snapshot with its search index, link
+    graph, listing and (when embedding is configured) a complete built chunk matrix."""
+    view = _ready_view(root)
+    if view is None:
+        return False
+    derived = view.snapshot.derived
+    if _SearchIndex not in derived or _LinkGraph not in derived or _Listing not in derived:
+        return False
+    if _vectors.settings() is not None:
+        index = view.index
+        if index is None or index.pending:
+            return False
+        if index.owners and index.matrix is None:
+            return False
+    return True
+
+
 def _vector_view(root: Path, vstore) -> tuple[_Snapshot, object]:
     """The snapshot and chunk index a read uses: the prepared pair (``_ready_view``), never moving
     the builder off the warmer's newer snapshot; else the current snapshot's index, which starts
@@ -1278,10 +1296,10 @@ def warm(root: Path) -> bool:
     """Prepare the bundle's next snapshot before a read asks, then hand it to reads (``_ready_view``).
 
     The service's warmer calls it every EMBED_WARM_S. A pass whose files match the prepared
-    snapshot costs one stat walk. Otherwise it scans them (``_snapshot``), builds the search index,
-    link graph and listing (~0.7, ~0.2 and ~0.01 s on this Mac for the production bundle,
-    2026-11-13) and starts embedding the changed chunks, unless the builder gave up on a failing
-    endpoint (that is left to the next search). It hands the new snapshot over only once it is
+    snapshot costs one stat walk. Otherwise it scans them (``_snapshot``), registers/starts
+    embedding changed chunks (unless the builder gave up on a failing endpoint, left to the next
+    search), and builds the search index, link graph and listing (~0.7, ~0.2 and ~0.01 s on this
+    Mac for the production bundle, 2026-11-13). It hands the new snapshot over only once it is
     settled and, with embedding, its chunks are embedded and their matrix built, or the builder has
     given up; until then reads keep the previous one. True when it left a pull to hand over later,
     so the warmer looks again soon instead of a whole EMBED_WARM_S later."""
@@ -1307,23 +1325,25 @@ def warm(root: Path) -> bool:
     snapshot = _snapshot(root)
     if not snapshot.settled:
         return True  # a file changed within the racy window: the next pass scans it again
-    _derived(snapshot, _SearchIndex)
-    _derived(snapshot, _LinkGraph)
-    _derived(snapshot, _Listing)
     vstore = _vectors.store(root)
     index = None
     if vstore is not None:
         index = vstore.ensure(snapshot, _embedding_inputs(snapshot), restart=False)
+    _derived(snapshot, _SearchIndex)
+    _derived(snapshot, _LinkGraph)
+    _derived(snapshot, _Listing)
+    if vstore is not None and index is not None:
         if not index.pending:
             if index.owners:
                 index.ready_matrix()
         elif not vstore.gave_up:
             return True  # the builder is embedding the pull: a later pass hands it over
+    handover = time.monotonic()
     with _snapshot_guard:
         if generation != _generation:
             return False  # a writer mutation overlapped this pass: its snapshot is never read
         replaced = _prepared.get(root)
-        _prepared[root] = _Prepared(snapshot, index, generation, now)
+        _prepared[root] = _Prepared(snapshot, index, generation, handover)
     freed = replaced is not None and replaced.snapshot is not snapshot
     view = replaced = None  # the last references to the previous generation (its snapshot, indexes, matrix)
     if freed:
