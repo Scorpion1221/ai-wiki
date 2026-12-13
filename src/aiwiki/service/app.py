@@ -170,22 +170,52 @@ PREPARE_POLL_S = 0.5
 
 
 _log = logging.getLogger(__name__)
+_WARMER_ACTIVE = False
+_WARMER_WAKE: threading.Event | None = None
 
 
-def _warm_embeddings(stop: threading.Event) -> None:
-    """Every EMBED_WARM_S, prepare each bundle already being embedded for its next read: start
-    embedding what a pull changed, build the new snapshot's search index, link graph and listing, and
-    hand it to reads once its chunks are embedded (bundle.warm). A builder that gave up on a failing
-    endpoint is left to the next search, as before; the snapshot is then handed over without it."""
+def _default_bundle_paths() -> tuple[Path, ...]:
+    """The single or default bundle to seed at startup (never unsolicited sibling bundles)."""
+    reg = _registry()
+    name = _default_name(reg)
+    return (reg[name],) if name is not None else ()
+
+
+def _warm_embeddings(
+    stop: threading.Event,
+    wake: threading.Event | None = None,
+    initial: tuple[Path, ...] = (),
+) -> None:
+    """Prepare seeded and already-embedded bundles for reads without waiting on the first pass:
+    start embedding what a pull changed, build the new snapshot's search index, link graph and
+    listing, and hand it to reads once its chunks are embedded (bundle.warm). A builder that gave
+    up on a failing endpoint is left to the next search, as before; the snapshot is then handed
+    over without it."""
     pending = False
-    while not stop.wait(PREPARE_POLL_S if pending else EMBED_WARM_S):
+    first = True
+    seeded = list(initial)
+    while not stop.is_set():
+        if not first:
+            timeout = min(PREPARE_POLL_S, EMBED_WARM_S) if pending else EMBED_WARM_S
+            if wake is not None:
+                wake.wait(timeout)
+                wake.clear()
+            else:
+                stop.wait(timeout)
+            if stop.is_set():
+                break
+        first = False
         pending = False
-        for path in vectors.stores():
+        active_stores = set(vectors.stores())
+        seeded = [p for p in seeded if p not in active_stores and (p == SINGLE or B.is_bundle(p))]
+        for path in dict.fromkeys((*seeded, *vectors.stores())):
+            if stop.is_set():
+                break
             try:
                 with worker.serialized_read():
                     pending |= B.warm(path)
             except worker.ReadBusy:
-                pass  # a writer mutation: the next pass
+                pending = True  # a writer mutation: retry promptly once it ends
             except Exception:  # noqa: BLE001 - the warmer must outlive a bad bundle; say why
                 _log.warning("embedding warmer: %s", path, exc_info=True)
 
@@ -194,7 +224,9 @@ def _warm_embeddings(stop: threading.Event) -> None:
 async def lifespan(app: FastAPI):
     # On a writer (curation enabled): start the serial worker, recover prior jobs, and
     # sweep the inbox on a timer to pick up sources dropped out-of-band.
+    global _WARMER_ACTIVE, _WARMER_WAKE
     stop = threading.Event()
+    wake: threading.Event | None = None
     with auth.reload_on_sighup(AUTH):
         if CURATE_ON:
             if not worker.recover(list(_registry().values())):
@@ -203,12 +235,25 @@ async def lifespan(app: FastAPI):
                 )
             worker.ensure_started()
             worker.start_sweeper(lambda: list(_registry().values()))
-        if vectors.settings() is not None:
-            threading.Thread(target=_warm_embeddings, args=(stop,), name="embedding-warmer", daemon=True).start()
         try:
+            if vectors.settings() is not None:
+                wake = threading.Event()
+                initial = _default_bundle_paths()
+                _WARMER_WAKE = wake
+                _WARMER_ACTIVE = True
+                threading.Thread(
+                    target=_warm_embeddings,
+                    args=(stop, wake, initial),
+                    name="embedding-warmer",
+                    daemon=True,
+                ).start()
             yield
         finally:
             stop.set()
+            if wake is not None:
+                wake.set()
+            _WARMER_ACTIVE = False
+            _WARMER_WAKE = None
 
 
 app = FastAPI(title="ai-wiki", version=VERSION, lifespan=lifespan)
@@ -381,6 +426,12 @@ def health(bundle: str | None = None, authorization: str | None = Header(default
         result = {"bundle": name, "service_version": VERSION, "build": build(), **B.health(BUNDLE)}
         embedding = B.embedding_state(BUNDLE)
         if embedding is not None:
+            if _WARMER_ACTIVE:
+                prepared = B.prepared_ready(BUNDLE)
+                if not prepared and _WARMER_WAKE is not None:
+                    _WARMER_WAKE.set()
+                embedding = {**embedding, "ready": bool(embedding["ready"]) and prepared, "prepared": prepared}
+                result["search_ready"] = prepared
             result["embedding"] = embedding
         if CURATE_ON:
             result["writer_agent"] = curate_runtime._agent_metadata()
