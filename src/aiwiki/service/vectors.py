@@ -44,6 +44,12 @@ PAUSE_S = 30  # after a failed query embedding, searches stay lexical this long 
 QUERY_CACHE = 2048  # query vectors kept per store, most recently used first (~6 MiB at 768 dims)
 QUERY_KEY_MAX = 1000  # characters: a longer query is embedded but not kept (agents' queries are a few words)
 _CJK = re.compile(r"[一-鿿]")
+_TICKET_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2,8}-\d{2,6}(?![A-Za-z0-9])")
+_NUMERIC_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])(?!19\d{2}(?![A-Za-z0-9])|20\d{2}(?![A-Za-z0-9]))\d{4,}(?![A-Za-z0-9-])"
+)
+_SNAKE_ID_RE = re.compile(r"[A-Za-z0-9]+_[A-Za-z0-9_]+")
+_CAMEL_LOWER_ID_RE = re.compile(r"(?<![A-Za-z0-9])[a-z][a-z0-9]+[A-Z][A-Za-z0-9]*(?![A-Za-z0-9])")
 _FOOTNOTE_DEF = re.compile(r"(?m)^\[\^[^\]]+\]:.*$")
 _FRONTMATTER = re.compile(r"^---\n.*?\n---\n?", re.S)
 _SERIES_DATE_RE = re.compile(
@@ -433,10 +439,30 @@ def _why(exc: BaseException) -> str:
     return type(exc).__name__ if not str(exc) else f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _is_identifier_query(query: str) -> bool:
+    """Whether a non-CJK query looks like an exact identifier, ticket, numeric ID, code symbol,
+    or single-token entity rather than a multi-word natural English question."""
+    s = unicodedata.normalize("NFKC", query).strip()
+    if not s:
+        return False
+    if len(s.split()) == 1:
+        return True
+    return bool(
+        _TICKET_ID_RE.search(s)
+        or _NUMERIC_ID_RE.search(s)
+        or _SNAKE_ID_RE.search(s)
+        or _CAMEL_LOWER_ID_RE.search(s)
+    )
+
+
 def weights(query: str) -> tuple[float, float]:
     """Lexical:vector fusion weights: a query with Chinese in it matches the (mostly Chinese) text
-    lexically as well as by meaning; one without leans on meaning."""
-    return (1.0, 1.0) if _CJK.search(query) else (1.0, 3.0)
+    lexically as well as by meaning; a non-CJK exact identifier, ticket, numeric ID, code symbol,
+    or single-token entity favors lexical matching so L#1 is never buried behind vector-only pages;
+    multi-word natural English queries lean on meaning."""
+    if _CJK.search(query):
+        return (1.0, 1.0)
+    return (2.0, 1.0) if _is_identifier_query(query) else (1.0, 3.0)
 
 
 def _fuse_multiplier(mult: float) -> float:
