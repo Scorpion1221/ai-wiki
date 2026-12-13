@@ -209,6 +209,70 @@ def _chosen(root: Path, path: str) -> dict:
             "sources": sorted(rel for rel in cited if rel and rel.startswith("sources/") and (root / rel).is_file())}
 
 
+def _next_reviewable_concept(found: dict, state: dict) -> dict | None:
+    """First backlog concept this run may still review (design §5.4 A4)."""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return next(
+        (row for row in found.get("concepts") or []
+         if row["path"] not in state["taken"]
+         and row.get("corrected_run") != state["run"]
+         and (row.get("reviewable_at") or "") <= now),
+        None,
+    )
+
+
+def _reviewable_concept_count(found: dict, state: dict) -> int:
+    """Count of reviewable concepts remaining for this run (or ``total`` for synthetic dicts without ``concepts``)."""
+    if "concepts" not in found:
+        return max(0, int(found.get("total") or 0))
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return sum(
+        1 for row in found.get("concepts") or []
+        if row["path"] not in state["taken"]
+        and row.get("corrected_run") != state["run"]
+        and (row.get("reviewable_at") or "") <= now
+    )
+
+
+def _unseen_triage_count(found: dict | None, record: dict) -> int:
+    """Count of unseen triage items remaining for this run (0 when triage is disabled/404 or exhausted)."""
+    if found is None:
+        return 0
+    if "items" not in found:
+        return max(0, int(found.get("total") or 0))
+    seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
+    items = found.get("items") or []
+    unseen = sum(1 for row in items if row["item"] not in seen)
+    total = int(found.get("total") or 0)
+    if unseen > 0:
+        est = max(unseen, total - len(record["unfetched"]) - len(record["pending"]))
+        return min(est, total) if total >= unseen else unseen
+    if found.get("truncated") and total > len(items):
+        return total - len(items)
+    return 0
+
+
+def _remaining_minutes(deadline_iso: str | None) -> int | None:
+    if not deadline_iso:
+        return None
+    try:
+        target = datetime.fromisoformat(str(deadline_iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0, int((target - maint._now()).total_seconds() // 60))
+
+
+def _after_concepts_next(state: dict) -> str:
+    """Next command after ``review next`` stops: submit pending, else enter triage (non-human), else end."""
+    if state["pending"]:
+        return f"ai-wiki -b {state['bundle']} review submit"
+    record = _triage(state)
+    if not state.get("human") and not state.get("triage_done") \
+            and not _spent(state, len(record["taken"]), record["max"]):
+        return f"ai-wiki -b {state['bundle']} review triage next --json"
+    return f"ai-wiki -b {state['bundle']} review end --run {state['run']}"
+
+
 def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -> tuple[int, dict]:
     """The first backlog concept this run has not taken, as the published workspace holds it;
     with ``path``, that concept (a human run only)."""
@@ -219,9 +283,10 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
         raise MaintError("--path takes a concept outside the backlog: only a run begun --as-human may", USAGE)
     spent = _spent(state, len(state["taken"]), state["max"], "concept_deadline")
     if spent:
+        state["concepts_done"] = spent
+        _save(state_dir, state)
         return BUDGET, {"stopped": spent, "taken": len(state["taken"]), "pending": len(state["pending"]),
-                        "next": f"ai-wiki -b {state['bundle']} review submit" if state["pending"] else
-                        f"ai-wiki -b {state['bundle']} review end --run {state['run']}"}
+                        "next": _after_concepts_next(state)}
     root = Path(state["workspace"])
     if path is not None:
         workspace.pull(root, state["bundle"])  # the version the writer judges
@@ -230,17 +295,15 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
         found = _backlog(state["bundle"], run=state["run"])
         # A correction is another run's to review, from its reviewable_at (design §5.4 A4); the
         # writer judges by its own clock, so this only saves a review it would refuse.
-        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        entry = next((row for row in found.get("concepts") or [] if row["path"] not in state["taken"]
-                      and row.get("corrected_run") != state["run"] and (row.get("reviewable_at") or "") <= now),
-                     None)
+        entry = _next_reviewable_concept(found, state)
         if entry is None:
-            _touch_review(state_dir, state["run"])
+            state["concepts_done"] = "backlog_empty"
+            _save(state_dir, state)
             return EMPTY, {"stopped": "backlog_empty", "pending": len(state["pending"]),
-                           "next": f"ai-wiki -b {state['bundle']} review submit" if state["pending"] else
-                           f"ai-wiki -b {state['bundle']} review end --run {state['run']}"}
+                           "next": _after_concepts_next(state)}
         if workspace.load(root)["base_revision"] != found.get("revision"):
             workspace.pull(root, state["bundle"])  # verdicts keep their own copy: the workspace stays clean
+    state.pop("concepts_done", None)
     if entry["path"] not in state["taken"]:
         state["taken"].append(entry["path"])
     state.setdefault("entries", {})[entry["path"]] = {"base": entry["base"], "reason": entry["reason"]}
@@ -1027,6 +1090,8 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
         f"ai-wiki -b {state['bundle']} review end --run {state['run']}"
     spent = _spent(state, len(record["taken"]), record["max"])
     if spent:
+        state["triage_done"] = spent
+        _save(state_dir, state)
         return BUDGET, {"stopped": spent, "taken": len(record["taken"]), "pending": len(record["pending"]),
                         "next": tail}
     passed: list[dict] = []
@@ -1036,6 +1101,7 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
         found = _triage_backlog(state["bundle"], min(len(seen) + 1, 1000), run=state["run"]) or {}
         entry = next((row for row in found.get("items") or [] if row["item"] not in seen), None)
         if entry is None:
+            state["triage_done"] = "backlog_empty"
             _save(state_dir, state)
             return EMPTY, {"stopped": "backlog_empty", "epoch": found.get("epoch"),
                            "pending": len(record["pending"]), "next": tail, **({"unfetched": passed} if passed else {})}
@@ -1056,6 +1122,7 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
         record["pulled"] = True
     target = entry.get("duplicate_of")  # the maintainer wrote it: only a concept path names a workspace file
     target = target if isinstance(target, str) and changeset._path_error(target) is None else None
+    state.pop("triage_done", None)
     record["taken"].append(item)
     record["entries"][item] = {"files": {file["name"]: file["path"] for file in files}}
     _save(state_dir, state)
@@ -1137,6 +1204,7 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
         if isinstance(detail, dict) and detail.get("code") == "triage_off":
             # The operator turned it off (AIWIKI_TRIAGE_EPOCH unset): nothing pending can land.
             dropped += [{"item": item, "code": "triage_off"} for item in pending]
+            state["triage_done"] = "triage_off"
             pending, code = {}, DROPPED
             break
         errors = [error for error in answer.get("errors") or [] if isinstance(error, dict)] or (
@@ -1160,27 +1228,180 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     return code, {"reviews": results, "dropped": dropped, "pending": len(pending)}
 
 
-def end(state_dir: Path, bundle: str | None, run: str) -> tuple[int, dict]:
+def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, bool, dict | None, bool]:
+    """Verify a non-human auditor run finished its work (or fails closed) before releasing the lease.
+
+    Returns ``(prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked)`` so ``end()``
+    reuses any live writer reads it needed without duplicating ``GET /audit/backlog`` calls.
+    """
+    bundle = state["bundle"]
+    if state["pending"]:
+        next_cmd = f"ai-wiki -b {bundle} review submit --json"
+        detail = {
+            "code": "unsubmitted_verdicts", "run": run, "bundle": bundle, "next": next_cmd,
+            "unsubmitted_concepts": len(state["pending"]), "unsubmitted_triage": len(record["pending"]),
+        }
+        raise MaintError(
+            f"refusing to end run {run} (lease kept): {len(state['pending'])} concept verdict(s) unsubmitted; "
+            f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+            USAGE, detail=detail,
+        )
+    if record["pending"]:
+        next_cmd = f"ai-wiki -b {bundle} review triage submit --json"
+        detail = {
+            "code": "unsubmitted_verdicts", "run": run, "bundle": bundle, "next": next_cmd,
+            "unsubmitted_concepts": 0, "unsubmitted_triage": len(record["pending"]),
+        }
+        raise MaintError(
+            f"refusing to end run {run} (lease kept): {len(record['pending'])} triage verdict(s) unsubmitted; "
+            f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+            USAGE, detail=detail,
+        )
+
+    c_deadline = state.get("concept_deadline") or state.get("deadline")
+    t_deadline = state.get("deadline")
+    c_spent = _spent(state, len(state["taken"]), state["max"], "concept_deadline")
+    t_spent = _spent(state, len(record["taken"]), record["max"])
+    concepts_done = bool(state.get("concepts_done") or c_spent)
+    triage_done = bool(state.get("triage_done") or t_spent)
+
+    prefetched_backlog: dict | None = None
+    backlog_checked = False
+    reviewable_concepts: int | None = 0 if concepts_done else None
+    backlog_error: str | None = None
+
+    if not concepts_done:
+        try:
+            prefetched_backlog = _backlog(bundle, run=run)
+            backlog_checked = True
+        except MaintError as exc:
+            backlog_error = str(exc)
+        else:
+            reviewable_concepts = _reviewable_concept_count(prefetched_backlog, state)
+            if reviewable_concepts == 0:
+                concepts_done = True
+
+    prefetched_triaged: dict | None = None
+    triage_checked = False
+    triage_unseen: int | None = 0 if triage_done else None
+    triage_error: str | None = None
+
+    if not triage_done:
+        seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
+        try:
+            prefetched_triaged = _triage_backlog(bundle, min(len(seen) + 1, 1000), run=run)
+            triage_checked = True
+        except MaintError as exc:
+            triage_error = str(exc)
+        else:
+            triage_unseen = _unseen_triage_count(prefetched_triaged, record)
+            if triage_unseen == 0:
+                triage_done = True
+
+    if concepts_done and triage_done:
+        return prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked
+
+    c_rem_min = _remaining_minutes(c_deadline)
+    t_rem_min = _remaining_minutes(t_deadline)
+    c_budget_left = max(0, state["max"] - len(state["taken"]))
+    t_budget_left = max(0, record["max"] - len(record["taken"]))
+    next_cmd = (
+        f"ai-wiki -b {bundle} review next --json"
+        if not concepts_done
+        else f"ai-wiki -b {bundle} review triage next --json"
+    )
+    parts: list[str] = []
+    if not concepts_done:
+        c_desc = f"concepts unfinished ({len(state['taken'])}/{state['max']} taken, {c_budget_left} budget left"
+        if c_rem_min is not None:
+            c_desc += f", ~{c_rem_min}m until concept_deadline"
+        if backlog_error:
+            c_desc += f", backlog check failed: {backlog_error})"
+        else:
+            c_desc += f", {reviewable_concepts} reviewable in backlog)"
+        parts.append(c_desc)
+    if not triage_done:
+        t_desc = f"triage unfinished ({len(record['taken'])}/{record['max']} taken, {t_budget_left} budget left"
+        if t_rem_min is not None:
+            t_desc += f", ~{t_rem_min}m until deadline"
+        if triage_error:
+            t_desc += f", triage backlog check failed: {triage_error})"
+        else:
+            t_desc += f", {triage_unseen} in backlog)"
+        parts.append(t_desc)
+    detail = {
+        "code": "premature_end",
+        "run": run,
+        "bundle": bundle,
+        "next": next_cmd,
+        "concepts": {
+            "done": concepts_done,
+            "taken": len(state["taken"]),
+            "max": state["max"],
+            "remaining_budget": c_budget_left,
+            "deadline": c_deadline,
+            "remaining_minutes": c_rem_min,
+            "reviewable_backlog": reviewable_concepts,
+            **({"error": backlog_error} if backlog_error else {}),
+        },
+        "triage": {
+            "done": triage_done,
+            "taken": len(record["taken"]),
+            "max": record["max"],
+            "remaining_budget": t_budget_left,
+            "deadline": t_deadline,
+            "remaining_minutes": t_rem_min,
+            "backlog": triage_unseen,
+            **({"error": triage_error} if triage_error else {}),
+        },
+    }
+    raise MaintError(
+        f"refusing to end run {run} early (lease kept): {'; '.join(parts)}; "
+        f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+        USAGE, detail=detail,
+    )
+
+
+def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | None = None) -> tuple[int, dict]:
     """Release the auditor lease and summarize the run from its recorded receipts."""
     state = maint._read(_folder(state_dir, run) / "review.json")
     if state is None:
         raise MaintError(f"run {run} has not begun here", USAGE)
     if bundle and bundle != state["bundle"]:
         raise MaintError(f"run {run} reviews bundle {state['bundle']!r}, not {bundle!r}", USAGE)
+    if early_reason is not None:
+        early_reason = early_reason.strip()
+        if not early_reason:
+            raise MaintError("--early-reason must be non-empty", USAGE)
+    record = _triage(state)
+    prefetched_backlog: dict | None = None
+    backlog_checked = False
+    prefetched_triaged: dict | None = None
+    triage_checked = False
+    if not state.get("human") and not early_reason:
+        prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked = _check_end_guard(state, record, run)
+    if early_reason:
+        state["early_reason"] = early_reason
+        _save(state_dir, state)
     try:
         released = maint._call("DELETE", "/maint/lease/auditor", bundle=state["bundle"], run=run)[1]
     except MaintError as exc:
         released = {"released": False, "error": str(exc)}
-    try:
-        remaining = _backlog(state["bundle"]).get("total")
-    except MaintError:
-        remaining = None
+    if backlog_checked:
+        remaining = prefetched_backlog.get("total") if prefetched_backlog is not None else None
+    else:
+        try:
+            remaining = _backlog(state["bundle"]).get("total")
+        except MaintError:
+            remaining = None
     outcomes = [row.get("outcome") for row in state["submitted"]]
-    record = _triage(state)
-    try:
-        triaged = _triage_backlog(state["bundle"], 1)
-    except MaintError:
-        triaged = None
+    if triage_checked:
+        triaged = prefetched_triaged
+    else:
+        try:
+            triaged = _triage_backlog(state["bundle"], 1)
+        except MaintError:
+            triaged = None
     # missed counts the reviews that reopened their item; void ones judged nothing (service/triage.py).
     verdicts = [(row.get("verdict"), row.get("status")) for row in record["submitted"]]
     if (maint._read(_pointer(state_dir, state["bundle"])) or {}).get("run") == run:
@@ -1191,6 +1412,7 @@ def end(state_dir: Path, bundle: str | None, run: str) -> tuple[int, dict]:
     except OSError:
         pruned = None
     return OK, {"run": run, "bundle": state["bundle"], "shadow": state.get("mode") == "codex",
+                **({"early_reason": early_reason} if early_reason else {}),
                 "workspaces_pruned": pruned, "reviewed": len(state["submitted"]),
                 **{name: outcomes.count(name) for name in VERDICTS},
                 "downgraded": sorted({row["downgrade"] for row in state["submitted"] if row.get("downgrade")}),
@@ -1257,8 +1479,11 @@ def add_parser(sub, common: dict) -> None:
                 "ai-wiki review submit", "ai-wiki review submit --dry-run --json")
     send.add_argument("--dry-run", action="store_true", help="ask the writer's verdict; commit nothing")
     send.add_argument("--wait", type=cli._positive, default=600, help="seconds to follow a queued job (default: 600)")
-    finish = verb("end", "release the lease and summarize the run", 'ai-wiki review end --run "$MULTICA_ISSUE_ID"')
+    finish = verb("end", "release the lease and summarize the run (exit 2 refuses premature end)",
+                  'ai-wiki review end --run "$MULTICA_ISSUE_ID"')
     finish.add_argument("--run", required=True, type=cli._run)
+    finish.add_argument("--early-reason",
+                        help="unrecoverable service/runtime error reason to allow ending early")
     triage_ = verbs.add_parser("triage", help="re-check the maintainer's skips and duplicates: next, verdict, submit",
                                command_path="ai-wiki review triage", epilog=cli._examples(
                                    "ai-wiki review triage next --json",
@@ -1313,7 +1538,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
         elif a.action == "triage":
             code, result = triage_submit(state_dir, selected)
         else:
-            code, result = end(state_dir, selected, a.run)
+            code, result = end(state_dir, selected, a.run, early_reason=a.early_reason)
     except (MaintError, workspace.WorkspaceError, OSError, ValueError) as exc:
         code = FAILED if isinstance(exc, (OSError, ValueError)) else exc.code
         if a.json:
