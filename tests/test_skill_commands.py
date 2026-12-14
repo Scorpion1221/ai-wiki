@@ -529,9 +529,9 @@ def test_installed_maintainer_skill_covers_deprecation_429_batching_and_incremen
 
 
 def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason(tmp_path: Path) -> None:
-    """2026-12-13 (0.3.65): 3/5 auditor runs on 2026-12-12 ended voluntarily with 79-116m left and 0 errors.
-    The auditor skill must forbid voluntary early exit, document exit 2 lease retention, and restrict
-    --early-reason strictly to unrecoverable service/runtime failures."""
+    """2026-12-13/14 (0.3.65 + 0.3.69): forbid voluntary early exit, hide --early-reason from §4 normal end,
+    and place --early-reason strictly in §5 troubleshooting with explicit prohibition against session/context/
+    execution budget excuses."""
     rows = skills.install(tmp_path)
     assert {row["status"] for row in rows} == {"installed"}
 
@@ -543,6 +543,13 @@ def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason
     end_section = _section(auditor, "## 4. End and report", "\n## 5. Blocked")
     assert "exit `2`" in end_section.lower()
     assert "lease" in end_section
-    assert "--early-reason" in end_section
-    assert "unrecoverable" in end_section.lower()
-    assert "never" in end_section.lower()
+    assert "--early-reason" not in end_section
+
+    blocked_section = _section(auditor, "## 5. Blocked", "\n## 6. Hard prohibitions")
+    assert "--early-reason" in blocked_section
+    assert "unrecoverable" in blocked_section.lower()
+    assert "recorded" in blocked_section.lower()
+    assert "budget" in blocked_section.lower()
+    assert "context" in blocked_section.lower()
+    assert "session" in blocked_section.lower()
+    assert "never" in blocked_section.lower()

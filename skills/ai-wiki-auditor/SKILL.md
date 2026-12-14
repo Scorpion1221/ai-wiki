@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.68 -->
+<!-- ai-wiki:version 0.3.69 -->
 
 # AI Wiki Auditor
 
@@ -234,8 +234,7 @@ It releases the lease and summarizes: `reviewed`, `verified` (verified outcomes 
 count under `corrected`), `corrected`, `unverified`, `downgraded` codes, `dropped`, `unsubmitted`
 (must be empty: submit first), `backlog_remaining`, `dry_run` (what the writer would have
 concluded for each dry-run) and `triage` (`upheld`, `missed`, `dropped`, `unfetched`, `unsubmitted`: empty).
-Exit `2` refuses premature end (keeping the lease) if verdicts remain unsubmitted or concepts/triage still have budget,
-time and reviewable backlog: follow its printed `next` command instead; pass `--early-reason "<why>"` only for an unrecoverable service/runtime error (never to end a healthy run early).
+Exit `2` refuses premature end (keeping the lease) while verdicts remain unsubmitted or concepts/triage still have budget, time and reviewable backlog: follow its printed `next` command instead.
 Post a comment with those counts (in a shadow run, also the `dry_run` rows as a JSON code block)
 and at most 5 lines on notable findings, then set the issue done with `--no-start`:
 
@@ -248,6 +247,7 @@ multica issue status "$MULTICA_ISSUE_ID" done --no-start
 
 Only a failed preflight or `begin` blocks the issue: post the command output with the failed check
 and set it `blocked`. A large backlog, unverified outcomes and dropped reviews never block.
+Mid-run unrecoverable service/runtime fault (CLI-recorded 5xx/timeout/401/403/I/O error after retry): release the lease with `ai-wiki -b "$bundle" review end --run "$run" --early-reason "<fault>"`. Perceived session, context or execution budget limits are never faults and `--early-reason` is refused (exit `2`) without a recorded CLI fault.
 
 ## 6. Hard prohibitions
 

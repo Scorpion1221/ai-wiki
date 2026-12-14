@@ -2419,12 +2419,12 @@ def test_review_evidence_classifies_derived_concepts_and_edge_cases(tmp_path: Pa
 # --- premature end guard (2026-12-13, 0.3.65) -----------------------------------------------------
 
 
-def test_review_end_refuses_premature_exit_keeps_lease_and_allows_early_reason(
+def test_review_end_refuses_premature_exit_keeps_lease_and_gates_early_reason(
     gate, capsys, monkeypatch,
 ) -> None:
-    """2026-12-12: 3/5 auditor runs ended early (42/3/20 of max 100) with 79-116m left and 0 errors.
-    `review end` must refuse with exit 2 and keep the lease/pointer/workspace when concepts remain,
-    while allowing explicit --early-reason (non-empty) and --as-human."""
+    """2026-12-12/13 (0.3.65 + 0.3.69): `review end` refuses with exit 2 and keeps lease/pointer/workspace
+    when concepts remain; healthy refusals do not advertise `--early-reason`; passing `--early-reason`
+    without a recorded/live fault (or with a session/budget excuse) is also refused with exit 2."""
     from aiwiki.service import maint_state as M
 
     tools = gate.tmp / "bin"
@@ -2455,10 +2455,18 @@ def test_review_end_refuses_premature_exit_keeps_lease_and_allows_early_reason(
     ptr = review_cli._pointer(state, "kb-a")
     assert ptr.is_file()
 
-    # 1. Refused while concept verdict is still unsubmitted (pending > 0); lease & pointer remain intact.
+    # 1. Refused while concept verdict is still unsubmitted (pending > 0); lease & pointer remain intact,
+    # and healthy refusal does not advertise --early-reason.
     code, refused_pending = wiki(capsys, "review", "end", "--run", RUN, "--state-dir", state)
     assert code == 2 and refused_pending["detail"]["code"] == "unsubmitted_verdicts", refused_pending
     assert "review submit" in refused_pending["detail"]["next"] and "review submit" in refused_pending["error"]
+    assert "--early-reason" not in refused_pending["error"]
+    # Fabricated --early-reason while verdicts are unsubmitted and 0 faults occurred is also refused.
+    code, ref_pend_er = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "writer 524 outage",
+                             "--state-dir", state)
+    assert code == 2 and ref_pend_er["detail"]["code"] == "early_reason_unverified", ref_pend_er
+    assert ref_pend_er["detail"]["reason_rejected"] == "no_recorded_fault"
+    assert "review submit" in ref_pend_er["detail"]["next"]
     assert ptr.is_file() and idx_file.is_file()
     assert M.active_lease(gate.writer, "auditor")["run"] == RUN
 
@@ -2466,7 +2474,8 @@ def test_review_end_refuses_premature_exit_keeps_lease_and_allows_early_reason(
     assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
     clock["now"] = start + timedelta(minutes=5)
 
-    # 2. Refused on premature end with structured detail & actionable next command; lease kept.
+    # 2. Refused on premature end with structured detail & actionable next command; lease kept;
+    # healthy refusal does NOT hint --early-reason.
     code, refused = wiki(capsys, "review", "end", "--run", RUN, "--state-dir", state)
     assert code == 2, refused
     detail = refused["detail"]
@@ -2477,23 +2486,72 @@ def test_review_end_refuses_premature_exit_keeps_lease_and_allows_early_reason(
     assert detail["concepts"]["remaining_budget"] == 9
     assert detail["concepts"]["remaining_minutes"] == 115
     assert detail["concepts"]["reviewable_backlog"] >= 1
-    assert "review next --json" in refused["error"] and "--early-reason" in refused["error"]
+    assert "review next --json" in refused["error"] and "--early-reason" not in refused["error"]
     assert ptr.is_file() and idx_file.is_file()
     assert M.active_lease(gate.writer, "auditor")["run"] == RUN
 
-    # 3. Empty/whitespace-only --early-reason is also refused without releasing the lease.
+    # 3. Empty/whitespace-only --early-reason is refused without releasing the lease.
     code, blank = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "   ", "--state-dir", state)
     assert code == 2 and "--early-reason must be non-empty" in blank["error"] and blank["detail"] is None, blank
     assert ptr.is_file() and M.active_lease(gate.writer, "auditor")["run"] == RUN
 
-    # 4. Non-empty --early-reason releases lease, records early_reason in review.json and JSON/TOON output.
+    # 4. Fabricated --early-reason (both WAIO-8015/8047 budget excuses AND fake technical outage) is refused
+    # when no CLI/service fault was recorded in this run.
+    for excuse, expected_rej in (
+        ("当前审计会话的执行预算耗尽，未完成剩余概念与 triage", "non_fault_excuse"),
+        ("本次会话执行预算不足以完成逐项证据审查，保留未审概念和分拣积压供后续轮次。", "non_fault_excuse"),
+        ("writer 524 outage", "no_recorded_fault"),
+    ):
+        code, blocked = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", excuse, "--state-dir", state)
+        assert code == 2, (excuse, blocked)
+        assert blocked["detail"]["code"] == "early_reason_unverified", blocked
+        assert blocked["detail"]["reason_rejected"] == expected_rej, blocked
+        assert blocked["detail"]["recorded_fault"] is None, blocked
+        assert blocked["detail"]["next"] == "ai-wiki -b kb-a review next --json", blocked
+        assert ptr.is_file() and idx_file.is_file()
+        assert M.active_lease(gate.writer, "auditor")["run"] == RUN
+
+    # 5. USAGE errors (exit 2) — both before and inside `_capture_fault` (e.g. `corrected` with unchanged file) —
+    # must NOT be recorded as faults or unlock --early-reason.
+    assert wiki(capsys, "review", "verdict", "metrics/not-taken.md", "verified", "--note", "bad",
+                "--state-dir", state)[0] == 2
+    assert wiki(capsys, "review", "verdict", taken["path"], "corrected", "--note", "unchanged",
+                "--state-dir", state)[0] == 2
+    assert wiki(capsys, "review", "next", "--path", METRIC, "--state-dir", state)[0] == 2
+    saved_pre = json.loads((review_cli._folder(state, RUN) / "review.json").read_text(encoding="utf-8"))
+    assert not saved_pre.get("active_fault") and not saved_pre.get("faults")
+    assert wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "writer 524 outage",
+                "--state-dir", state)[0] == 2
+
+    # 6. Once a genuine writer fault (524 on review next) is recorded, a non-fault budget excuse is still
+    # refused, while a real fault reason releases the lease and records early_reason + early_fault.
+    real_call = maint._call
+
+    def fail_next_524(method, route, **kwargs):
+        if route == "/audit/backlog":
+            raise maint.MaintError("GET /audit/backlog answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", fail_next_524)
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+
+    code, bad_excuse = wiki(capsys, "review", "end", "--run", RUN,
+                            "--early-reason", "当前审计会话的执行预算耗尽", "--state-dir", state)
+    assert code == 2 and bad_excuse["detail"]["code"] == "early_reason_unverified", bad_excuse
+    assert bad_excuse["detail"]["reason_rejected"] == "non_fault_excuse"
+    assert bad_excuse["detail"]["recorded_fault"]["status"] == 524
+    assert M.active_lease(gate.writer, "auditor")["run"] == RUN
+
     code, ended = wiki(capsys, "review", "end", "--run", RUN, "--early-reason", "writer 524 outage",
                        "--state-dir", state)
     assert code == 0 and ended["lease"]["released"] is True and ended["early_reason"] == "writer 524 outage", ended
+    assert ended["early_fault"]["verb"] == "next" and ended["early_fault"]["status"] == 524
     assert not ptr.is_file() and not idx_file.is_file()
     assert M.active_lease(gate.writer, "auditor") is None
     saved = json.loads((review_cli._folder(state, RUN) / "review.json").read_text(encoding="utf-8"))
     assert saved["early_reason"] == "writer 524 outage"
+    assert saved["early_fault"]["status"] == 524
     maint._print(ended, False, "end")
     assert "writer 524 outage" in capsys.readouterr().out
 
@@ -2656,7 +2714,11 @@ def test_review_end_guard_filters_cooldown_own_corrections_and_honors_concept_de
     code, ref_naive = wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)
     assert code == 2 and ref_naive["detail"]["code"] == "premature_end", ref_naive
     assert ref_naive["detail"]["concepts"]["remaining_minutes"] is None
-    assert wiki(capsys, "review", "end", "--run", "AUD-LATE", "--early-reason", "cleanup", "--state-dir", state)[0] == 0
+    # Release AUD-LATE cleanly by expiring its deadline (no fabricated --early-reason bypass).
+    late_rec["deadline"] = "2020-01-01T00:00:00Z"
+    late_rec["concept_deadline"] = "2020-01-01T00:00:00Z"
+    late_path.write_text(json.dumps(late_rec), encoding="utf-8")
+    assert wiki(capsys, "review", "end", "--run", "AUD-LATE", "--state-dir", state)[0] == 0
 
     # Originating run AUD-CORR after 13h (reviewable_at <= now, but corrected_run == "AUD-CORR") still passes!
     assert wiki(capsys, "review", "begin", "--run", "AUD-CORR", "--max", 10, "--state-dir", state)[0] == 0
@@ -2678,3 +2740,145 @@ def test_review_end_guard_filters_cooldown_own_corrections_and_honors_concept_de
     clock["now"] = start + timedelta(minutes=125)  # past 120m concept_deadline, before 150m deadline
     code, rep_cd = wiki(capsys, "review", "end", "--run", "AUD-CD", "--state-dir", state)
     assert code == 0 and rep_cd["lease"]["released"] is True and rep_cd["backlog_remaining"] == 1, rep_cd
+
+
+def test_review_early_reason_fault_lifecycle_recovery_and_live_faults(
+    gate, capsys, monkeypatch,
+) -> None:
+    """2026-12-14 (0.3.69): fault receipts track real CLI/writer/I/O failures across verbs:
+    (1) transient fault on `next` clears once a subsequent `next` succeeds;
+    (2) `next` fault is preserved across a hygiene `submit` flush of pending verdicts;
+    (3) `submit` exit 8 (TRANSIENT) records a fault that unlocks `--early-reason` even with pending verdicts,
+        and clears when `submit` later drains pending cleanly;
+    (4) direct `review end --early-reason` without prior fault succeeds when live `/audit/backlog` fails (no
+        duplicate doomed call), and technical terms like 'SSL context' / 'TLS session' / 'rate limit 429' pass;
+    (5) 403 PREFLIGHT on `submit` and OSError on `evidence` record faults."""
+    from aiwiki.service import maint_state as M
+
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    push(gate, METRIC, gate.read(METRIC).replace("# Summary", "# Summary\n\nUpdated 1.", 1))
+    push(gate, AI_STUDY, gate.read(AI_STUDY).replace("# Summary", "# Summary\n\nUpdated 2.", 1))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+    real_call = maint._call
+    real_submit = workspace.submit
+
+    # (1) Transient 502 on `next` clears after subsequent `next` succeeds.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-REC", "--max", 10, "--state-dir", state)[0] == 0
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog answered 502", status=502)) if r == "/audit/backlog"
+        else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+    rec_path = review_cli._folder(state, "AUD-REC") / "review.json"
+    assert json.loads(rec_path.read_text(encoding="utf-8"))["active_fault"]["status"] == 502
+    # Recover by taking a concept cleanly: active_fault clears, faults history stays.
+    code, taken1 = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, taken1
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert "active_fault" not in saved and len(saved["faults"]) == 1
+    # Now an --early-reason referencing the old recovered 502 MUST be refused.
+    assert wiki(capsys, "review", "verdict", taken1["path"], "unverified", "--note", "n", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    code, ref_rec = wiki(capsys, "review", "end", "--run", "AUD-REC", "--early-reason", "earlier 502",
+                         "--state-dir", state)
+    assert code == 2 and ref_rec["detail"]["code"] == "early_reason_unverified", ref_rec
+    assert ref_rec["detail"]["reason_rejected"] == "no_recorded_fault"
+
+    # (2) `next` 524 fault is preserved across a hygiene `submit` flush of pending verdicts.
+    code, taken2 = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, taken2
+    assert wiki(capsys, "review", "verdict", taken2["path"], "unverified", "--note", "n2", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog answered 524", status=524)) if r == "/audit/backlog"
+        else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+    # Flush the pending verdict cleanly: submit succeeds, but active_fault (verb='next') remains!
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    assert json.loads(rec_path.read_text(encoding="utf-8"))["active_fault"]["verb"] == "next"
+    code, ok_flush = wiki(capsys, "review", "end", "--run", "AUD-REC",
+                          "--early-reason", "SSL context / TLS session 524 timeout", "--state-dir", state)
+    assert code == 0 and ok_flush["lease"]["released"] is True and ok_flush["early_fault"]["verb"] == "next", ok_flush
+
+    # (3) `submit` exit 8 (TRANSIENT) records a fault, unlocks --early-reason with pending verdicts,
+    #     and clears when `submit` later drains pending cleanly.
+    push(gate, METRIC, gate.read(METRIC).replace("Updated 1.", "Updated 1b.", 1))
+    push(gate, AI_STUDY, gate.read(AI_STUDY).replace("Updated 2.", "Updated 2b.", 1))
+    assert wiki(capsys, "review", "begin", "--run", "AUD-SUB", "--max", 10, "--state-dir", state)[0] == 0
+    code, t_sub = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, t_sub
+    assert wiki(capsys, "review", "verdict", t_sub["path"], "unverified", "--note", "x", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(workspace, "submit", lambda *a, **kw: (502, {"detail": "bad gateway"}))
+    code, sub_err = wiki(capsys, "review", "submit", "--state-dir", state)
+    assert code == 8 and sub_err["pending"] == 1, sub_err
+    sub_rec = json.loads((review_cli._folder(state, "AUD-SUB") / "review.json").read_text(encoding="utf-8"))
+    assert sub_rec["active_fault"]["verb"] == "submit" and sub_rec["active_fault"]["code"] == 8
+    assert sub_rec["active_fault"]["status"] == 502
+    # Normal `review end` without --early-reason refuses (keeping lease) AND hints --early-reason since fault exists.
+    code, ref_sub = wiki(capsys, "review", "end", "--run", "AUD-SUB", "--state-dir", state)
+    assert code == 2 and ref_sub["detail"]["code"] == "unsubmitted_verdicts" and "--early-reason" in ref_sub["error"]
+    # Recover submit cleanly -> active_fault clears -> --early-reason is refused again.
+    monkeypatch.setattr(workspace, "submit", real_submit)
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 0
+    assert "active_fault" not in json.loads(
+        (review_cli._folder(state, "AUD-SUB") / "review.json").read_text(encoding="utf-8")
+    )
+    assert wiki(capsys, "review", "end", "--run", "AUD-SUB", "--early-reason", "submit 502",
+                "--state-dir", state)[0] == 2
+    # Now trigger 403 PREFLIGHT on submit -> fault recorded -> --early-reason with pending succeeds.
+    code, t_sub2 = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, t_sub2
+    assert wiki(capsys, "review", "verdict", t_sub2["path"], "unverified", "--note", "y", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(workspace, "submit", lambda *a, **kw: (403, {"detail": "scope revoked"}))
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 4
+    monkeypatch.setattr(workspace, "submit", real_submit)
+    code, end_403 = wiki(capsys, "review", "end", "--run", "AUD-SUB",
+                         "--early-reason", "rate limit 429 or 403 scope revoked", "--state-dir", state)
+    assert code == 0 and end_403["lease"]["released"] is True and end_403["unsubmitted"] == [t_sub2["path"]], end_403
+    assert end_403["early_fault"]["verb"] == "submit" and end_403["early_fault"]["status"] == 403
+
+    # (4) Direct `review end --early-reason` with no prior fault succeeds when live `/audit/backlog` fails,
+    #     short-circuiting before `/audit/backlog/triage` (inside guard) and making no duplicate `/audit/backlog` call.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-LIVE", "--max", 10, "--state-dir", state)[0] == 0
+    call_order: list[str] = []
+
+    def fail_live(method, route, **kwargs):
+        call_order.append(f"{method} {route}")
+        if route == "/audit/backlog":
+            raise maint.MaintError("GET /audit/backlog answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", fail_live)
+    code, end_live = wiki(capsys, "review", "end", "--run", "AUD-LIVE", "--early-reason", "live 524 on backlog",
+                          "--state-dir", state)
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert code == 0 and end_live["lease"]["released"] is True and end_live["backlog_remaining"] is None, end_live
+    assert end_live["early_fault"]["verb"] == "end" and end_live["early_fault"]["status"] == 524
+    assert call_order.count("GET /audit/backlog") == 1, call_order
+    # Lease releases right after the single failing /audit/backlog probe (no triage probe before DELETE).
+    assert call_order[:2] == ["GET /audit/backlog", "DELETE /maint/lease/auditor"], call_order
+    assert M.active_lease(gate.writer, "auditor") is None
+
+    # (5) OSError in `review evidence` records a fault and unlocks --early-reason; budget excuses still rejected.
+    push(gate, METRIC, gate.read(METRIC).replace("Updated 1b.", "Updated 1c.", 1))
+    push(gate, AI_STUDY, gate.read(AI_STUDY).replace("Updated 2b.", "Updated 2c.", 1))
+    assert wiki(capsys, "review", "begin", "--run", "AUD-IO", "--max", 10, "--state-dir", state)[0] == 0
+    code, t_io = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, t_io
+    monkeypatch.setattr(review_cli, "_related", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk I/O error")))
+    assert wiki(capsys, "review", "evidence", t_io["path"], "--state-dir", state)[0] == 1
+    assert wiki(capsys, "review", "end", "--run", "AUD-IO", "--early-reason", "execution budget exhausted",
+                "--state-dir", state)[0] == 2
+    assert wiki(capsys, "review", "end", "--run", "AUD-IO", "--early-reason", "context window full",
+                "--state-dir", state)[0] == 2
+    assert wiki(capsys, "review", "end", "--run", "AUD-IO", "--early-reason", "篇幅受限无法继续",
+                "--state-dir", state)[0] == 2
+    code, end_io = wiki(capsys, "review", "end", "--run", "AUD-IO", "--early-reason", "disk I/O error in evidence",
+                        "--state-dir", state)
+    assert code == 0 and end_io["lease"]["released"] is True and end_io["early_fault"]["verb"] == "evidence", end_io
