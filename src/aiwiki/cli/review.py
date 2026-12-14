@@ -39,7 +39,9 @@ import re
 import sqlite3
 import stat as stat_mod
 import sys
+import tarfile
 import time
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -80,6 +82,7 @@ _RELATED_SCHEMA = f"2-{sys.byteorder}-{array.array('I').itemsize}"
 _RELATED_RACY_NS = 2_000_000_000  # 2 s racy-clean guard, matching workspace._RACY_NS
 _RELATED_MAX_STALE_IDS = 500
 _MAX_FAULTS = 20
+_RUNTIME_ERRORS = (OSError, sqlite3.Error, tarfile.TarError, EOFError, zlib.error)
 # Self-imposed model/session budget excuses are never unrecoverable service/runtime faults
 # (2026-12-13: 2/6 post-0.3.65 runs bypassed `review end` with fabricated budget-exhausted text).
 _NON_FAULT_REASON = re.compile(
@@ -182,15 +185,19 @@ def begin(bundle: str, *, run: str, state_dir: Path, max_reviews: int, workspace
         try:
             pulled = workspace.pull(Path(state["workspace"]), bundle)
             found = _backlog(bundle)
-        except (MaintError, workspace.WorkspaceError, OSError) as exc:
+        except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS) as exc:
             with contextlib.suppress(MaintError):
                 maint._call("DELETE", "/maint/lease/auditor", bundle=bundle, run=run)
             return PREFLIGHT, {"run": run, "failed": "workspace", "error": str(exc)}
         state["mode"] = found.get("mode")  # codex: the writer still runs Codex audits, so this run shadows them
+        triage_failed = False
         try:
             triaged = _triage_backlog(bundle, 1)
         except MaintError:
             triaged = None  # the triage backlog never holds the concept reviews back
+            triage_failed = True
+        keep = _pending_submit_faults(state) + (("triage next",) if triage_failed else ())
+        _clear_fault(state, keep_verbs=keep)
         _save(state_dir, state)
         maint._write(_pointer(state_dir, bundle), {"run": run, "bundle": bundle})
     finally:
@@ -346,20 +353,19 @@ def _pending_submit_faults(state: dict) -> tuple[str, ...]:
 
 @contextlib.contextmanager
 def _capture_fault(state_dir: Path, state: dict, verb: str):
-    """Record genuine non-USAGE service/workspace/I/O failures from a review verb and re-raise."""
+    """Record genuine service/workspace/I/O failures from a review verb and re-raise."""
     from aiwiki.cli import workspace
 
     try:
         yield
     except MaintError as exc:
-        if exc.code != USAGE:
+        if exc.code != USAGE or exc.status is not None:
             _record_fault(state_dir, state, verb=verb, code=exc.code, status=exc.status, error=str(exc))
         raise
     except workspace.WorkspaceError as exc:
-        if exc.code != USAGE:
-            _record_fault(state_dir, state, verb=verb, code=exc.code, status=None, error=str(exc))
+        _record_fault(state_dir, state, verb=verb, code=exc.code, status=None, error=str(exc))
         raise
-    except (OSError, sqlite3.Error) as exc:
+    except _RUNTIME_ERRORS as exc:
         _record_fault(state_dir, state, verb=verb, code=FAILED, status=None, error=str(exc))
         raise
 
@@ -1098,7 +1104,14 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
                        if isinstance(error, dict)}
             if status is None or status >= 500:
                 code = TRANSIENT
-                detail_msg = answer.get("detail") if isinstance(answer, dict) else None
+                detail_msg = None
+                if isinstance(answer, dict):
+                    failure = answer.get("failure")
+                    detail_msg = (
+                        answer.get("detail")
+                        or answer.get("error")
+                        or (failure.get("message") if isinstance(failure, dict) else None)
+                    )
                 transient_fault = (status, str(detail_msg or f"the writer returned {status or 'no final answer'}"))
                 break
             if status in (401, 403):
@@ -1349,7 +1362,7 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     if transient_exc is not None:
         _record_fault(state_dir, state, verb="triage submit", code=TRANSIENT, status=transient_exc.status,
                       error=str(transient_exc), save=False)
-    elif refusal is not None and refusal.code != USAGE:
+    elif refusal is not None and (refusal.code != USAGE or refusal.status is not None):
         _record_fault(state_dir, state, verb="triage submit", code=refusal.code, status=refusal.status,
                       error=str(refusal), save=False)
     elif had_pending and not record["pending"]:
@@ -1458,7 +1471,7 @@ def _check_end_guard(
         except MaintError as exc:
             backlog_checked = True
             backlog_error = str(exc)
-            if exc.code != USAGE:
+            if exc.code != USAGE or exc.status is not None:
                 live_fault = _record_fault(state_dir, state, verb="end", code=exc.code, status=exc.status,
                                            error=str(exc))
         else:
@@ -1482,7 +1495,7 @@ def _check_end_guard(
         except MaintError as exc:
             triage_checked = True
             triage_error = str(exc)
-            if exc.code != USAGE:
+            if exc.code != USAGE or exc.status is not None:
                 live_fault = _record_fault(state_dir, state, verb="end", code=exc.code, status=exc.status,
                                            error=str(exc))
         else:
@@ -1605,12 +1618,15 @@ def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | No
                     active_fault=active_fault,
                     non_fault_excuse=non_fault_excuse,
                 )
-                early_fault = live_fault or active_fault
-    if early_reason:
-        state["early_reason"] = early_reason
-        if early_fault is not None:
-            state["early_fault"] = early_fault
-        _save(state_dir, state)
+                early_fault = None if non_fault_excuse else (live_fault or active_fault)
+    cleared_fault = state.pop("active_fault", None) is not None
+    if early_reason or cleared_fault:
+        if early_reason:
+            state["early_reason"] = early_reason
+            if early_fault is not None:
+                state["early_fault"] = early_fault
+        with contextlib.suppress(OSError):
+            _save(state_dir, state)
     try:
         released = maint._call("DELETE", "/maint/lease/auditor", bundle=state["bundle"], run=run)[1]
     except MaintError as exc:
@@ -1768,8 +1784,8 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = triage_submit(state_dir, selected)
         else:
             code, result = end(state_dir, selected, a.run, early_reason=a.early_reason)
-    except (MaintError, workspace.WorkspaceError, OSError, ValueError) as exc:
-        code = FAILED if isinstance(exc, (OSError, ValueError)) else exc.code
+    except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS, ValueError) as exc:
+        code = FAILED if isinstance(exc, (*_RUNTIME_ERRORS, ValueError)) else exc.code
         if a.json:
             print(json.dumps({"error": str(exc), "detail": getattr(exc, "detail", None)}, ensure_ascii=False))
             return code

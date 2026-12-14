@@ -2882,3 +2882,116 @@ def test_review_early_reason_fault_lifecycle_recovery_and_live_faults(
     code, end_io = wiki(capsys, "review", "end", "--run", "AUD-IO", "--early-reason", "disk I/O error in evidence",
                         "--state-dir", state)
     assert code == 0 and end_io["lease"]["released"] is True and end_io["early_fault"]["verb"] == "evidence", end_io
+
+
+def test_review_early_reason_handles_workspace_archive_http400_resume_and_save_errors(
+    gate, capsys, monkeypatch,
+) -> None:
+    """R1-1..R1-4 regression coverage:
+    - R1-1: damaged workspace.json (`WorkspaceError` default code=USAGE) and corrupt archive (`tarfile.ReadError`)
+      record active_fault and unlock `--early-reason` without raw traceback;
+    - R1-2: HTTP 400 (`MaintError` code=USAGE, status=400) from `/audit/backlog` records active_fault;
+    - R1-3: `end()` and resumed `review begin --run <id>` clear stale `active_fault` (keeping `faults` history);
+    - R1-4: `submit()` extracts `answer['error']`, and `end()` still releases the lease if `_save` raises OSError."""
+    import tarfile
+
+    from aiwiki.service import maint_state as M
+
+    tools = gate.tmp / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    push(gate, METRIC, gate.read(METRIC).replace("# Summary", "# Summary\n\nR1 test 1.", 1))
+    push(gate, AI_STUDY, gate.read(AI_STUDY).replace("# Summary", "# Summary\n\nR1 test 2.", 1))
+    gate.connect("auditor")
+    state = gate.tmp / "auditor-state"
+    real_call = maint._call
+    real_pull = workspace.pull
+    real_submit = workspace.submit
+
+    # R1-1a: damaged .ai-wiki/workspace.json raises WorkspaceError(code=USAGE=2) -> must record fault & unlock end.
+    code, begun = wiki(capsys, "review", "begin", "--run", "AUD-WS", "--max", 10, "--state-dir", state)
+    assert code == 0, begun
+    ws_meta = Path(begun["workspace"]) / workspace.META / "workspace.json"
+    ws_meta.write_text("{corrupt", encoding="utf-8")
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 2
+    saved_ws = json.loads((review_cli._folder(state, "AUD-WS") / "review.json").read_text(encoding="utf-8"))
+    assert saved_ws["active_fault"]["verb"] == "next" and saved_ws["active_fault"]["code"] == 2
+    code, end_ws = wiki(capsys, "review", "end", "--run", "AUD-WS", "--early-reason", "workspace.json corrupted",
+                        "--state-dir", state)
+    assert code == 0 and end_ws["lease"]["released"] is True and end_ws["early_fault"]["verb"] == "next", end_ws
+    # R1-3a: end() cleared active_fault while keeping early_fault & faults history.
+    saved_ws_after = json.loads((review_cli._folder(state, "AUD-WS") / "review.json").read_text(encoding="utf-8"))
+    assert "active_fault" not in saved_ws_after and saved_ws_after["early_fault"]["verb"] == "next"
+
+    # R1-1b: truncated/corrupt workspace archive (tarfile.ReadError) records fault & returns clean JSON exit 1.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-TAR", "--max", 10, "--state-dir", state)[0] == 0
+    push(gate, METRIC, gate.read(METRIC).replace("R1 test 1.", "R1 test 1b.", 1))
+    monkeypatch.setattr(workspace, "pull", lambda *a, **kw: (_ for _ in ()).throw(tarfile.ReadError("truncated tar")))
+    code, tar_err = wiki(capsys, "review", "next", "--state-dir", state)
+    monkeypatch.setattr(workspace, "pull", real_pull)
+    assert code == 1 and "truncated tar" in tar_err["error"], tar_err
+    code, end_tar = wiki(capsys, "review", "end", "--run", "AUD-TAR", "--early-reason", "corrupt workspace tarball",
+                         "--state-dir", state)
+    assert code == 0 and end_tar["lease"]["released"] is True and end_tar["early_fault"]["verb"] == "next", end_tar
+
+    # R1-2: HTTP 400 (code=USAGE, status=400) from /audit/backlog records fault in both `next` and live `end`.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-400", "--max", 10, "--state-dir", state)[0] == 0
+
+    def fail_400(method, route, **kwargs):
+        if route == "/audit/backlog":
+            raise maint.MaintError("GET /audit/backlog answered 400: bad proxy header", review_cli.USAGE, status=400)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", fail_400)
+    code, end_400 = wiki(capsys, "review", "end", "--run", "AUD-400", "--early-reason", "writer 400 proxy error",
+                         "--state-dir", state)
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert code == 0 and end_400["lease"]["released"] is True and end_400["early_fault"]["status"] == 400, end_400
+
+    # R1-3b: Attempt 1 crashes with active_fault on disk -> Attempt 2 resumes same --run via `review begin` ->
+    # begin proves workspace & backlog healthy and clears stale active_fault -> --early-reason is refused!
+    assert wiki(capsys, "review", "begin", "--run", "AUD-RES", "--max", 10, "--state-dir", state)[0] == 0
+    monkeypatch.setattr(maint, "_call", fail_400)
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 2
+    monkeypatch.setattr(maint, "_call", real_call)
+    res_path = review_cli._folder(state, "AUD-RES") / "review.json"
+    assert json.loads(res_path.read_text(encoding="utf-8"))["active_fault"]["status"] == 400
+    assert wiki(capsys, "review", "begin", "--run", "AUD-RES", "--max", 10, "--state-dir", state)[0] == 0
+    res_after = json.loads(res_path.read_text(encoding="utf-8"))
+    assert "active_fault" not in res_after and len(res_after["faults"]) == 1
+    assert wiki(capsys, "review", "end", "--run", "AUD-RES", "--early-reason", "stale 400",
+                "--state-dir", state)[0] == 2
+
+    # R1-4: submit() extracts answer['error'], and end() still releases lease even if _save raises OSError.
+    code, t_r4 = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, t_r4
+    assert wiki(capsys, "review", "verdict", t_r4["path"], "unverified", "--note", "z", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(workspace, "submit", lambda *a, **kw: (None, {"error": "connection reset by peer"}))
+    assert wiki(capsys, "review", "submit", "--state-dir", state)[0] == 8
+    monkeypatch.setattr(workspace, "submit", real_submit)
+    saved_r4 = json.loads(res_path.read_text(encoding="utf-8"))
+    assert "connection reset by peer" in saved_r4["active_fault"]["error"]
+    real_save = review_cli._save
+    monkeypatch.setattr(review_cli, "_save", lambda *a, **kw: (_ for _ in ()).throw(OSError("read-only fs")))
+    code, end_ro = wiki(capsys, "review", "end", "--run", "AUD-RES", "--early-reason", "connection reset",
+                        "--state-dir", state)
+    monkeypatch.setattr(review_cli, "_save", real_save)
+    assert code == 0 and end_ro["lease"]["released"] is True and M.active_lease(gate.writer, "auditor") is None, end_ro
+
+    # R1-3c: Normal `review end` (without --early-reason, e.g. after deadline) also clears stale active_fault.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-END-CLR", "--max", 1, "--state-dir", state)[0] == 0
+    clr_path = review_cli._folder(state, "AUD-END-CLR") / "review.json"
+    monkeypatch.setattr(maint, "_call", fail_400)
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 2
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert json.loads(clr_path.read_text(encoding="utf-8"))["active_fault"]["status"] == 400
+    clr_data = json.loads(clr_path.read_text(encoding="utf-8"))
+    clr_data["concepts_done"] = "deadline"
+    clr_data["triage_done"] = "deadline"
+    clr_path.write_text(json.dumps(clr_data), encoding="utf-8")
+    code, end_clr = wiki(capsys, "review", "end", "--run", "AUD-END-CLR", "--state-dir", state)
+    assert code == 0 and end_clr["lease"]["released"] is True, end_clr
+    assert "active_fault" not in json.loads(clr_path.read_text(encoding="utf-8"))
