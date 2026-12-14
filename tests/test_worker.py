@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import shlex
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -471,3 +475,210 @@ def test_recover_reconciles_all_running_jobs_before_enqueuing_queued(tmp_path: P
     worker.recover([bundle])
 
     assert events == ["reconcile", "enqueue"]
+
+
+def test_gc_auto_config_enforces_memory_and_pack_bounds(tmp_path: Path) -> None:
+    """GC_AUTO must bound delta window, delta cache, big-pack preservation, and packed-git mmap
+    without lowering core.bigFileThreshold or pack.depth (which cause severe pack bloat)."""
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    # Set conflicting local repo config to prove GC_AUTO -c flags override it.
+    _git(repo, "config", "gc.auto", "0")
+    _git(repo, "config", "pack.threads", "8")
+
+    expected = {
+        "gc.auto": "256",
+        "gc.autoPackLimit": "10",
+        "gc.autoDetach": "false",
+        "gc.bigPackThreshold": "128m",
+        "pack.threads": "1",
+        "pack.windowMemory": "128m",
+        "pack.deltaCacheSize": "64m",
+        "core.packedGitLimit": "128m",
+        "core.packedGitWindowSize": "32m",
+    }
+    for key, value in expected.items():
+        res = subprocess.run(
+            ["git", "-C", str(repo), *worker.curate.GC_AUTO, "config", "--get", key],
+            check=True, capture_output=True, text=True,
+        )
+        assert res.stdout.strip() == value, f"{key}: expected {value!r}, got {res.stdout.strip()!r}"
+
+    joined = " ".join(worker.curate.GC_AUTO)
+    assert "bigFileThreshold" not in joined
+    assert "pack.depth" not in joined
+    assert worker.curate.GC_TIMEOUT_S >= 300
+    assert worker.curate.GC_TIMEOUT_S > worker.curate.GIT_TIMEOUT_S
+
+
+def test_gc_auto_runs_cleanly_and_packs_real_repo(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """_gc_auto packs loose objects on a real repo using GC_AUTO, returns True, and emits no warnings."""
+    repo, _bundle, _remote, _base = _repo(tmp_path)
+    # Commit reachable files until objects/17 holds >=2 loose objects so gc.auto=256 triggers.
+    d17 = repo / ".git" / "objects" / "17"
+    i = 0
+    while not d17.is_dir() or len(list(d17.iterdir())) < 2:
+        i += 1
+        candidate = f"gc-pack-file-{i}\n"
+        oid = subprocess.check_output(
+            ["git", "-C", str(repo), "hash-object", "--stdin"], input=candidate, text=True,
+        ).strip()
+        if oid.startswith("17"):
+            (repo / f"f{i}.txt").write_text(candidate, encoding="utf-8")
+            _git(repo, "add", f"f{i}.txt")
+            _git(repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", f"add f{i}")
+            assert i < 5000
+
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok = worker.curate._gc_auto(repo)
+
+    assert ok is True
+    assert not caplog.records
+    counts = dict(
+        line.split(": ", 1)
+        for line in _git(repo, "count-objects", "-v").splitlines()
+        if ": " in line
+    )
+    assert int(counts["packs"]) >= 1
+    assert int(counts["count"]) == 0
+    assert worker.curate._git(repo, "config", "gc.auto").stdout.strip() == "0"
+
+
+def test_gc_auto_logs_warning_and_returns_false_on_nonzero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Non-zero git gc exit returns False, passes every GC_AUTO flag, and logs a redacted WARNING."""
+    argv_file = tmp_path / "argv.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        f"#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" > {shlex.quote(str(argv_file))}\n"
+        f"echo 'fatal: pack failed Authorization: Bearer secret-tok-12345' >&2\n"
+        f"exit 128\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    repo = tmp_path / "my-bundle"
+    repo.mkdir()
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok = worker.curate._gc_auto(repo)
+
+    assert ok is False
+    assert argv_file.read_text(encoding="utf-8").splitlines() == [
+        "-C", str(repo), *worker.curate.GC_AUTO, "gc", "--auto", "--quiet",
+    ]
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.WARNING
+    assert "my-bundle" in rec.message
+    assert "rc=128" in rec.message
+    assert "secret-tok-12345" not in rec.message
+
+
+def test_gc_auto_timeout_kills_process_group_and_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeout kills both git child and spawned grandchild processes and logs a WARNING."""
+    pid_file = tmp_path / "grandchild.pid"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    py = shlex.quote(sys.executable)
+    fake_git.write_text(
+        f"#!/bin/sh\n"
+        f"{py} -c 'import time; time.sleep(60)' &\n"
+        f"echo $! > {shlex.quote(str(pid_file))}\n"
+        f"exec {py} -c 'import time; time.sleep(60)'\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    repo = tmp_path / "slow-bundle"
+    repo.mkdir()
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok = worker.curate._gc_auto(repo, timeout=0.5)
+
+    assert ok is False
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "timed out" in caplog.records[0].message
+    assert "slow-bundle" in caplog.records[0].message
+    assert "limit=0.5s" in caplog.records[0].message
+
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"grandchild pid {grandchild_pid} survived _gc_auto timeout"
+
+
+def test_gc_auto_logs_warning_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def boom(*_args, **_kwargs):
+        raise OSError("git executable missing")
+
+    monkeypatch.setattr(worker.curate.subprocess, "Popen", boom)
+    repo = tmp_path / "missing-git-bundle"
+    repo.mkdir()
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok = worker.curate._gc_auto(repo)
+
+    assert ok is False
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "missing-git-bundle" in caplog.records[0].message
+    assert "failed to start" in caplog.records[0].message
+
+
+def test_pack_after_push_logs_warning_instead_of_swallowing_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Housekeeping exceptions in _pack_after_push must log WARNING rather than silently passing."""
+    job_path = tmp_path / "j1.json"
+    job_path.write_text(json.dumps({"status": "done", "git": {"pushed": True}}), encoding="utf-8")
+
+    def boom(_bundle: Path) -> bool:
+        raise RuntimeError("disk full Authorization: Bearer topsecret-999")
+
+    monkeypatch.setattr(worker.curate, "_gc_auto", boom)
+    with caplog.at_level(logging.WARNING, logger="aiwiki.service.worker"):
+        worker._pack_after_push(tmp_path, job_path)
+
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.WARNING
+    assert tmp_path.name in rec.message
+    assert "j1.json" in rec.message
+    assert "disk full" in rec.message
+    assert "topsecret-999" not in rec.message
+
+    # Missing job file or non-pushed job should not emit warnings.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="aiwiki.service.worker"):
+        worker._pack_after_push(tmp_path, tmp_path / "does-not-exist.json")
+        unpushed = tmp_path / "unpushed.json"
+        unpushed.write_text(json.dumps({"status": "done", "git": {"pushed": False}}), encoding="utf-8")
+        worker._pack_after_push(tmp_path, unpushed)
+    assert not caplog.records
+
+    # Corrupt JSON should log a WARNING rather than crashing or failing silently.
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not-json", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="aiwiki.service.worker"):
+        worker._pack_after_push(tmp_path, corrupt)
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "corrupt.json" in caplog.records[0].message

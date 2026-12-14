@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -65,9 +66,14 @@ from .policy import (
 from .policy import _instant as _instant  # re-exported: callers use curate._instant
 
 _AGENT_TIMEOUTS = load_agent_timeouts()
+_log = logging.getLogger(__name__)
 TIMEOUT_S = _AGENT_TIMEOUTS["timeout_s"]
 REPAIR_TIMEOUT_S = _AGENT_TIMEOUTS["repair_timeout_s"]
 GIT_TIMEOUT_S = 120
+# Post-push `git gc --auto` takes ~43-85 s on the ~200k-object / ~49 MiB viz.html production
+# repo when idle and can exceed GIT_TIMEOUT_S under host CPU contention; keep a wider ceiling
+# so consolidation finishes cleanly instead of aborting mid-repack.
+GC_TIMEOUT_S = 300
 REBASE_CONFLICT = "rebase conflict; retry from remote"
 AGENT_HEARTBEAT_S = 15
 AGENT_RUNTIME = "codex"
@@ -356,9 +362,23 @@ def _cleanup_recovery_source(bundle: Path, job: dict) -> None:
 # packs between transactions instead (_gc_auto).
 _NO_AUTO_GC = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # Git estimates the loose count from one of its 256 object directories, so no threshold below 256
-# acts sooner: a pack every 25-50 commits, 1.4-1.8 s and ~150 MB of child memory in the production
-# image (a thread per CPU took 330 MB). autoPackLimit folds those packs into one now and then.
-GC_AUTO = ("-c", "gc.auto=256", "-c", "gc.autoPackLimit=10", "-c", "gc.autoDetach=false", "-c", "pack.threads=1")
+# acts sooner. Unbounded delta-window and pack-mmap memory caused autoPackLimit full repacks of
+# the ~49 MiB viz.html history to spike to ~1.26 GiB anon RSS and OOM-kill the 2 GiB writer cgroup.
+# Keep single-threaded packing, cap the delta window at 128 MiB (enough for one ~49 MiB blob +
+# its delta index without falling off the delta-eviction cliff measured at <=100 MiB) and delta
+# cache at 64 MiB, bound packed-git mmap windows to curb cgroup file-cache reclaim pressure, and
+# keep large historical packs (>=128 MiB) untouched during autoPackLimit consolidation.
+GC_AUTO = (
+    "-c", "gc.auto=256",
+    "-c", "gc.autoPackLimit=10",
+    "-c", "gc.autoDetach=false",
+    "-c", "gc.bigPackThreshold=128m",
+    "-c", "pack.threads=1",
+    "-c", "pack.windowMemory=128m",
+    "-c", "pack.deltaCacheSize=64m",
+    "-c", "core.packedGitLimit=128m",
+    "-c", "core.packedGitWindowSize=32m",
+)
 
 
 # One SSH connection to the bundle's remote, shared by the writer's fetches and pushes (2026-11-06):
@@ -402,9 +422,66 @@ def _git(root: Path, *args: str, t: int = GIT_TIMEOUT_S) -> subprocess.Completed
                           env=env)
 
 
-def _gc_auto(root: Path) -> None:
-    """``git gc --auto`` in the foreground, between transactions only (``_NO_AUTO_GC``)."""
-    _git(root, *GC_AUTO, "gc", "--auto", "--quiet")
+def _gc_auto(root: Path, *, timeout: float | None = None) -> bool:
+    """``git gc --auto`` in the foreground, between transactions only (``_NO_AUTO_GC``).
+
+    Runs in its own process group so a timeout terminates ``git repack`` and
+    ``git pack-objects`` grandchildren too. Failures are logged as WARNING and never
+    raise so housekeeping cannot interrupt the worker queue.
+    """
+    limit = GC_TIMEOUT_S if timeout is None else timeout
+    command = ["git", "-C", str(root), *GC_AUTO, "gc", "--auto", "--quiet"]
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        _log.warning("git gc --auto failed to start for %s: %s", root.name, redact(str(exc))[:300])
+        return False
+    try:
+        stdout, stderr = process.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _terminate_agent_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+        elapsed = time.monotonic() - started
+        detail = redact((stderr or stdout or "").strip())[-500:]
+        _log.warning(
+            "git gc --auto timed out after %.1fs for %s (limit=%ss)%s",
+            elapsed,
+            root.name,
+            limit,
+            f": {detail}" if detail else "",
+        )
+        return False
+    except BaseException:
+        _terminate_agent_group(process)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        raise
+    if process.returncode != 0:
+        elapsed = time.monotonic() - started
+        detail = redact((stderr or stdout or "").strip())[-500:] or "no output"
+        _log.warning(
+            "git gc --auto failed for %s (rc=%d, elapsed=%.1fs): %s",
+            root.name,
+            process.returncode,
+            elapsed,
+            detail,
+        )
+        return False
+    return True
 
 
 def _repo_root(path: Path) -> Path | None:

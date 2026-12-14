@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import os
 import queue
 import re
@@ -35,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..runtime import audit, changeset, curate, revert
-from ..runtime.failure import classify, failure
+from ..runtime.failure import classify, failure, redact
 from . import bundle as B
 from . import inbox
 from . import ingest as I
@@ -43,6 +44,7 @@ from . import maint_state as M
 
 PRIORITY = {"changeset": 0, "revert": 0, "intake": 0, "audit": 1, "ingest": 2}  # lower runs first
 CODEX_KINDS = ("audit", "ingest")  # the kinds a Codex agent runs: never queued under AIWIKI_LLM=off
+_log = logging.getLogger(__name__)
 # Installed by the app (design §2.11): the bundles whose changesets commit (none while
 # AIWIKI_DISABLE=changesets), and whether a principal may still propose one to a bundle.
 # A queued changeset is checked again when it runs, so a rollback or a revoked principal
@@ -445,13 +447,20 @@ def _pack_after_push(bundle: Path, job_path: Path) -> None:
     released, so no request waits for it, and the worker that runs every transaction runs it
     under the writer lock, so none snapshots .git meanwhile. Reads need neither: gc leaves the
     working tree alone, and an object stays readable while it moves into a pack."""
+    if not job_path.is_file():
+        return
     try:
         job = json.loads(job_path.read_text(encoding="utf-8"))
         if job.get("status") == "done" and (job.get("git") or {}).get("pushed"):
             with _mutation_lock:
                 curate._gc_auto(bundle)
-    except Exception:  # noqa: BLE001 — housekeeping: a failed gc only waits for the next push
-        pass
+    except Exception as exc:  # noqa: BLE001 — housekeeping: a failed gc only waits for the next push
+        _log.warning(
+            "post-push git gc failed for %s (%s): %s",
+            bundle.name,
+            job_path.name,
+            redact(str(exc))[:300],
+        )
 
 
 def _run_intake(bundle: Path, job_path: Path) -> None:
