@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -504,8 +505,8 @@ def test_gc_auto_config_enforces_memory_and_pack_bounds(tmp_path: Path) -> None:
         )
         assert res.stdout.strip() == value, f"{key}: expected {value!r}, got {res.stdout.strip()!r}"
 
-    joined = " ".join(worker.curate.GC_AUTO)
-    assert "bigFileThreshold" not in joined
+    joined = " ".join(worker.curate.GC_AUTO).lower()
+    assert "bigfilethreshold" not in joined
     assert "pack.depth" not in joined
     assert worker.curate.GC_TIMEOUT_S >= 300
     assert worker.curate.GC_TIMEOUT_S > worker.curate.GIT_TIMEOUT_S
@@ -519,6 +520,7 @@ def test_gc_auto_runs_cleanly_and_packs_real_repo(tmp_path: Path, caplog: pytest
     i = 0
     while not d17.is_dir() or len(list(d17.iterdir())) < 2:
         i += 1
+        assert i < 5000
         candidate = f"gc-pack-file-{i}\n"
         oid = subprocess.check_output(
             ["git", "-C", str(repo), "hash-object", "--stdin"], input=candidate, text=True,
@@ -527,7 +529,6 @@ def test_gc_auto_runs_cleanly_and_packs_real_repo(tmp_path: Path, caplog: pytest
             (repo / f"f{i}.txt").write_text(candidate, encoding="utf-8")
             _git(repo, "add", f"f{i}.txt")
             _git(repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", f"add f{i}")
-            assert i < 5000
 
     with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
         ok = worker.curate._gc_auto(repo)
@@ -576,23 +577,44 @@ def test_gc_auto_logs_warning_and_returns_false_on_nonzero_exit(
     assert rec.levelno == logging.WARNING
     assert "my-bundle" in rec.message
     assert "rc=128" in rec.message
+    assert "fatal: pack failed" in rec.message
+    assert "<redacted>" in rec.message
     assert "secret-tok-12345" not in rec.message
+
+    # Whitespace-only stderr must not mask stdout, and non-UTF-8 bytes must not raise.
+    caplog.clear()
+    py_emit = "import sys; sys.stderr.buffer.write(b'   \\n'); sys.stdout.buffer.write(b'stdout-msg \\xff ok\\n')"
+    fake_git.write_text(
+        f"#!/bin/sh\n"
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(py_emit)}\n"
+        f"exit 1\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok_bin = worker.curate._gc_auto(repo)
+    assert ok_bin is False
+    assert len(caplog.records) == 1
+    assert "stdout-msg" in caplog.records[0].message
 
 
 def test_gc_auto_timeout_kills_process_group_and_logs_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Timeout kills both git child and spawned grandchild processes and logs a WARNING."""
+    """Timeout kills both git child and spawned grandchild processes and logs a redacted WARNING."""
     pid_file = tmp_path / "grandchild.pid"
+    pid_tmp = tmp_path / "grandchild.pid.tmp"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_git = fake_bin / "git"
-    py = shlex.quote(sys.executable)
+    q_tmp = shlex.quote(str(pid_tmp))
+    q_pid = shlex.quote(str(pid_file))
     fake_git.write_text(
         f"#!/bin/sh\n"
-        f"{py} -c 'import time; time.sleep(60)' &\n"
-        f"echo $! > {shlex.quote(str(pid_file))}\n"
-        f"exec {py} -c 'import time; time.sleep(60)'\n",
+        f"echo 'repacking Authorization: Bearer timeout-secret-77' >&2\n"
+        f"sleep 60 &\n"
+        f"printf '%s\\n' \"$!\" > {q_tmp} && mv {q_tmp} {q_pid}\n"
+        f"exec sleep 60\n",
         encoding="utf-8",
     )
     fake_git.chmod(0o755)
@@ -600,28 +622,143 @@ def test_gc_auto_timeout_kills_process_group_and_logs_warning(
 
     repo = tmp_path / "slow-bundle"
     repo.mkdir()
+    grandchild_pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+            ok = worker.curate._gc_auto(repo, timeout=1.0)
+
+        assert ok is False
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert caplog.records[0].levelno == logging.WARNING
+        assert "timed out" in msg
+        assert "slow-bundle" in msg
+        assert "limit=1.0s" in msg
+        assert "repacking" in msg
+        assert "<redacted>" in msg
+        assert "timeout-secret-77" not in msg
+
+        assert pid_file.is_file()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert not alive, f"grandchild pid {grandchild_pid} survived _gc_auto timeout"
+    finally:
+        if grandchild_pid is not None:
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_gc_auto_timeout_cleanup_handles_killpg_eperm_and_closes_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PermissionError from os.killpg or post-SIGKILL wait timeout must not escape _gc_auto or leak pipes."""
+    closed: list[str] = []
+    calls: list[str] = []
+
+    class FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    class FakeProc:
+        pid = 999999
+        returncode = None
+
+        def __init__(self) -> None:
+            self.stdout = FakeStream("stdout")
+            self.stderr = FakeStream("stderr")
+            self._comm = 0
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self) -> None:
+            calls.append("terminate")
+
+        def kill(self) -> None:
+            calls.append("kill")
+
+        def wait(self, timeout=None):
+            calls.append(f"wait:{timeout}")
+            raise subprocess.TimeoutExpired(["git"], timeout or 0)
+
+        def communicate(self, timeout=None):
+            self._comm += 1
+            raise subprocess.TimeoutExpired(
+                ["git"], timeout or 0, output=b"", stderr=b"partial Authorization: Bearer leak-42",
+            )
+
+    monkeypatch.setattr(worker.curate.subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+    monkeypatch.setattr(worker.curate.os, "killpg", lambda *_a: (_ for _ in ()).throw(PermissionError("EPERM")))
+
+    repo = tmp_path / "eperm-bundle"
+    repo.mkdir()
     with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
-        ok = worker.curate._gc_auto(repo, timeout=0.5)
+        ok = worker.curate._gc_auto(repo, timeout=0.1)
 
     assert ok is False
+    assert "terminate" in calls
+    assert "kill" in calls
+    assert sorted(closed) == ["stderr", "stdout"]
     assert len(caplog.records) == 1
-    assert caplog.records[0].levelno == logging.WARNING
-    assert "timed out" in caplog.records[0].message
-    assert "slow-bundle" in caplog.records[0].message
-    assert "limit=0.5s" in caplog.records[0].message
+    msg = caplog.records[0].message
+    assert "eperm-bundle" in msg
+    assert "partial" in msg
+    assert "<redacted>" in msg
+    assert "leak-42" not in msg
 
-    assert pid_file.is_file()
-    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    alive = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(grandchild_pid, 0)
-            time.sleep(0.05)
-        except ProcessLookupError:
-            alive = False
-            break
-    assert not alive, f"grandchild pid {grandchild_pid} survived _gc_auto timeout"
+
+def test_gc_auto_communicate_oserror_terminates_and_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An OSError during communicate() cleans up the process group, closes pipes, and returns False."""
+    terminated: list[int] = []
+    closed: list[str] = []
+
+    class FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    class FakeProc:
+        pid = 888888
+        returncode = None
+
+        def __init__(self) -> None:
+            self.stdout = FakeStream("stdout")
+            self.stderr = FakeStream("stderr")
+
+        def communicate(self, timeout=None):
+            raise OSError("broken pipe")
+
+    monkeypatch.setattr(worker.curate.subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+    monkeypatch.setattr(worker.curate, "_terminate_agent_group", lambda proc: terminated.append(proc.pid))
+
+    repo = tmp_path / "ioerr-bundle"
+    repo.mkdir()
+    with caplog.at_level(logging.WARNING, logger="aiwiki.runtime.curate"):
+        ok = worker.curate._gc_auto(repo)
+
+    assert ok is False
+    assert terminated == [888888]
+    assert sorted(closed) == ["stderr", "stdout"]
+    assert len(caplog.records) == 1
+    assert "io error" in caplog.records[0].message
+    assert "broken pipe" in caplog.records[0].message
 
 
 def test_gc_auto_logs_warning_on_oserror(
@@ -682,3 +819,16 @@ def test_pack_after_push_logs_warning_instead_of_swallowing_exception(
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.WARNING
     assert "corrupt.json" in caplog.records[0].message
+
+    # Non-ENOENT OSError from Path.is_file() must also be caught inside try/except so the worker thread survives.
+    caplog.clear()
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file",
+        lambda self: (_ for _ in ()).throw(PermissionError("EACCES")) if self == job_path else orig_is_file(self),
+    )
+    with caplog.at_level(logging.WARNING, logger="aiwiki.service.worker"):
+        worker._pack_after_push(tmp_path, job_path)
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "EACCES" in caplog.records[0].message

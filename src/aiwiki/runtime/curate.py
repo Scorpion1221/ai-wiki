@@ -225,11 +225,19 @@ def _image_attachments(path: Path) -> list[Path]:
 
 
 def _terminate_agent_group(process: subprocess.Popen, grace_s: float = 5.0) -> None:
-    """Terminate the whole Codex session, including native/tool child processes."""
+    """Terminate a session leader and its process group, tolerating exited/zombie leaders."""
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
-        return
+        if process.poll() is None:
+            process.terminate()
+        else:
+            return
+    except PermissionError:
+        # On macOS/Darwin os.killpg raises EPERM when the session leader has exited or is an
+        # unreaped zombie; fall back to terminating the direct child if it is still running.
+        if process.poll() is None:
+            process.terminate()
     try:
         process.wait(timeout=grace_s)
     except subprocess.TimeoutExpired:
@@ -239,10 +247,14 @@ def _terminate_agent_group(process: subprocess.Popen, grace_s: float = 5.0) -> N
         # the original process group even when the parent has already been reaped.
         os.killpg(process.pid, 0)
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
+    except (ProcessLookupError, PermissionError):
+        if process.poll() is None:
+            process.kill()
     if process.poll() is None:
-        process.wait(timeout=grace_s)
+        try:
+            process.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _agent_process(
@@ -438,50 +450,64 @@ def _gc_auto(root: Path, *, timeout: float | None = None) -> bool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,
         )
     except OSError as exc:
         _log.warning("git gc --auto failed to start for %s: %s", root.name, redact(str(exc))[:300])
         return False
     try:
-        stdout, stderr = process.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        _terminate_agent_group(process)
         try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
-        elapsed = time.monotonic() - started
-        detail = redact((stderr or stdout or "").strip())[-500:]
-        _log.warning(
-            "git gc --auto timed out after %.1fs for %s (limit=%ss)%s",
-            elapsed,
-            root.name,
-            limit,
-            f": {detail}" if detail else "",
-        )
-        return False
-    except BaseException:
-        _terminate_agent_group(process)
+            stdout, stderr = process.communicate(timeout=limit)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_agent_group(process)
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                stdout, stderr = exc.output, exc.stderr
+            elapsed = time.monotonic() - started
+            detail = output_tail(stdout, stderr, limit=500) or output_tail(exc.output, exc.stderr, limit=500)
+            _log.warning(
+                "git gc --auto timed out after %.1fs for %s (limit=%ss)%s",
+                elapsed,
+                root.name,
+                limit,
+                f": {detail}" if detail else "",
+            )
+            return False
+        except OSError as exc:
+            _terminate_agent_group(process)
+            elapsed = time.monotonic() - started
+            _log.warning(
+                "git gc --auto io error after %.1fs for %s: %s",
+                elapsed,
+                root.name,
+                redact(str(exc))[:300],
+            )
+            return False
+        except BaseException:
+            _terminate_agent_group(process)
+            raise
+        if process.returncode != 0:
+            elapsed = time.monotonic() - started
+            detail = output_tail(stdout, stderr, limit=500) or "no output"
+            _log.warning(
+                "git gc --auto failed for %s (rc=%d, elapsed=%.1fs): %s",
+                root.name,
+                process.returncode,
+                elapsed,
+                detail,
+            )
+            return False
+        return True
+    finally:
         for stream in (process.stdout, process.stderr):
             if stream is not None:
-                stream.close()
-        raise
-    if process.returncode != 0:
-        elapsed = time.monotonic() - started
-        detail = redact((stderr or stdout or "").strip())[-500:] or "no output"
-        _log.warning(
-            "git gc --auto failed for %s (rc=%d, elapsed=%.1fs): %s",
-            root.name,
-            process.returncode,
-            elapsed,
-            detail,
-        )
-        return False
-    return True
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _repo_root(path: Path) -> Path | None:

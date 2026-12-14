@@ -447,9 +447,9 @@ def _pack_after_push(bundle: Path, job_path: Path) -> None:
     released, so no request waits for it, and the worker that runs every transaction runs it
     under the writer lock, so none snapshots .git meanwhile. Reads need neither: gc leaves the
     working tree alone, and an object stays readable while it moves into a pack."""
-    if not job_path.is_file():
-        return
     try:
+        if not job_path.is_file():
+            return
         job = json.loads(job_path.read_text(encoding="utf-8"))
         if job.get("status") == "done" and (job.get("git") or {}).get("pushed"):
             with _mutation_lock:
