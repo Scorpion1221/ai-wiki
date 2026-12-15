@@ -595,9 +595,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now", help="end of the window, RFC 3339 (default: now)")
     p.add_argument("--hours", type=float, default=24, help="window length (default 24)")
     t = p.add_argument_group("expectations")
-    t.add_argument("--min-run-minutes", type=int, default=180, help="maintainer busy time (deadline 240m)")
+    t.add_argument("--min-run-minutes", type=int, default=120, help="maintainer busy time (deadline 150m)")
     t.add_argument("--min-items", type=int, default=60, help="items the maintainer closes")
-    t.add_argument("--run-items", type=int, default=200,
+    t.add_argument("--run-items", type=int, default=150,
                    help="the maintainer prompt's max_items: a run that closed this many stopped on its budget")
     t.add_argument("--min-gate-pct", type=float, default=90, help="changesets accepted on first proposal")
     t.add_argument("--max-skip-pct", type=float, default=60, help="items closed as skipped or duplicate")
