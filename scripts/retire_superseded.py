@@ -4,8 +4,9 @@
 Runs with stdlib only (no LLM). Scans a bundle's ``experiments/``, ``references/``, ``risks/``,
 and ``metrics/`` for dated chains of:
   1. Cumulative experiment readouts (``experiments/*readout*`` with optional pre-/post-readout
-     ``-Nh``/``-Nd`` durations; same-day readouts compare extracted hours so e.g. ``20h`` supersedes
-     ``12h`` while equal or durationless siblings stay untouched),
+     ``-Nh``/``-Nd``/``-dayN``/``-first-day`` durations; same-day readouts compare extracted hours
+     so e.g. ``20h`` supersedes ``12h`` and ``day2`` supersedes ``day1`` while equal or durationless
+     siblings — including ``-first-day`` — stay untouched),
   2. Rolling operational / cumulative status snapshots (``keep_latest=1``), and
   3. Configured periodic daily/weekly business reports with explicit retention windows
      (``keep_latest=4`` weekly, ``keep_latest=7`` daily; unconfigured periodic reports are never
@@ -50,9 +51,10 @@ SUPERSEDED_RE = re.compile(r"^superseded_by:.*$", re.M)
 
 WAIO_TAIL_RE = re.compile(r"-waio-\d+$")
 TRAILING_DUR_RE = re.compile(r"-\d+[hd]$")
-TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
-POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(\d+)([hd])$")
-PRE_READOUT_DUR_RE = re.compile(r"-(\d+)([hd])(?=-readout(?:$|-))")
+TRAILING_INT_RE = re.compile(r"(?:^|-)\d+(?:[hd]?-to)?$")
+TRAILING_DAY_RANGE_RE = re.compile(r"(?:^|-)(?:day\d+|first-day)(?:-to)?$")
+POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:(\d+)([hd])|day(\d+)|(first-day))$")
+PRE_READOUT_DUR_RE = re.compile(r"-(?:(\d+)([hd])|day(\d+)|(first-day))(?=-readout(?:$|-))")
 SHA_TAIL_RE = re.compile(r"-([0-9a-f]{7})$")
 
 # A-class rolling/cumulative status chains: keep latest 1 stable snapshot.
@@ -66,6 +68,8 @@ ROLLING_OPS_BASES = frozenset({
     "android-google-play-daily-paid-and-trials",
     "ios-cpa-dashboard-daily",
     "ai-writing-models-dataset-lineage-map",
+    "ai-writing-us-half-year-ltv-relay-check",
+    "stripe-dispute-daily-batch-reading",
 })
 
 # B-class periodic business reports with owner-approved rolling retention windows.
@@ -153,14 +157,28 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
         post = POST_READOUT_DUR_RE.match(base_norm)
         if post:
             base_norm = post.group(1)
-            val, unit = int(post.group(2)), post.group(3)
-            duration_hours = val * 24 if unit == "d" else val
+            if post.group(2) is not None:
+                val, unit = int(post.group(2)), post.group(3)
+                duration_hours = val * 24 if unit == "d" else val
+            elif post.group(4) is not None:
+                duration_hours = int(post.group(4)) * 24
+            # -first-day (post.group(5)) keeps duration_hours=None conservatively for same-day ties.
         else:
             pre = PRE_READOUT_DUR_RE.search(base_norm)
-            if pre and not TRAILING_INT_RE.search(base_norm[:pre.start()]):
-                base_norm = base_norm[:pre.start()] + base_norm[pre.end():]
-                val, unit = int(pre.group(1)), pre.group(2)
-                duration_hours = val * 24 if unit == "d" else val
+            if pre:
+                head = base_norm[:pre.start()]
+                blocked = (
+                    TRAILING_INT_RE.search(head)
+                    if pre.group(1) is not None
+                    else TRAILING_DAY_RANGE_RE.search(head)
+                )
+                if not blocked:
+                    base_norm = head + base_norm[pre.end():]
+                    if pre.group(1) is not None:
+                        val, unit = int(pre.group(1)), pre.group(2)
+                        duration_hours = val * 24 if unit == "d" else val
+                    elif pre.group(3) is not None:
+                        duration_hours = int(pre.group(3)) * 24
     else:
         base_norm = TRAILING_DUR_RE.sub("", base_norm)
         base_norm = WAIO_TAIL_RE.sub("", base_norm)

@@ -383,3 +383,110 @@ def test_same_day_readout_duration_and_hhmm_tie_precedence(tmp_path: Path) -> No
         ("references/daily-model-patrol-2026-11-30.md",
          "references/daily-model-patrol-2026-12-01-0000.md"),
     ]
+
+
+def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path: Path) -> None:
+    """2026-12-15 (0.3.70): normalize -dayN and -first-day in experiments/*readout* (pre- and
+    post-readout), compare dayN as N*24h on same-day readouts while keeping first-day conservative
+    (duration_hours=None), guard range prefixes like -day2-day3-readout, and add the two new
+    A-class rolling chains."""
+    # 1. Pre-readout -first-day and -dayN chain (whiteboard-tutor-review-invite-ab)
+    for stem in (
+        "whiteboard-tutor-review-invite-ab-first-day-readout-2026-12-02",
+        "whiteboard-tutor-review-invite-ab-day3-readout-2026-12-04",
+        "whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14",
+    ):
+        _doc(tmp_path / "experiments" / f"{stem}.md")
+
+    # 2. Pre-readout -dayN with -waio-N and mixed -17h + -day3 + -day4
+    _doc(tmp_path / "experiments" / "ios-weekly-price-test-17h-readout-waio-7078-2026-12-11.md")
+    _doc(tmp_path / "experiments" / "ios-weekly-price-test-day3-readout-waio-7436-2026-12-13.md")
+    _doc(tmp_path / "experiments" / "ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md")
+    # Distinct topical and non-adjacent siblings stay untouched
+    _doc(tmp_path / "experiments" / "ios-weekly-price-test-day2-readout-us-t1-repricing-waio-7436-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "ios-weekly-price-test-day3-evening-readout-waio-7436-2026-12-13.md")
+
+    # 3. Post-readout -dayN chain (plugin-autogrammar)
+    for day in (4, 5, 6, 7):
+        _doc(tmp_path / "experiments" / f"plugin-autogrammar-readout-day{day}-2026-11-2{day}.md")
+
+    # 4. Numeric model/campaign ID before -dayN-readout MUST still strip -dayN (not blocked by TRAILING_INT_RE)
+    _doc(tmp_path / "experiments" / "meta-ios-012-day1-readout-2026-12-03.md")
+    _doc(tmp_path / "experiments" / "meta-ios-012-day3-readout-2026-12-05.md")
+
+    # 5. Same-day ordering: 12h < day1 (24h) < day2 (48h); 24h == day1 ties conservatively;
+    #    first-day (None) vs 20h on the SAME day must NOT retire 20h or first-day.
+    _doc(tmp_path / "experiments" / "same-day-exp-12h-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "same-day-exp-day1-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "same-day-exp-day2-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "tie-day1-24h-readout-24h-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "tie-day1-24h-readout-day1-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "first-day-same-day-first-day-readout-2026-12-08.md")
+    _doc(tmp_path / "experiments" / "first-day-same-day-20h-readout-2026-12-08.md")
+    # Post-readout -first-day on older date retires cleanly to later date
+    _doc(tmp_path / "experiments" / "post-first-day-exp-readout-first-day-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "post-first-day-exp-readout-day3-2026-12-03.md")
+
+    # 6. Negative guards: multi-day range (-day2-day3-readout, -day1-to-day3-readout) and non-adjacent tokens
+    _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-readout-2026-12-08.md")
+    _doc(tmp_path / "experiments" / "range-to-exp-day1-to-day3-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "range-to-exp-day1-to-readout-2026-12-08.md")
+    _doc(tmp_path / "experiments" / "tutor-3d-first-day-usage-readout-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "tutor-3d-usage-readout-2026-12-05.md")
+
+    # 7. New A-class rolling chains
+    _doc(tmp_path / "metrics" / "ai-writing-us-half-year-ltv-relay-check-2026-11-20.md")
+    _doc(tmp_path / "metrics" / "ai-writing-us-half-year-ltv-relay-check-2026-12-04.md")
+    _doc(tmp_path / "metrics" / "ai-writing-us-half-year-ltv-relay-check-2026-12-11.md")
+    _doc(tmp_path / "risks" / "stripe-dispute-daily-batch-reading-2026-11-28.md")
+    _doc(tmp_path / "risks" / "stripe-dispute-daily-batch-reading-2026-11-29.md")
+    _doc(tmp_path / "risks" / "stripe-dispute-daily-batch-reading-2026-12-01.md")
+
+    # 8. Unapproved B-class periodic reports remain NOT auto-retired
+    for day in range(7, 12):
+        _doc(tmp_path / "references" / f"web-ads-daily-spend-handoff-report-day-2026-12-{day:02d}-waio-700{day}.md")
+    _doc(tmp_path / "metrics" / "meta-ios-012-auto-campaigns-first-day-readout-waio-5900-2026-12-03.md")
+    for day in range(4, 13):
+        _doc(tmp_path / "metrics" / f"meta-ios-012-auto-campaigns-readout-2026-12-{day:02d}.md")
+
+    assert MOD.chain_key("experiments", "humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09") == (
+        "experiments", "humanizer-en-flywheel-v2-day2-day3-readout", "2026-12-09"
+    )
+    assert MOD.chain_key("experiments", "meta-ios-012-day3-readout-2026-12-05") == (
+        "experiments", "meta-ios-012-readout", "2026-12-05"
+    )
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/ios-weekly-price-test-17h-readout-waio-7078-2026-12-11.md",
+         "experiments/ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md"),
+        ("experiments/ios-weekly-price-test-day3-readout-waio-7436-2026-12-13.md",
+         "experiments/ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md"),
+        ("experiments/meta-ios-012-day1-readout-2026-12-03.md",
+         "experiments/meta-ios-012-day3-readout-2026-12-05.md"),
+        ("experiments/plugin-autogrammar-readout-day4-2026-11-24.md",
+         "experiments/plugin-autogrammar-readout-day7-2026-11-27.md"),
+        ("experiments/plugin-autogrammar-readout-day5-2026-11-25.md",
+         "experiments/plugin-autogrammar-readout-day7-2026-11-27.md"),
+        ("experiments/plugin-autogrammar-readout-day6-2026-11-26.md",
+         "experiments/plugin-autogrammar-readout-day7-2026-11-27.md"),
+        ("experiments/post-first-day-exp-readout-first-day-2026-12-01.md",
+         "experiments/post-first-day-exp-readout-day3-2026-12-03.md"),
+        ("experiments/same-day-exp-12h-readout-2026-12-10.md",
+         "experiments/same-day-exp-day2-readout-2026-12-10.md"),
+        ("experiments/same-day-exp-day1-readout-2026-12-10.md",
+         "experiments/same-day-exp-day2-readout-2026-12-10.md"),
+        ("experiments/whiteboard-tutor-review-invite-ab-first-day-readout-2026-12-02.md",
+         "experiments/whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14.md"),
+        ("experiments/whiteboard-tutor-review-invite-ab-day3-readout-2026-12-04.md",
+         "experiments/whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14.md"),
+        ("metrics/ai-writing-us-half-year-ltv-relay-check-2026-11-20.md",
+         "metrics/ai-writing-us-half-year-ltv-relay-check-2026-12-11.md"),
+        ("metrics/ai-writing-us-half-year-ltv-relay-check-2026-12-04.md",
+         "metrics/ai-writing-us-half-year-ltv-relay-check-2026-12-11.md"),
+        ("risks/stripe-dispute-daily-batch-reading-2026-11-28.md",
+         "risks/stripe-dispute-daily-batch-reading-2026-12-01.md"),
+        ("risks/stripe-dispute-daily-batch-reading-2026-11-29.md",
+         "risks/stripe-dispute-daily-batch-reading-2026-12-01.md"),
+    ]

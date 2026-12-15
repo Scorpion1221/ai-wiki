@@ -175,7 +175,11 @@ def test_the_production_prompt_keeps_the_legacy_parameters_and_leaves_audits_to_
     assert {"1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "8e0c0dce-e7e7-4ac0-a0fc-2461bc7aa9e3",
             "c10a1e06-8255-42ce-9b52-266aef42f2a6"} == set(config["issues"]["exclude_agents"])
     assert config["issues"]["exclude_parent_issues"] == ["01a236ea-3606-72b7-a33e-8a8d529ff57c"]
-    assert re.search(r"^bundle=solvely-wiki\b", production, re.M) and re.search(r"^max_items=200\b", production, re.M)
+    assert (
+        re.search(r"^bundle=solvely-wiki\b", production, re.M)
+        and re.search(r"^max_items=150\b", production, re.M)
+        and re.search(r"^deadline=150m\b", production, re.M)
+    )
     assert "共 6 轮" in production and "04:00" in production and "22:00" in production
     assert "--format md" in SKILL.read_text(encoding="utf-8")  # the verbatim report opens the comment
 
@@ -546,3 +550,30 @@ def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason
     assert "--early-reason" in end_section
     assert "unrecoverable" in end_section.lower()
     assert "never" in end_section.lower()
+
+
+def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stale_attention(tmp_path: Path) -> None:
+    """2026-12-15 (0.3.70): Curator Signals table kept +90d for definitions/decisions so 100/101
+    last-7d Decision/Contract pages carried explicit stale_after (median 88d, 20 <=31d) and 11
+    updated pages landed already stale; 5/6 last-14d attention:skipped triage misses were Stale items."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
+    signals = _section(curator, "- **`stale_after`.**", "\n- **Supersession.**")
+    assert "`Decision` or `Contract`" in signals
+    assert "omit `stale_after`" in signals and "180" in signals
+    assert "never apply the 30-day reading row" in signals
+    assert "plan" in signals and "90 days" in signals
+    assert "expired `stale_after`" in signals
+    assert "stale_after_needs_new_evidence" in signals
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
+    assert "cited frozen sources" in stale_bullet
+    assert "keeping `stale_after` as it was" in stale_bullet
+    assert "insufficient_evidence" in stale_bullet
+
+    evidence = _section(maint, "**Evidence boundary.**", "\n### 3.3 Curate")
+    assert "recompute an expired `stale_after`" in evidence
+    assert "stale_after_needs_new_evidence" in evidence

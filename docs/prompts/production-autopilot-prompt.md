@@ -9,8 +9,8 @@
 ```sh
 bundle=solvely-wiki                                 # 每条 ai-wiki 命令都带 -b "$bundle"
 run="$MULTICA_ISSUE_ID"
-max_items=200                                       # 每次最多 200 个条目（上限，平时一轮 30–70 条）；每条照样按 Skill §3.3 自查后再提交
-deadline=240m                                       # maint begin 必须带 --deadline "$deadline"（默认 100m 太短）
+max_items=150                                       # 每次最多 150 个条目（上限，6 轮合计 900 条/天，防长轮疲劳漏判）；每条照样按 Skill §3.3 自查后再提交
+deadline=150m                                       # maint begin 必须带 --deadline "$deadline"（白天每 3h 一轮，控在 150m 内防撞车并给 Auditor 留窗）
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见下
 ```
 

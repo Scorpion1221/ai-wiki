@@ -60,6 +60,10 @@ _SERIES_DATE_RE = re.compile(
     r"(?:-([a-z]{2,6}-\d{1,6}))?$"
 )
 _PRE_DATE_TICKET_RE = re.compile(r"-([a-z]{2,5}-\d{4,6})$")
+_READOUT_POST_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:\d+[hd]|day\d+|first-day)$")
+_READOUT_PRE_DUR_RE = re.compile(r"-(?:(\d+[hd])|(?:day\d+|first-day))(?=-readout(?:$|-))")
+_READOUT_TRAILING_INT_RE = re.compile(r"(?:^|-)\d+(?:[hd]?-to)?$")
+_READOUT_TRAILING_DAY_RANGE_RE = re.compile(r"(?:^|-)(?:day\d+|first-day)(?:-to)?$")
 _QUERY_DATE_RE = re.compile(
     r"(?:"
     r"(?<![0-9])20\d{2}[-/.](?:1[0-2]|0?[1-9])(?:[-/.](?:3[01]|[12]\d|0?[1-9]))?(?![0-9])"
@@ -508,9 +512,10 @@ def _valid_range_end(start: datetime.date, end_part: str | None) -> bool:
 def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | None:
     """Return ``((directory, normalized_base), stripped_ticket_tokens)`` for a dated snapshot path.
 
-    Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``) and
-    surrounding issue-ticket suffixes while preserving ``-cohort`` and leaving HTTP status or
-    non-ticket slugs untouched. Returns ``None`` for non-dated or invalid-date paths.
+    Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``),
+    surrounding issue-ticket suffixes, and readout-adjacent ``-Nh``/``-Nd``/``-dayN``/``-first-day``
+    elapsed-duration tokens while preserving ``-cohort`` and leaving non-readout windows, ranges,
+    HTTP status, or non-ticket slugs untouched. Returns ``None`` for non-dated or invalid-date paths.
     """
     if not path.endswith(".md"):
         return None
@@ -531,6 +536,21 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
     if pre_match:
         tickets.append(pre_match.group(1))
         prefix = prefix[: pre_match.start()]
+    if "readout" in prefix:
+        post = _READOUT_POST_DUR_RE.match(prefix)
+        if post:
+            prefix = post.group(1)
+        else:
+            pre = _READOUT_PRE_DUR_RE.search(prefix)
+            if pre:
+                head = prefix[: pre.start()]
+                blocked = (
+                    _READOUT_TRAILING_INT_RE.search(head)
+                    if pre.group(1) is not None
+                    else _READOUT_TRAILING_DAY_RANGE_RE.search(head)
+                )
+                if not blocked:
+                    prefix = head + prefix[pre.end() :]
     if not prefix:
         return None
     base = prefix + (cohort or "")

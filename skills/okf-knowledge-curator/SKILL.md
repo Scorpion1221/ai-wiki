@@ -7,7 +7,7 @@ description: >-
   leave generated/verified bookkeeping to the service without faking verification, and hand
   concept edits back to deterministic service gates.
 ---
-<!-- ai-wiki:version 0.3.69 -->
+<!-- ai-wiki:version 0.3.70 -->
 
 # OKF Knowledge Curator
 
@@ -207,12 +207,15 @@ edited for its evidence) meets all three; never touch a concept only to add them
   |---|---|
   | a dated reading or snapshot | its window's end (or as-of date) + 30 days |
   | a running experiment | the evidence date + 30 days, or its stated planned end + 7 days if sooner |
-  | a definition, design, plan, price or release state | the evidence date + 90 days |
+  | a `Decision` or `Contract` (architectural rule, data/API contract, archived rollout decision) | **omit `stale_after`** (falls back to 180-day evergreen default) or set the evidence date + 180 days (when readers need `freshness: fresh`); never apply the 30-day reading row merely because the decision cites a rollout date or supporting reading |
+  | a definition, design, plan, feature, playbook, risk, price or release state | the evidence date + 90 days |
 
   A date already past is right: the concept reads stale until evidence re-dates it. On
-  re-curation compute it again from the evidence the concept cites. It moves later only on
-  evidence from outside the bundle that shows the main claim still holds; a packet of bundle
-  sources alone can neither add nor extend it (`stale_after_needs_new_evidence`): keep it as it was.
+  re-curation with new external evidence that updates or reconfirms the main claim, recompute
+  `stale_after` from the newest cited evidence date rather than leaving an expired `stale_after`
+  unchanged. It moves later only on evidence from outside the bundle that shows the main claim
+  still holds; a packet of bundle sources alone can neither add nor extend it
+  (`stale_after_needs_new_evidence`): keep it as it was.
 - **Supersession.** When the evidence or the body records that the concept was retired or
   replaced, or that its premise was superseded, deprecate it rather than leave it stable. In
   Remote maintainer mode that is `ai-wiki propose --deprecate <path>:<superseded_by>:<reason>`
