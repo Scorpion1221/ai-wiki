@@ -24,7 +24,7 @@ from pathlib import Path
 
 _CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], str]] = OrderedDict()
 _LOCK = threading.Lock()
-_MAX = 32768  # entries (~15 MB); the least recently used go first
+_MAX = 131072  # entries (~45 MB max); the least recently used go first
 # Every changeset's gate hashes a fresh copy under the temp directory; those paths never come back.
 _TEMP = os.path.join(os.path.realpath(tempfile.gettempdir()), "")
 

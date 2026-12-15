@@ -207,7 +207,7 @@ def _read_item(bundle: Path, item_id: str) -> dict | None:
 
 _ITEM_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = OrderedDict()
 _ITEM_CACHE_LOCK = threading.Lock()
-_ITEM_CACHE_MAX = 32768
+_ITEM_CACHE_MAX = 65536
 _RACY_NS = 2_000_000_000
 
 
