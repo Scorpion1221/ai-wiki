@@ -14,7 +14,7 @@ lives on the writer.
 
 | Area | Row | Source | Expectation (flag, default) |
 |---|---|---|---|
-| 维护 | 运行时长 | First to last maintainer write that day: item closes and parks, changeset jobs | `--min-run-minutes` 180, or the queue is empty, or `--run-items` 200 budget spent |
+| 维护 | 运行时长 | First to last maintainer write that day: item closes and parks, changeset jobs | `--min-run-minutes` 120, or the queue is empty, or `--run-items` 150 budget spent |
 | 维护 | 处理条目 | Items the maintainer closed (curated, skipped, duplicate…), including closes a triage review reopened since | `--min-items` 60, or the queue is empty |
 | 维护 | 首次过 gate | The maintainer's changeset jobs, done vs rejected | `--min-gate-pct` 90 |
 | 维护 | 跳过+合并占比 | Closed as skipped or duplicate | `--max-skip-pct` 60 |

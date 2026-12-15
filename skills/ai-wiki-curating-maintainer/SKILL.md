@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.69 -->
+<!-- ai-wiki:version 0.3.70 -->
 
 # AI Wiki Curating Maintainer
 
@@ -153,7 +153,7 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
   - `stale` (basis `declared`, or `default`: 180 days for `Decision`/`Contract`, 90 days otherwise):
-    check the claims against evidence newer than generation (a Git file or issue, not a cited copy).
+    check the claims against evidence newer than generation (a Git file or issue, not a cited copy); when no newer external evidence exists, still check cited frozen sources for omitted boundaries or unsupported claims and fix them via re-frozen evidence (keeping `stale_after` as it was), skipping `insufficient_evidence` only when cited sources reveal no gap.
   - `oversized`: split the page as its brief says. `body_too_long`: a body past 20000 characters
     never grows; put a new reading in a dated concept of its own that links the page.
 - A brief opening `Triage tr_…`: the Auditor found knowledge your skip or duplicate dropped. Its
@@ -173,8 +173,7 @@ Leave out what a comment only points to (a query, attachment or link). Never use
 own issues or reports as sources. A digest keeps the source's window, population, exclusions and
 preliminary or not-a-conclusion limits. Refresh a fact past its stale date (declared, or default:
 180 days for `Decision`/`Contract`, 90 days otherwise) only with new evidence; never bulk-renew.
-Set `stale_after` by the curator's Signals date rule; a copy of a bundle source never extends it
-(`stale_after_needs_new_evidence`). On a genuine conflict keep both claims, mark both concepts
+Set `stale_after` by the curator's Signals date rule: recompute an expired `stale_after` from the newest cited evidence date when updating with new external evidence, whereas a copy of a bundle source never extends it (`stale_after_needs_new_evidence`). On a genuine conflict keep both claims, mark both concepts
 `contested` with `contradictions`, and add or update an OpenQuestion. Correcting a claim: grep
 `$WS` for it and fix every copy in this changeset if it fits; else name the rest in the report (§5).
 

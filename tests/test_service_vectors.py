@@ -974,3 +974,95 @@ def test_fuse_never_buries_exact_identifier_l1_behind_100_vector_only_pages() ->
         multipliers=mults,
     )
     assert prose_ranked[0] == vector_only[0]
+
+
+def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safely() -> None:
+    """2026-12-15 (0.3.70): group -dayN, -first-day, -Nh, and -Nd readout siblings into one
+    dated series for search de-crowding without colliding non-readout metric windows or ranges."""
+    # Pre-readout -first-day + -dayN
+    s1 = "experiments/whiteboard-tutor-review-invite-ab-first-day-readout-2026-12-02.md"
+    s2 = "experiments/whiteboard-tutor-review-invite-ab-day3-readout-2026-12-04.md"
+    s3 = "experiments/whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14.md"
+    assert V.dated_series_info(s1) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+    assert V.dated_series_info(s2) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+    assert V.dated_series_info(s3) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+
+    # Mixed -17h and -dayN with pre-date ticket preserved
+    p1 = "experiments/ios-weekly-price-test-17h-readout-waio-7078-2026-12-11.md"
+    p2 = "experiments/ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md"
+    assert V.dated_series_info(p1) == (("experiments", "ios-weekly-price-test-readout"), ("waio-7078",))
+    assert V.dated_series_info(p2) == (("experiments", "ios-weekly-price-test-readout"), ("waio-7436",))
+
+    # Post-readout -dayN, -Nh, -Nd, -first-day
+    assert V.dated_series_info("experiments/plugin-autogrammar-readout-day4-2026-11-24.md") == (
+        ("experiments", "plugin-autogrammar-readout"), ()
+    )
+    assert V.dated_series_info("experiments/plugin-autogrammar-readout-day7-2026-11-27.md") == (
+        ("experiments", "plugin-autogrammar-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-24h-2026-11-22.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-7d-2026-11-29.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-first-day-2026-11-21.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+
+    # Metrics readout uniting first-day with subsequent daily readouts
+    m1 = "metrics/meta-ios-012-auto-campaigns-first-day-readout-waio-5900-2026-12-03.md"
+    m2 = "metrics/meta-ios-012-auto-campaigns-readout-2026-12-04.md"
+    assert V.dated_series_info(m1) == (("metrics", "meta-ios-012-auto-campaigns-readout"), ("waio-5900",))
+    assert V.dated_series_info(m2) == (("metrics", "meta-ios-012-auto-campaigns-readout"), ())
+
+    # Numeric campaign ID before -dayN-readout still strips -dayN
+    assert V.dated_series_info("experiments/meta-ios-012-day3-readout-2026-12-05.md") == (
+        ("experiments", "meta-ios-012-readout"), ()
+    )
+
+    # Negative guards: fractional -2-2d, multi-day/cross-unit ranges (-day2-day3, -day1-to-day3,
+    # -12h-to-24h, -24h-to-day2, -1d-to-day3, -day1-to-48h, -day2-48h), non-adjacent tokens,
+    # and non-readout metric windows MUST NOT collapse.
+    assert V.dated_series_info("experiments/web-checkout-2-2d-readout-2026-11-16.md") == (
+        ("experiments", "web-checkout-2-2d-readout"), ()
+    )
+    assert V.dated_series_info("experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "humanizer-en-flywheel-v2-day2-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-12h-to-24h-readout-2026-12-09.md") == (
+        ("experiments", "foo-12h-to-24h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-24h-to-day2-readout-2026-12-09.md") == (
+        ("experiments", "foo-24h-to-day2-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-1d-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-1d-to-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day2-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/tutor-3d-24h-readout-2026-12-01.md") == (
+        ("experiments", "tutor-3d-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-wt-3d-model-readout-2026-12-01.md") == (
+        ("experiments", "web-wt-3d-model-readout"), ()
+    )
+    assert V.dated_series_info("experiments/detector-readout-7d-cancel-2026-12-01.md") == (
+        ("experiments", "detector-readout-7d-cancel"), ()
+    )
+    assert V.dated_series_info("metrics/retention-7d-2026-12-01.md") != (
+        V.dated_series_info("metrics/retention-30d-2026-12-01.md")
+    )
+
+    # End-to-end fuse de-crowding across -dayN/-first-day siblings
+    overview = "features/whiteboard-tutor-review-invite-overview.md"
+    ranked = V.fuse([s3, s2, s1, overview], set(), [s3, s2, s1, overview], "tutor review invite")
+    assert ranked[0] == s3
+    assert ranked.index(overview) < ranked.index(s2) < ranked.index(s1)
