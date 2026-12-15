@@ -47,7 +47,7 @@ _JOB_LOCK = threading.Lock()
 # so in-place rewrites within one filesystem tick never hit a stale entry.
 _JOB_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = OrderedDict()
 _JOB_CACHE_LOCK = threading.Lock()
-_JOB_CACHE_MAX = 32768
+_JOB_CACHE_MAX = 65536
 _RACY_NS = 2_000_000_000
 
 

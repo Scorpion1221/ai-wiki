@@ -274,16 +274,22 @@ def _generated_signature(frontmatter: dict) -> str:
     return yaml.safe_dump(frontmatter.get("generated"), sort_keys=True, allow_unicode=True)
 
 
-# A concept's parse and signatures by its exact text (2026-11-06). One changeset judged every
-# concept ~6 times (the gate's workspace copy, then the live tree, before and after the pass); the
-# canonical dump in _substantive_signature is pure-Python PyYAML (libyaml's dumper folds long strings
-# differently, so switching would change signatures) and was ~20 s of a ~49 s transaction on the
-# writer host. Keyed by the sha256 of the bytes on disk, an edited file is always judged afresh, and
-# a file that fails to parse is never cached.
-_JUDGED: OrderedDict[bytes, tuple[bytes, str, str, str]] = OrderedDict()  # sha256(text) -> result
+# A concept's parse and signatures by its exact text (2026-11-06; body dropped 2026-12-15). One
+# changeset judged every concept ~6 times (the gate's workspace copy, then the live tree, before
+# and after the pass); the canonical dump in _substantive_signature is pure-Python PyYAML
+# (libyaml's dumper folds long strings differently, so switching would change signatures) and was
+# ~20 s of a ~49 s transaction on the writer host. Keyed by the sha256 of the bytes on disk, an
+# edited file is always judged afresh, and a file that fails to parse is never cached. Callers only
+# use frontmatter and signatures, so the markdown body is hashed during miss evaluation and never
+# held in the cache.
+_JUDGED: OrderedDict[bytes, tuple[bytes, str, str]] = OrderedDict()  # sha256(raw) -> (blob, sub, gen)
 _JUDGED_LOCK = threading.Lock()
-_JUDGED_BUDGET = 32 << 20  # bytes held (pickled frontmatter + body), least recently used dropped first
+_JUDGED_BUDGET = 64 << 20  # bytes held (key + pickled frontmatter + signatures), least recently used dropped first
 _judged_bytes = 0
+
+
+def _judged_entry_bytes(key: bytes, entry: tuple[bytes, str, str]) -> int:
+    return len(key) + len(entry[0]) + len(entry[1]) + len(entry[2].encode("utf-8", "surrogatepass"))
 
 
 def _concept_paths(bundle: Path) -> list[Path]:
@@ -292,8 +298,8 @@ def _concept_paths(bundle: Path) -> list[Path]:
     return [path for path in markdown_paths(bundle) if should_check(path, bundle)]
 
 
-def _judged(path: Path) -> tuple[dict, str, str, str]:
-    """``parse_doc(path)`` with the concept's substantive and generated signatures. Raises what
+def _judged(path: Path) -> tuple[dict, str, str]:
+    """Parsed frontmatter plus substantive and generated signatures for ``path``. Raises what
     ``parse_doc`` raises; the frontmatter is the caller's own copy."""
     global _judged_bytes
     if path.is_symlink():
@@ -309,20 +315,25 @@ def _judged(path: Path) -> tuple[dict, str, str, str]:
         # newlines), so a file rewritten between the two reads can never be cached under the old key.
         document = parse_document(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
         frontmatter, body = document.frontmatter, document.body
-        hit = (frontmatter, body, _substantive_signature(frontmatter, body), _generated_signature(frontmatter))
+        substantive_sig = _substantive_signature(frontmatter, body)
+        generated_sig = _generated_signature(frontmatter)
+        result = (frontmatter, substantive_sig, generated_sig)
         try:
             blob = pickle.dumps(frontmatter, protocol=pickle.HIGHEST_PROTOCOL)
         except (RecursionError, pickle.PicklingError):
-            return hit  # too deep to copy this way: judged, never cached
+            return result  # too deep to copy this way: judged, never cached
+        entry = (blob, substantive_sig, generated_sig)
+        entry_bytes = _judged_entry_bytes(key, entry)
         with _JUDGED_LOCK:
-            if key not in _JUDGED:
-                _JUDGED[key] = (blob, *hit[1:])
-                _judged_bytes += len(blob) + len(body)
-                while _judged_bytes > _JUDGED_BUDGET and _JUDGED:
-                    _old, (old_blob, old_body, *_rest) = _JUDGED.popitem(last=False)
-                    _judged_bytes -= len(old_blob) + len(old_body)
-        return hit
-    return (pickle.loads(hit[0]), *hit[1:])  # noqa: S301 - bytes pickled here from parse_doc output
+            budget = _JUDGED_BUDGET
+            if key not in _JUDGED and entry_bytes <= budget:
+                _JUDGED[key] = entry
+                _judged_bytes += entry_bytes
+                while _judged_bytes > budget and _JUDGED:
+                    old_key, old_entry = _JUDGED.popitem(last=False)
+                    _judged_bytes -= _judged_entry_bytes(old_key, old_entry)
+        return result
+    return (pickle.loads(hit[0]), hit[1], hit[2])  # noqa: S301 - bytes pickled here from parse_doc output
 
 
 def _concept_snapshot(bundle: Path) -> dict[str, _ConceptState]:
@@ -330,7 +341,7 @@ def _concept_snapshot(bundle: Path) -> dict[str, _ConceptState]:
     snapshot: dict[str, _ConceptState] = {}
     for path in _concept_paths(bundle):
         try:
-            frontmatter, body, substantive_sig, generated_sig = _judged(path)
+            frontmatter, substantive_sig, generated_sig = _judged(path)
         except (OSError, ValueError):
             continue
         events = frozenset(
@@ -369,7 +380,7 @@ def _curation_policy_errors(
         rel = path.relative_to(bundle).as_posix()
         after.add(rel)
         try:
-            frontmatter, body, substantive_sig, generated_sig = _judged(path)
+            frontmatter, substantive_sig, generated_sig = _judged(path)
         except (OSError, ValueError):
             continue  # deterministic bundle validation reports the parser error
         current_events = {
@@ -472,7 +483,7 @@ def _curation_provenance_errors(
     for path in _concept_paths(bundle):
         rel = path.relative_to(bundle).as_posix()
         try:
-            frontmatter, _body, substantive_sig, _generated_sig = _judged(path)
+            frontmatter, substantive_sig, _generated_sig = _judged(path)
         except (OSError, ValueError):
             continue
         prior = before.get(rel)
