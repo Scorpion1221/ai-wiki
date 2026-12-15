@@ -179,6 +179,8 @@ def test_the_production_prompt_keeps_the_legacy_parameters_and_leaves_audits_to_
         re.search(r"^bundle=solvely-wiki\b", production, re.M)
         and re.search(r"^max_items=150\b", production, re.M)
         and re.search(r"^deadline=150m\b", production, re.M)
+        and "最长约 2.5 小时" in production
+        and "最长约 4 小时" not in production
     )
     assert "共 6 轮" in production and "04:00" in production and "22:00" in production
     assert "--format md" in SKILL.read_text(encoding="utf-8")  # the verbatim report opens the comment
@@ -562,8 +564,15 @@ def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stal
     curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
     signals = _section(curator, "- **`stale_after`.**", "\n- **Supersession.**")
     assert "`Decision` or `Contract`" in signals
-    assert "omit `stale_after`" in signals and "180" in signals
+    assert (
+        "evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim"
+        in signals
+    )
+    assert "freshness: fresh" in signals
+    assert "omit `stale_after` for non-high-risk rules/contracts" in signals
     assert "never apply the 30-day reading row" in signals
+    # Decision/Contract row must precede the 30-day reading row under earliest-row-wins precedence.
+    assert signals.index("`Decision` or `Contract`") < signals.index("a dated reading or snapshot")
     assert "plan" in signals and "90 days" in signals
     assert "expired `stale_after`" in signals
     assert "stale_after_needs_new_evidence" in signals

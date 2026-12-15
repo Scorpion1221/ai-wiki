@@ -51,8 +51,8 @@ SUPERSEDED_RE = re.compile(r"^superseded_by:.*$", re.M)
 
 WAIO_TAIL_RE = re.compile(r"-waio-\d+$")
 TRAILING_DUR_RE = re.compile(r"-\d+[hd]$")
-TRAILING_INT_RE = re.compile(r"(?:^|-)\d+(?:[hd]?-to)?$")
-TRAILING_DAY_RANGE_RE = re.compile(r"(?:^|-)(?:day\d+|first-day)(?:-to)?$")
+TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
+TRAILING_RANGE_RE = re.compile(r"(?:^|-)(?:(?:\d+[hd]?|day\d+|first-day)-to|day\d+|first-day)$")
 POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:(\d+)([hd])|day(\d+)|(first-day))$")
 PRE_READOUT_DUR_RE = re.compile(r"-(?:(\d+)([hd])|day(\d+)|(first-day))(?=-readout(?:$|-))")
 SHA_TAIL_RE = re.compile(r"-([0-9a-f]{7})$")
@@ -167,10 +167,8 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
             pre = PRE_READOUT_DUR_RE.search(base_norm)
             if pre:
                 head = base_norm[:pre.start()]
-                blocked = (
-                    TRAILING_INT_RE.search(head)
-                    if pre.group(1) is not None
-                    else TRAILING_DAY_RANGE_RE.search(head)
+                blocked = bool(TRAILING_RANGE_RE.search(head)) or (
+                    pre.group(1) is not None and bool(TRAILING_INT_RE.search(head))
                 )
                 if not blocked:
                     base_norm = head + base_norm[pre.end():]

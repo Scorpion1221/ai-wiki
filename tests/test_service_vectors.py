@@ -1021,7 +1021,8 @@ def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safel
         ("experiments", "meta-ios-012-readout"), ()
     )
 
-    # Negative guards: fractional -2-2d, multi-day ranges (-day2-day3, -12h-to-24h), non-adjacent tokens,
+    # Negative guards: fractional -2-2d, multi-day/cross-unit ranges (-day2-day3, -day1-to-day3,
+    # -12h-to-24h, -24h-to-day2, -1d-to-day3, -day1-to-48h, -day2-48h), non-adjacent tokens,
     # and non-readout metric windows MUST NOT collapse.
     assert V.dated_series_info("experiments/web-checkout-2-2d-readout-2026-11-16.md") == (
         ("experiments", "web-checkout-2-2d-readout"), ()
@@ -1029,8 +1030,26 @@ def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safel
     assert V.dated_series_info("experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md") == (
         ("experiments", "humanizer-en-flywheel-v2-day2-day3-readout"), ()
     )
+    assert V.dated_series_info("experiments/foo-day1-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-day3-readout"), ()
+    )
     assert V.dated_series_info("experiments/foo-12h-to-24h-readout-2026-12-09.md") == (
         ("experiments", "foo-12h-to-24h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-24h-to-day2-readout-2026-12-09.md") == (
+        ("experiments", "foo-24h-to-day2-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-1d-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-1d-to-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day2-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/tutor-3d-24h-readout-2026-12-01.md") == (
+        ("experiments", "tutor-3d-readout"), ()
     )
     assert V.dated_series_info("experiments/web-wt-3d-model-readout-2026-12-01.md") == (
         ("experiments", "web-wt-3d-model-readout"), ()

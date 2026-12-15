@@ -62,8 +62,8 @@ _SERIES_DATE_RE = re.compile(
 _PRE_DATE_TICKET_RE = re.compile(r"-([a-z]{2,5}-\d{4,6})$")
 _READOUT_POST_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:\d+[hd]|day\d+|first-day)$")
 _READOUT_PRE_DUR_RE = re.compile(r"-(?:(\d+[hd])|(?:day\d+|first-day))(?=-readout(?:$|-))")
-_READOUT_TRAILING_INT_RE = re.compile(r"(?:^|-)\d+(?:[hd]?-to)?$")
-_READOUT_TRAILING_DAY_RANGE_RE = re.compile(r"(?:^|-)(?:day\d+|first-day)(?:-to)?$")
+_READOUT_TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
+_READOUT_TRAILING_RANGE_RE = re.compile(r"(?:^|-)(?:(?:\d+[hd]?|day\d+|first-day)-to|day\d+|first-day)$")
 _QUERY_DATE_RE = re.compile(
     r"(?:"
     r"(?<![0-9])20\d{2}[-/.](?:1[0-2]|0?[1-9])(?:[-/.](?:3[01]|[12]\d|0?[1-9]))?(?![0-9])"
@@ -544,10 +544,8 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
             pre = _READOUT_PRE_DUR_RE.search(prefix)
             if pre:
                 head = prefix[: pre.start()]
-                blocked = (
-                    _READOUT_TRAILING_INT_RE.search(head)
-                    if pre.group(1) is not None
-                    else _READOUT_TRAILING_DAY_RANGE_RE.search(head)
+                blocked = bool(_READOUT_TRAILING_RANGE_RE.search(head)) or (
+                    pre.group(1) is not None and bool(_READOUT_TRAILING_INT_RE.search(head))
                 )
                 if not blocked:
                     prefix = head + prefix[pre.end() :]

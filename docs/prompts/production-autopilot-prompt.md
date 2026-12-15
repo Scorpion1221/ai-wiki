@@ -14,7 +14,7 @@ deadline=150m                                       # maint begin 必须带 --de
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见下
 ```
 
-- 日程（Asia/Shanghai，2026-11-06 起）：白天 10:00、13:00、16:00、19:00、22:00 每 3 小时一次，夜里 04:00 一次，共 6 轮；成员投递最多等到下一轮（白天约 3 小时）。每轮正常 30–70 条、约 1 小时，最长约 4 小时。没做完的条目由下一轮 `maint begin` 接上，不要补跑。到点时上一轮还在跑，新的一轮排在后面等它结束。
+- 日程（Asia/Shanghai，2026-11-06 起）：白天 10:00、13:00、16:00、19:00、22:00 每 3 小时一次，夜里 04:00 一次，共 6 轮；成员投递最多等到下一轮（白天约 3 小时）。每轮正常 30–70 条、约 1 小时，最长约 2.5 小时。没做完的条目由下一轮 `maint begin` 接上，不要补跑。到点时上一轮还在跑，新的一轮排在后面等它结束。
 - 审计员每轮晚 2 分钟开单，用唤醒条件等本 issue 结束（done 或 cancelled）后自动开始；本 agent 不触发、不评论、不 @ 审计员。
 - `maint begin` 一律写成 `ai-wiki -b "$bundle" maint begin --run "$run" --max-items "$max_items" --deadline "$deadline" --config "$cfg" --json`（比 Skill §2 多一个 `--deadline`，其余不变）。
 - 任何操作（包括 doctor 预检）之前，把下面的 JSON 原样写入 `$cfg`（覆盖旧文件，不改其他配置文件）：

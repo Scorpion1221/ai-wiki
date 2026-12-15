@@ -427,13 +427,27 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
     _doc(tmp_path / "experiments" / "post-first-day-exp-readout-first-day-2026-12-01.md")
     _doc(tmp_path / "experiments" / "post-first-day-exp-readout-day3-2026-12-03.md")
 
-    # 6. Negative guards: multi-day range (-day2-day3-readout, -day1-to-day3-readout) and non-adjacent tokens
+    # 6. Negative guards: multi-day/cross-unit ranges (-day2-day3, -day1-to-day3, -12h-to-24h,
+    #    -24h-to-day2, -1d-to-day3, -day1-to-48h, -day2-48h) and non-adjacent tokens must NEVER collapse
     _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md")
     _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-readout-2026-12-08.md")
     _doc(tmp_path / "experiments" / "range-to-exp-day1-to-day3-readout-2026-12-09.md")
     _doc(tmp_path / "experiments" / "range-to-exp-day1-to-readout-2026-12-08.md")
+    _doc(tmp_path / "experiments" / "range-hd-exp-12h-to-24h-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "range-hd-exp-12h-to-48h-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "cross-unit-a-24h-to-day2-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "cross-unit-a-24h-to-day5-readout-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "cross-unit-b-1d-to-day3-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "cross-unit-b-1d-to-day5-readout-2026-12-11.md")
+    _doc(tmp_path / "experiments" / "cross-unit-c-day1-to-48h-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "cross-unit-c-day1-to-72h-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "cross-unit-d-day2-48h-readout-2026-12-09.md")
+    _doc(tmp_path / "experiments" / "cross-unit-d-day2-72h-readout-2026-12-10.md")
     _doc(tmp_path / "experiments" / "tutor-3d-first-day-usage-readout-2026-12-01.md")
     _doc(tmp_path / "experiments" / "tutor-3d-usage-readout-2026-12-05.md")
+    # Non-range prefix ending in -3d (e.g. 3D model) before -24h-readout STILL strips -24h cleanly
+    _doc(tmp_path / "experiments" / "tutor-3d-24h-readout-2026-12-01.md")
+    _doc(tmp_path / "experiments" / "tutor-3d-72h-readout-2026-12-03.md")
 
     # 7. New A-class rolling chains
     _doc(tmp_path / "metrics" / "ai-writing-us-half-year-ltv-relay-check-2026-11-20.md")
@@ -477,6 +491,8 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
          "experiments/same-day-exp-day2-readout-2026-12-10.md"),
         ("experiments/same-day-exp-day1-readout-2026-12-10.md",
          "experiments/same-day-exp-day2-readout-2026-12-10.md"),
+        ("experiments/tutor-3d-24h-readout-2026-12-01.md",
+         "experiments/tutor-3d-72h-readout-2026-12-03.md"),
         ("experiments/whiteboard-tutor-review-invite-ab-first-day-readout-2026-12-02.md",
          "experiments/whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14.md"),
         ("experiments/whiteboard-tutor-review-invite-ab-day3-readout-2026-12-04.md",
