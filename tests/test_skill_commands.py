@@ -586,3 +586,27 @@ def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stal
     evidence = _section(maint, "**Evidence boundary.**", "\n### 3.3 Curate")
     assert "recompute an expired `stale_after`" in evidence
     assert "stale_after_needs_new_evidence" in evidence
+
+
+def test_installed_maintainer_skill_forbids_stale_skip_loops_and_aligns_batch_source_id(tmp_path: Path) -> None:
+    """2026-12-16 (0.3.72): run 01a27b4a blind-skipped 20 stale items in a shell loop; batching collapsed
+    to 1.00-1.28 across 11 runs after context compaction and §3.3 contradicted §3.1 on batch evidence ids."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    batch_section = _section(maint, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch_hint" in batch_section
+    assert "shell" in batch_section.lower() and ("for" in batch_section.lower() or "loop" in batch_section.lower())
+
+    stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
+    assert "40" in stale_bullet and "--note" in stale_bullet
+    assert "loop" in stale_bullet.lower() or "template" in stale_bullet.lower()
+
+    curate_section = _section(maint, "### 3.3 Curate in the workspace", "\n### 3.4 Validate")
+    assert "One item, one evidence id" not in curate_section
+    assert "One changeset" in curate_section and "evidence id" in curate_section.lower()
+
+    hard_prohibitions = maint.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint next" in hard_prohibitions and "maint skip" in hard_prohibitions
+    assert "loop" in hard_prohibitions.lower()
