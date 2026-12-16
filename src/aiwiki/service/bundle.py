@@ -1091,6 +1091,7 @@ _IDX_ALGO_SIG = hashlib.blake2b(
     "\0".join(
         (
             "v1",
+            unicodedata.unidata_version,
             _CJK,
             _NORM_TOKEN_RE.pattern,
             _CJK_GE3_RE.pattern,
@@ -1342,14 +1343,16 @@ class _SearchIndex:
         self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
         self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
         self.lock = threading.Lock()
-        self._keys: list[bytes] | None = entry_keys
         self._needs_persist: bool = (
             bool(self.records)
+            and use_fast_entry
             and (
                 (previous is None and (disk_misses > 0 or disk_count != len(self.records)))
                 or changed_from_prev
+                or (previous is not None and previous._needs_persist and not previous._persisted)
             )
         )
+        self._keys: list[bytes] | None = entry_keys if self._needs_persist else None
         self._persisted: bool = False
 
     def metadata_view(self, today: date | None = None) -> tuple[list[dict], list[int], list[float]]:

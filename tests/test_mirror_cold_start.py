@@ -6,6 +6,7 @@ import os
 import struct
 import threading
 import time
+import warnings
 from array import array
 from datetime import date, timedelta
 from pathlib import Path
@@ -52,34 +53,47 @@ def test_vector_binary_cache_migration_roundtrip_and_rollback_safety(tmp_path: P
     legacy = cache_dir / f"{stem}.jsonl"
     vec_file = cache_dir / f"{stem}.vec"
 
-    # Populate legacy .jsonl with 2 valid vectors, 1 corrupt JSON line, and 1 trailing line missing newline.
+    # Populate legacy .jsonl with 2 valid vectors, 1 corrupt JSON line, 1 whitespace-padded 64-char SHA,
+    # and 1 trailing line missing newline.
     s1, v1 = _sha("chunk-1"), _unit_vec([1.0, 2.0, 3.0, 4.0])
     s2, v2 = _sha("chunk-2"), _unit_vec([4.0, 1.0, 0.5, 2.0])
     s3, v3 = _sha("chunk-3"), _unit_vec([0.2, 5.0, 1.0, 0.5])
+    s_ws = "ab " * 21 + " "
+    assert len(s_ws) == 64
     s_no_nl = _sha("chunk-no-newline")
     legacy_raw = (
         json.dumps({"s": s1, "v": list(v1)}) + "\n"
+        + json.dumps({"s": s_ws, "v": list(v1)}) + "\n"
         + "{not valid json\n"
         + json.dumps({"s": s2, "v": list(v2)}) + "\n"
         + json.dumps({"s": s_no_nl, "v": list(v1)})
     )
     legacy.write_text(legacy_raw, encoding="utf-8")
 
+    # _encode_bin_record must reject whitespace-containing 64-char SHAs and non-float32 arrays.
+    assert V._encode_bin_record(" " * 64, v1, DIMS) is None
+    assert V._encode_bin_record(s_ws, v1, DIMS) is None
+    assert V._encode_bin_record(s1, array("d", v1), DIMS) is None
+    assert V._encode_bin_record(s1, v1, DIMS) is not None
+
     st = V.Store(cfg, root)
-    assert set(st.cache) == {s1, s2}
+    assert s1 in st.cache and s2 in st.cache
     assert vec_file.is_file(), "expected binary .vec cache to be materialized on migration"
     assert legacy.read_text(encoding="utf-8") == legacy_raw, "legacy .jsonl must stay intact for rollback"
     header = vec_file.read_bytes()[:12]
     assert header[:8] == b"AWVEC001"
     assert struct.unpack("<I", header[8:12])[0] == DIMS
+    rec_size = V._BIN_SHA_BYTES + DIMS * 4
+    assert (vec_file.stat().st_size - V._BIN_HEADER.size) % rec_size == 0
 
-    # Subsequent startup reads .vec only when .vec.mtime_ns >= .jsonl.mtime_ns.
+    # Subsequent startup reads .vec only when .vec.mtime_ns >= .jsonl.mtime_ns, recovering both s1 and s2 cleanly.
     vec_mtime_ns = vec_file.stat().st_mtime_ns
     legacy.write_text("CORRUPT_IF_READ\n", encoding="utf-8")
     os.utime(legacy, ns=(vec_mtime_ns - 1_000_000, vec_mtime_ns - 1_000_000))
     st2 = V.Store(cfg, root)
     assert set(st2.cache) == {s1, s2}
     assert np.allclose(np.frombuffer(st2.cache[s1], dtype=np.float32), np.frombuffer(v1, dtype=np.float32), atol=1e-6)
+    assert np.allclose(np.frombuffer(st2.cache[s2], dtype=np.float32), np.frombuffer(v2, dtype=np.float32), atol=1e-6)
 
     # Rollback-then-reupgrade: if .jsonl is newer than .vec, merge new entries from .jsonl and refresh .vec.
     legacy.write_text(json.dumps({"s": s3, "v": list(v3)}) + "\n", encoding="utf-8")
@@ -115,9 +129,11 @@ def test_vector_binary_cache_migration_roundtrip_and_rollback_safety(tmp_path: P
         ro_dir.chmod(0o700)
 
 
-def test_vector_binary_cache_torn_tail_repair_on_append_and_nan_rejection(tmp_path: Path, embedder) -> None:
+def test_vector_binary_cache_torn_tail_repair_on_append_and_nan_rejection(
+    tmp_path: Path, embedder, monkeypatch
+) -> None:
     """A torn trailing record in .vec is ignored on load and repaired before subsequent _append;
-    corrupt NaN/Inf/zero rows are rejected without crashing."""
+    corrupt NaN/Inf/zero/huge rows are rejected cleanly without warnings; multi-chunk streaming loads cleanly."""
     root = _bundle(tmp_path / "kb")
     cfg = V.settings()
     assert cfg is not None
@@ -140,18 +156,24 @@ def test_vector_binary_cache_torn_tail_repair_on_append_and_nan_rejection(tmp_pa
     st3 = V.Store(cfg, root)
     assert set(st3.cache) == {s1, s2}
 
-    # Inject a corrupt NaN row and a zero-norm row directly into .vec: both must be rejected on load.
+    # Inject a corrupt NaN row, a zero-norm row, and an overflow-magnitude float32 row: all rejected with 0 warnings.
     s_nan = _sha("bad-nan")
     s_zero = _sha("bad-zero")
+    s_huge = _sha("bad-huge")
     bad_nan = np.array([np.nan, 0.0, 0.0, 0.0], dtype="<f4").tobytes()
     bad_zero = np.array([0.0, 0.0, 0.0, 0.0], dtype="<f4").tobytes()
+    bad_huge = np.array([1e30, 0.0, 0.0, 0.0], dtype="<f4").tobytes()
     with open(st.path, "ab") as f:
         f.write(bytes.fromhex(s_nan) + bad_nan)
         f.write(bytes.fromhex(s_zero) + bad_zero)
+        f.write(bytes.fromhex(s_huge) + bad_huge)
 
-    st4 = V.Store(cfg, root)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        st4 = V.Store(cfg, root)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert set(st4.cache) == {s1, s2}
-    assert s_nan not in st4.cache and s_zero not in st4.cache
+    assert s_nan not in st4.cache and s_zero not in st4.cache and s_huge not in st4.cache
 
     # Corrupt header already on disk before _append must trigger clean rewrite, not blind append.
     st4.path.write_bytes(b"BADMAGIC" + struct.pack("<I", DIMS))
@@ -159,6 +181,15 @@ def test_vector_binary_cache_torn_tail_repair_on_append_and_nan_rejection(tmp_pa
     st4._append([(s3, v3)])
     st5 = V.Store(cfg, root)
     assert set(st5.cache) == {s1, s2, s3}
+
+    # Multi-chunk streaming _load_bin with torn tail across chunk boundaries.
+    monkeypatch.setattr(V, "_BIN_LOAD_CHUNK_RECS", 2)
+    extra = [(_sha(f"chunk-{k}"), _unit_vec([float(k + 1), 1.0, 2.0, 3.0])) for k in range(5)]
+    st5._append(extra)
+    with open(st5.path, "ab") as f:
+        f.write(b"\xaa\xbb\xcc\xdd\xee\xff\x01\x02\x03")
+    st6 = V.Store(cfg, root)
+    assert set(st6.cache) == {s1, s2, s3, *(s for s, _ in extra)}
 
 
 def test_search_index_binary_cache_cold_start_invalidation_and_query_readonly(
@@ -226,6 +257,7 @@ def test_search_index_binary_cache_cold_start_invalidation_and_query_readonly(
     assert B.warm(root) is False
     assert computed == [], f"expected 0 cold recomputations on cache hit, got {computed}"
     reloaded = B._prepared[root].snapshot.derived[B._SearchIndex]
+    assert reloaded._keys is None, "warm-cache hit must drop _keys instead of retaining them"
     assert reloaded.fields == expected_fields
     assert reloaded.camel_fields == expected_camel
     assert reloaded.lengths == expected_lengths
@@ -243,11 +275,35 @@ def test_search_index_binary_cache_cold_start_invalidation_and_query_readonly(
     assert B.warm(root) is False
     assert computed == ["features/camel-doc"]
 
-    # Corrupt .idx (bad magic, flipped algo sig in an otherwise valid file, truncated body): must fail open.
+    # Corrupt .idx (bad magic, flipped algo sig, truncated body, zero field length, oversized entry, invalid UTF-8):
+    # every corruption mode must fail open cleanly.
     valid_idx_bytes = idx_file.read_bytes()
     flipped_sig = bytearray(valid_idx_bytes)
     flipped_sig[10] ^= 0xFF
-    for corrupt in (b"BADMAGIC" + valid_idx_bytes[8:], bytes(flipped_sig), valid_idx_bytes[:40]):
+    first_rec_key = B._search_entry_key(
+        B._raw_search_inputs(reloaded.records[0][1], reloaded.records[0][2], reloaded.records[0][3])
+    )
+    zero_len_idx = (
+        B._IDX_HEADER.pack(B._IDX_MAGIC, B._IDX_ALGO_SIG, 1)
+        + B._IDX_REC_HEADER.pack(first_rec_key, 0, 1, 1, 1, 1, 1, *([0] * 12))
+    )
+    oversized_idx = (
+        B._IDX_HEADER.pack(B._IDX_MAGIC, B._IDX_ALGO_SIG, 1)
+        + B._IDX_REC_HEADER.pack(first_rec_key, 1, 1, 1, 1, 1, 1, B._IDX_MAX_ENTRY_BYTES + 1, *([0] * 11))
+    )
+    bad_utf8_idx = (
+        B._IDX_HEADER.pack(B._IDX_MAGIC, B._IDX_ALGO_SIG, 1)
+        + B._IDX_REC_HEADER.pack(first_rec_key, 1, 1, 1, 1, 1, 1, 2, *([0] * 11))
+        + b"\xff\xfe"
+    )
+    for corrupt in (
+        b"BADMAGIC" + valid_idx_bytes[8:],
+        bytes(flipped_sig),
+        valid_idx_bytes[:40],
+        zero_len_idx,
+        oversized_idx,
+        bad_utf8_idx,
+    ):
         idx_file.write_bytes(corrupt)
         B.drop_snapshots()
         V._stores.clear()
@@ -263,13 +319,49 @@ def test_search_index_binary_cache_cold_start_invalidation_and_query_readonly(
     idx_header_count = struct.unpack("<8s16sI", idx_file.read_bytes()[:28])[2]
     assert idx_header_count == len(reloaded.records) - 1
 
-    # Queries never write .idx files when no warm() runs.
+    # Queries never write .idx files when no warm() runs; if a non-concept tracked file (log.md)
+    # changes and a search builds snapshot_2 (reusing snapshot_1's _SearchIndex while vstore still
+    # holds snapshot_1) before warm() runs, _needs_persist must carry forward so warm() writes .idx.
     idx_file.unlink()
     B.drop_snapshots()
     V._stores.clear()
     _ready(root)
     _builder_idle(root)
     assert not idx_file.exists(), "queries must never write .idx files"
+    (root / "log.md").write_text("# Log\n\n- 2026-12-16 non-concept edit\n", encoding="utf-8")
+    time.sleep(0.15)
+    B._lexical_search_page(root, "needle", 5)
+    assert not idx_file.exists(), "queries must still never write .idx files"
+    assert B.warm(root) is False
+    _builder_idle(root)
+    assert idx_file.is_file(), "warm() must still persist .idx after a non-concept file edit"
+
+    # Monkeypatched _search_fields must not persist synthetic fields under the real _IDX_ALGO_SIG.
+    idx_file.unlink()
+    B.drop_snapshots()
+    V._stores.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(B, "_search_fields", lambda rel, fm, body: (" custom ", "", "", "", "", ""))
+        assert B.warm(root) is False
+        _builder_idle(root)
+        assert not idx_file.exists()
+
+    # Sibling bundle isolation: warming bundle A never writes .idx for non-warmed sibling B,
+    # and warming B creates a distinct cache file without clobbering A.
+    sibling = _bundle(tmp_path / "kb-sibling")
+    time.sleep(0.15)
+    B.drop_snapshots()
+    V._stores.clear()
+    assert B.warm(root) is False
+    _builder_idle(root)
+    assert B._search_index_cache_path(root).is_file()
+    assert not B._search_index_cache_path(sibling).exists()
+    B.warm(sibling)
+    _builder_idle(sibling)
+    assert B.warm(sibling) is False
+    assert B._search_index_cache_path(sibling) != B._search_index_cache_path(root)
+    assert B._search_index_cache_path(sibling).is_file()
+    assert B._search_index_cache_path(root).is_file()
 
     # Unwritable cache dir fails open on warm() without crashing.
     ro_dir = tmp_path / "ro-idx"

@@ -248,16 +248,26 @@ _BIN_NORM_MAX = 1.01
 
 
 def _encode_bin_record(sha: str, vec: array, dims: int) -> bytes | None:
-    if not isinstance(sha, str) or len(sha) != _BIN_SHA_BYTES * 2 or len(vec) != dims:
+    if (
+        not isinstance(sha, str)
+        or len(sha) != _BIN_SHA_BYTES * 2
+        or not isinstance(vec, array)
+        or vec.typecode != "f"
+        or len(vec) != dims
+    ):
         return None
     try:
         digest = bytes.fromhex(sha)
     except ValueError:
         return None
+    if len(digest) != _BIN_SHA_BYTES:
+        return None
     if sys.byteorder == "little":
         raw_vec = vec.tobytes()
     else:
         raw_vec = np.frombuffer(vec, dtype=np.float32).astype("<f4").tobytes()
+    if len(raw_vec) != dims * 4:
+        return None
     return digest + raw_vec
 
 
@@ -316,7 +326,8 @@ class Store:
                     recs = np.frombuffer(usable, dtype=dt, count=n_recs)
                     vecs = recs["vec"]
                     finite = np.isfinite(vecs).all(axis=1)
-                    norms = np.linalg.norm(vecs, axis=1)
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        norms = np.linalg.norm(vecs, axis=1)
                     valid = finite & (norms > _BIN_NORM_MIN) & (norms < _BIN_NORM_MAX)
                     native_vecs = (
                         np.ascontiguousarray(vecs, dtype=np.float32) if sys.byteorder != "little" else vecs
@@ -422,12 +433,13 @@ class Store:
                         if magic == _BIN_MAGIC and file_dims == dims:
                             f.seek(0, os.SEEK_END)
                             size = f.tell()
-                            rem = (size - _BIN_HEADER.size) % rec_size
-                            if rem:
-                                f.truncate(size - rem)
-                                f.seek(0, os.SEEK_END)
-                            f.write(payload)
-                            need_init = False
+                            if size >= _BIN_HEADER.size:
+                                rem = (size - _BIN_HEADER.size) % rec_size
+                                if rem:
+                                    f.truncate(size - rem)
+                                    f.seek(0, os.SEEK_END)
+                                f.write(payload)
+                                need_init = False
             if need_init:
                 with self.lock:
                     snapshot_cache = dict(self.cache)
