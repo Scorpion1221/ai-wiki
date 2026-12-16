@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.71 -->
+<!-- ai-wiki:version 0.3.72 -->
 
 # AI Wiki Curating Maintainer
 
@@ -75,14 +75,7 @@ Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 
 - Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): propose any open batch first, then go to §5.
 - Exit `12`: the workspace holds edits. With an `item`, finish it (§3.4) or park it; without
   one, rerun the §2 `begin` command, which resets the workspace.
-- **Batch.** The writer's cost per changeset is fixed (~50 s/commit), so default to batching 3 to
-  6 items in one changeset instead of proposing 1-by-1: after editing for an item you will curate,
-  `maint next --batch --json` claims one more and keeps the edits. Then `validate`/`propose` with
-  one `--item` per batch item; one evidence id for the batch, cited beside each claim it supports.
-  Every batch item must bring evidence of its own (an attention or triage item needs `add-evidence`
-  first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a
-  batch under 20 changed files; on a refusal you cannot fix, `maint park` the item it names and
-  propose the rest.
+- **Batch.** The writer's cost per changeset is fixed (~65 s/commit), so default to batching 3 to 6 items whenever `ready > 0` and budget remains: after editing an item, follow `batch_hint` from `maint next`/`validate` (even after context compaction) and run `maint next --batch --json` to claim one more while keeping your edits. Pick one shared batch `<eid>` upfront (`batch-YYYY-MM-DD-01`) across all concepts touched in the batch, then pass one `--item` per batch item. Every batch item needs evidence of its own (attention/triage needs `add-evidence` first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a batch under 20 changed files and at most 3 deprecations; on an unfixable refusal, `maint park` the named item and propose the rest. Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop: inspect each item individually.
 
 ### 3.2 Triage
 
@@ -153,7 +146,7 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
   - `stale` (basis `declared`, or `default`: 180 days for `Decision`/`Contract`, 90 days otherwise):
-    check the claims against evidence newer than generation (a Git file or issue, not a cited copy); when no newer external evidence exists, still check cited frozen sources for omitted boundaries or unsupported claims and fix them via re-frozen evidence (keeping `stale_after` as it was), skipping `insufficient_evidence` only when cited sources reveal no gap.
+    inspect each concept individually (never shell-loop `maint next` + `maint skip` or reuse a template `--note`): open the concept, check `$WS` for superseding/retired concepts, and check the claims against evidence newer than generation (a Git file or issue, not a cited copy); when no newer external evidence exists, still check cited frozen sources for omitted boundaries or unsupported claims and fix them via re-frozen evidence (keeping `stale_after` as it was), skipping `insufficient_evidence` only when cited sources reveal no gap — with a unique, concept-specific `--note` (>=40 chars) naming the source, issue, date, or claim checked (enforced by CLI exit `2`).
   - `oversized`: split the page as its brief says. `body_too_long`: a body past 20000 characters
     never grows; put a new reading in a dated concept of its own that links the page.
 - A brief opening `Triage tr_…`: the Auditor found knowledge your skip or duplicate dropped. Its
@@ -179,10 +172,7 @@ Set `stale_after` by the curator's Signals date rule: recompute an expired `stal
 
 ### 3.3 Curate in the workspace
 
-Follow okf-knowledge-curator in its remote maintainer mode. One item, one evidence id `<eid>`: 1 to
-80 of `A-Z a-z 0-9 _ -`, starting alphanumeric, naming the topic and the date (topics recur:
-`h5-checkout-recovery-status-2026-10-17`), and unused by the `sources` of every concept you touch
-(else `invalid_value`).
+Follow okf-knowledge-curator in its remote maintainer mode. One changeset (single item or batch), one shared evidence id `<eid>`: 1 to 80 of `A-Z a-z 0-9 _ -`, starting alphanumeric, naming the topic/batch and date (`h5-checkout-recovery-status-2026-10-17` or `batch-2026-12-16-01`), unused by the `sources` of every concept you touch (else `invalid_value`).
 
 - Deduplicate first with `grep -ril --include='*.md' --exclude-dir=.ai-wiki '<term>' "$WS"`;
   update an existing concept rather than create a near-duplicate (`duplicate_title`), unless it cites 12 or more sources: then the reading is a dated concept of its own (`<topic>-<reading>-<date>`) that links it, one per topic and day, and the page keeps its definition and current state (`too_many_sources`; the page an attention item's notice names is exempt, that page only).
@@ -303,5 +293,6 @@ file again.
 - No legacy or side writes: no `ai-wiki ingest`, `ai-wiki maintain`, manifests, v4 checkpoints,
   `admin` verbs, token or `~/.ai-wiki/config.json` edits; write `cfg` only as the prompt gives it.
 - No hand-written evidence, no copied secrets, no `stale_after` extension without outside evidence.
+- Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop or bulk-skip `stale` items with repeated/boilerplate `--note`.
 - No subagents, child issues, background model processes, or monitoring, polling and retries
   of your own. A deterministic watchdog pages humans.

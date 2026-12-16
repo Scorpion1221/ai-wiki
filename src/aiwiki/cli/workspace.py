@@ -1011,17 +1011,32 @@ def run(a, bundle: str | None) -> int:
         if a.cmd == "validate":
             result = judge(root, state, request, evidence)
             _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
+            if result.get("status") == "would_apply" and request.get("work_items"):
+                from aiwiki.cli import maint
+
+                dep_ops = sum(1 for entry in request.get("files") or ()
+                              if isinstance(entry, dict) and entry.get("op") == "deprecate")
+                hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
+                                        changed_files=len(request.get("files") or ()), deprecations=dep_ops)
+                if hint:
+                    result = {**result, "batch_hint": hint}
             _print(result, a.json, name="validation",
-                   fields=("status", "http_status", "validation", "changeset_sha256"))
+                   fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint"))
             return verdict_code(result)
     code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
     if not a.dry_run:
         from aiwiki.cli import maint
 
-        maint.record(Path(a.state_dir).expanduser().resolve(), request, code, result)  # for the run's report
+        st_dir = Path(a.state_dir).expanduser().resolve()
+        maint.record(st_dir, request, code, result)  # for the run's report
+        if code == OK and request.get("work_items"):
+            hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="propose",
+                                    state_dir=st_dir)
+            if hint:
+                result = {**result, "batch_hint": hint}
     _print(result, a.json, name="changeset", fields=(
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
-        "run_should_continue", "hint", "error", "detail", "park", "workspace"))
+        "run_should_continue", "hint", "batch_hint", "error", "detail", "park", "workspace"))
     return code
 
 
