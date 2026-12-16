@@ -65,6 +65,12 @@ AUDIT_ATTEMPTS = 3  # failed Codex audits of one parent before it needs a human 
 BATCH = 20  # items per POST /maint/items
 LIST_LIMIT = 1000  # the most items GET /maint/items returns at once
 BRIEF_BYTES = 2048
+STALE_SKIP_NOTE_MIN = 40  # matches maint_state.TRIAGE_NOTE
+STALE_SKIP_SPECIFIC_MIN = 2  # concept-specific non-boilerplate tokens required after stripping path/id
+BATCH_TARGET_MIN = 3
+BATCH_TARGET_MAX = 6
+BATCH_MAX_FILES = 16
+BATCH_MAX_DEPRECATIONS = 3
 SKIP_REASONS = ("no_durable_knowledge", "insufficient_evidence", "out_of_scope")
 # The writer's retryable park classes; a non-retryable one (auth, disk, input) is not the agent's call.
 PARK_CLASSES = ("model_output", "context", "transient", "capacity", "conflict", "timeout", "internal")
@@ -74,6 +80,27 @@ _GIT_REF = re.compile(
     r"(?P<remote>[^-].*)@(?P<commit>[0-9a-f]{7,40}):(?P<path>[^#]+)(?:#L(?P<first>\d+)(?:-L?(?P<last>\d+))?)?")
 _ISSUE_REF = re.compile(r"issue:(?P<issue>[^#\s-][^#\s]*)(?:#(?P<comment>[^\s-]\S*))?")
 _SOURCE_REF = re.compile(r"source:(?P<path>sources/[^\s]+)")
+_STALE_NOTICE_REASON = re.compile(r"(?m)^-\s*reason:\s*stale\s*$")
+_STALE_NOTICE_CONCEPT = re.compile(r"(?m)^-\s*concept:\s*`([^`]+)`\s*$")
+_ITEM_ID_RE = re.compile(r"\bit_[0-9a-f]{12}\b", re.IGNORECASE)
+_SPECIFIC_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_./:-]*|[\u4e00-\u9fff]{2,}")
+# Generic phrases observed in shell-loop stale blind skips (2026-12-01..16 backtest: 98/98 caught, 0/231 FP).
+_STALE_BOILERPLATE_WORDS = frozenset({
+    "stale", "stale_after", "reached", "declared", "default", "date", "expired", "lapsed",
+    "per", "its", "by", "on", "of", "in", "to", "for", "and", "or", "the", "a", "an", "is", "are",
+    "was", "were", "be", "not", "no", "none", "only", "this", "that", "these", "those", "with", "without",
+    "as", "at", "from", "than", "so", "it", "they", "them", "their", "has", "have", "had",
+    "newer", "new", "evidence", "frozen", "non", "bundle", "non-bundle", "outside", "external",
+    "hand", "run", "item", "attention", "notice", "notice.md", "carries", "holds", "page", "pages",
+    "concept", "claims", "claim", "refreshed", "refresh", "re-check", "recheck", "check", "checked",
+    "contradicted", "contradict", "contradicting", "bulk", "renewed", "bulk-renewed", "renew",
+    "gathered", "collected", "found", "available", "unchanged", "left", "stays", "kept", "keep",
+    "neither", "nor", "generation", "generated", "git", "file", "files", "issue", "issues",
+    "topic", "deadline", "near", "dated", "reading", "readings", "readout", "snapshot", "plan",
+    "since", "past", "due", "review", "skip", "skipped", "skipping", "insufficient", "insufficient_evidence",
+    "path", "still", "more", "other", "cannot", "can", "could", "would", "nothing", "else", "here",
+    "been", "being", "any", "all", "into", "about", "after", "before", "when", "where", "which",
+})
 
 
 class MaintError(Exception):
@@ -343,6 +370,197 @@ def _validate_duplicate_target(root: Path, reason: str) -> None:
                          "instead", USAGE)
 
 
+def _is_stale_attention(item: dict) -> str | None:
+    """Return the concept path when ``item`` is a stale attention work item, else None."""
+    origin = item.get("origin") or {}
+    if origin.get("kind") != "attention":
+        return None
+    brief = item.get("brief") or ""
+    if origin.get("reason") != "stale" and not brief.startswith("Stale since"):
+        return None
+    path = origin.get("path")
+    if isinstance(path, str) and path.strip():
+        return path.strip()
+    topic = item.get("topic_key") or ""
+    return topic[len("attention:"):].strip() if topic.startswith("attention:") else ""
+
+
+def _stale_item_path(state: dict, item_id: str) -> str | None:
+    """Resolve whether ``item_id`` is a stale attention item via ``run.json`` or workspace ``notice.md``."""
+    from aiwiki.cli import workspace
+
+    stale_map = state.get("stale_items")
+    if isinstance(stale_map, dict) and item_id in stale_map:
+        cached = stale_map[item_id]
+        return cached if isinstance(cached, str) else ""
+    parts = PurePosixPath(item_id).parts if item_id else ()
+    if len(parts) != 1 or parts[0] in ("", ".", ".."):
+        return None
+    notice = Path(state["workspace"]) / workspace.META / "items" / item_id / "notice.md"
+    if not notice.is_file() or notice.is_symlink():
+        return None
+    try:
+        text = notice.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not _STALE_NOTICE_REASON.search(text):
+        return None
+    match = _STALE_NOTICE_CONCEPT.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def _strip_stale_identity(note: str, concept_path: str) -> str:
+    """Strip concept path, filename, stem (>=6 chars) and item ids so path-templated loops normalize alike."""
+    text = note.lower()
+    if concept_path:
+        text = text.replace(concept_path.lower(), " ")
+        pure = PurePosixPath(concept_path)
+        if len(pure.name) >= 6:
+            text = text.replace(pure.name.lower(), " ")
+        if len(pure.stem) >= 6:
+            text = text.replace(pure.stem.lower(), " ")
+    return _ITEM_ID_RE.sub(" ", text)
+
+
+def _stale_note_template(note: str, concept_path: str) -> str:
+    return re.sub(r"\s+", " ", _strip_stale_identity(note, concept_path)).strip()
+
+
+def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
+    """Extract concept-specific non-boilerplate tokens remaining after stripping path and item id."""
+    stripped = _strip_stale_identity(note, concept_path)
+    specific: list[str] = []
+    for raw in _SPECIFIC_TOKEN_RE.findall(stripped):
+        tok = raw.strip(".:/-_")
+        if len(tok) < 2 or tok in _STALE_BOILERPLATE_WORDS:
+            continue
+        parts = [part for part in re.split(r"[-_/]", tok) if part]
+        if parts and all(part in _STALE_BOILERPLATE_WORDS for part in parts):
+            continue
+        specific.append(tok)
+    return specific
+
+
+def _validate_stale_skip(state: dict, item_id: str, concept_path: str, note: object) -> str:
+    """Guard stale attention skips against shell-loop blind skipping and repeated boilerplate notes.
+
+    Returns the normalized template string so ``resolve()`` records it after the writer accepts the skip.
+    """
+    target = concept_path or "the concept"
+    guidance = (
+        "Do not use a for/while shell loop around `maint next` + `maint skip`. "
+        f"Open {target} and its cited sources (notice.md), check the workspace and referenced issues/repos "
+        "for superseding concepts, retirements, or omitted boundaries, and skip only with a unique --note "
+        f"(>={STALE_SKIP_NOTE_MIN} chars) naming the specific source, issue, date, or claim checked."
+    )
+    text = note.strip() if isinstance(note, str) else ""
+    if len(text) < STALE_SKIP_NOTE_MIN:
+        raise MaintError(
+            f"refusing stale attention skip for {item_id} ({target}): --note must be at least "
+            f"{STALE_SKIP_NOTE_MIN} characters (got {len(text)}). {guidance}",
+            USAGE,
+        )
+    template = _stale_note_template(text, concept_path)
+    seen = state.get("stale_skip_templates")
+    if isinstance(seen, dict) and template:
+        prev = seen.get(template)
+        if isinstance(prev, str) and prev != item_id:
+            raise MaintError(
+                f"refusing stale attention skip for {item_id} ({target}): --note duplicates an earlier "
+                f"stale skip template in this run ({prev}). {guidance}",
+                USAGE,
+            )
+    if len(_stale_specific_tokens(text, concept_path)) < STALE_SKIP_SPECIFIC_MIN:
+        raise MaintError(
+            f"refusing stale attention skip for {item_id} ({target}): --note is generic boilerplate "
+            f"without concept-specific verification details. {guidance}",
+            USAGE,
+        )
+    return template
+
+
+def _has_budget(state: dict) -> bool:
+    return (len(state.get("taken") or ()) < state.get("max_items", 0)
+            and _iso(_now()) < state.get("deadline", ""))
+
+
+def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str) -> str | None:
+    """Concise, context-compaction-resistant batching cue emitted by maint next, validate, and propose."""
+    if ready <= 0 or not _has_budget(state):
+        return None
+    bundle = state.get("bundle")
+    bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
+    tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
+    cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
+    if phase == "next":
+        short_cmd = f"ai-wiki {bundle_flag}maint next --batch --json"
+        if open_count < BATCH_TARGET_MIN:
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}, ~65s/commit): "
+                    f"after editing run `{short_cmd}` before proposing; share one batch evidence id.")
+        if open_count < BATCH_TARGET_MAX:
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}): "
+                    f"propose now or run `{short_cmd}` with the same batch evidence id.")
+        return None
+    if phase == "validate":
+        if open_count < BATCH_TARGET_MIN:
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}, ~65s/commit fixed "
+                    f"cost): before proposing, claim the next item with `{cmd}` and reuse the same batch evidence id.")
+        return None
+    if phase == "propose":
+        if open_count == 1:
+            return (f"Committed 1-item changeset (ready={ready}, ~65s/commit fixed cost): batch "
+                    f"{BATCH_TARGET_MIN}-{BATCH_TARGET_MAX} items next time via `{cmd}` with one shared batch "
+                    "evidence id.")
+        return None
+    return None
+
+
+def _run_for_workspace(root: Path, bundle: str | None, state_dir: Path | None) -> tuple[dict, Path] | None:
+    """Locate the active run record and state_dir for ``root`` without network calls."""
+    resolved_root = root.resolve()
+    direct = _read(resolved_root.parent / "run.json")
+    if isinstance(direct, dict):
+        ws = direct.get("workspace")
+        if (isinstance(ws, str) and Path(ws).resolve() == resolved_root
+                and (not bundle or direct.get("bundle") == bundle)):
+            inferred = (resolved_root.parent.parent.parent
+                        if state_dir is None and resolved_root.parent.parent.name == "runs"
+                        else (state_dir or cli._STATE_DIR.expanduser()))
+            return direct, inferred
+    eff_state_dir = state_dir or cli._STATE_DIR.expanduser()
+    try:
+        current = _current(eff_state_dir, bundle)
+    except MaintError:
+        return None
+    run = current.get("run")
+    if not isinstance(run, str) or not run:
+        return None
+    state = _read(run_dir(eff_state_dir, run) / "run.json")
+    if not isinstance(state, dict):
+        return None
+    ws = state.get("workspace")
+    if not isinstance(ws, str) or Path(ws).resolve() != resolved_root:
+        return None
+    if bundle and state.get("bundle") != bundle:
+        return None
+    return state, eff_state_dir
+
+
+def batch_hint(root: Path, bundle: str | None, *, items: list[str], phase: str,
+               state_dir: Path | None = None, changed_files: int = 0, deprecations: int = 0) -> str | None:
+    """Compute a batching hint for ``validate`` or ``propose`` from the local ``run.json``."""
+    if phase == "validate" and (changed_files >= BATCH_MAX_FILES or deprecations >= BATCH_MAX_DEPRECATIONS):
+        return None
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    state, resolved_state_dir = found
+    ready = state.get("last_ready")
+    if not isinstance(ready, int) or ready <= 0:
+        return None
+    return _batch_hint_text(state, resolved_state_dir, open_count=len(items), ready=ready, phase=phase)
+
+
 def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
     """Note what ``propose`` sent during a current run, for its report; outside a run, nothing."""
     from aiwiki.cli import workspace
@@ -376,6 +594,12 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
             remaining_open = [item_id for item_id in state["open_items"] if item_id not in closed]
             if remaining_open != state["open_items"]:
                 state["open_items"] = remaining_open
+                dirty = True
+        if closed and isinstance(state.get("stale_items"), dict):
+            stale_before = len(state["stale_items"])
+            for item_id in closed:
+                state["stale_items"].pop(item_id, None)
+            if len(state["stale_items"]) != stale_before:
                 dirty = True
         dep_count = sum(1 for entry in request.get("files") or []
                         if isinstance(entry, dict) and entry.get("op") == "deprecate")
@@ -723,8 +947,7 @@ def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[st
     flags = " ".join(f"--item {i}" for i in items)
     cmds = [f"ai-wiki validate --dir {ws} {flags}", f"ai-wiki propose --dir {ws} {flags}{tail}",
             f"ai-wiki maint skip {item_id} --reason <reason>{tail}"]
-    has_budget = len(state.get("taken") or ()) < state.get("max_items", 0) and _iso(_now()) < state.get("deadline", "")
-    if ready and len(items) < 4 and has_budget:
+    if ready and len(items) < BATCH_TARGET_MAX and _has_budget(state):
         cmds.append(f"ai-wiki maint next --batch{tail} --json")
     return cmds
 
@@ -748,6 +971,8 @@ def _fit_brief(brief: dict) -> dict:
 
     if size() > BRIEF_BYTES and len(brief.get("brief", "")) > 120:
         brief["brief"] = brief["brief"][:120]
+    if size() > BRIEF_BYTES and "batch_hint" in brief:
+        brief.pop("batch_hint", None)
     if size() > BRIEF_BYTES and "triage_hints" in brief:
         brief.pop("triage_hints", None)
     while size() > BRIEF_BYTES and len(brief.get("files") or []) > 1:
@@ -801,6 +1026,7 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
         item = answer.get("item")
         if not item:
             state["stopped"] = "queue_empty"
+            state["last_ready"] = 0
             _save_run(state_dir, state)
             open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
                           if batch else [])
@@ -832,28 +1058,44 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
             open_items.insert(0, item["id"])
     else:
         open_items = [item["id"]]
+    dirty = False
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
+        dirty = True
+    ready = answer.get("ready")
+    if isinstance(ready, int) and state.get("last_ready") != ready:
+        state["last_ready"] = ready
+        dirty = True
+    stale_path = _is_stale_attention(item)
+    if stale_path is not None:
+        stale_items = state.setdefault("stale_items", {})
+        if isinstance(stale_items, dict) and stale_items.get(item["id"]) != stale_path:
+            stale_items[item["id"]] = stale_path
+            dirty = True
+    if dirty:
         _save_run(state_dir, state)
     files, _claimed = workspace._item_evidence(root, state["bundle"], item["id"])
     history = item["attempts"]["history"]
     dep_rem = _dep_remaining(state)
     hints = _triage_hints(item, len(files))
+    b_hint = (_batch_hint_text(state, state_dir, open_count=len(open_items), ready=ready, phase="next")
+              if isinstance(ready, int) else None)
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
         "priority": item["priority"], "brief": item["brief"][:300], "resumed": answer.get("resumed"),
         "attempts": {"started": item["attempts"]["started"], "counted": item["attempts"]["counted"],
                      **({"last_class": history[-1].get("class")} if history else {})},
-        "ready": answer.get("ready"), "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
-                                                 "deadline": state["deadline"]},
+        "ready": ready, "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
+                                   "deadline": state["deadline"]},
         "batch": {"open": open_items, "size": len(open_items)},
+        **({"batch_hint": b_hint} if b_hint else {}),
         **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
         **({"deprecation_hint": ("deprecations_per_day=0: omit --deprecate/--retire "
                                  "(park deprecation-only items as capacity; keep running).")} if dep_rem == 0 else {}),
         **({"triage_hints": hints} if hints else {}),
         "evidence_dir": str(root / workspace.META / "items" / item["id"]), "files_total": len(files),
         "files": [{"name": file.name.split("/", 1)[1], "bytes": len(file.data)} for file in files],
-        "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=answer.get("ready")),
+        "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=ready),
         **({"closed": closed} if closed else {}),
     }
     return OK, _fit_brief(brief)
@@ -921,6 +1163,11 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     if (body.get("outcome") in ("duplicate", "skipped")
             and isinstance(body.get("reason"), str) and body["reason"].startswith("duplicate_of:")):
         _validate_duplicate_target(Path(state["workspace"]), body["reason"])
+    stale_template: str | None = None
+    if body.get("outcome") == "skipped":
+        stale_path = _stale_item_path(state, item_id)
+        if stale_path is not None:
+            stale_template = _validate_stale_skip(state, item_id, stale_path, body.get("note"))
     route = f"/maint/items/{quote(item_id, safe='')}"
     try:
         item = _call("POST", f"{route}/resolve", bundle=state["bundle"], run=state["run"], body=body)[1]
@@ -933,8 +1180,19 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     resolution = item.get("resolution") or {}
     held = _held_all(state["bundle"], state["run"])
     open_items = _reconcile_open(state.get("open_items"), held) if held else []
+    dirty = False
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
+        dirty = True
+    if stale_template is not None:
+        templates = state.setdefault("stale_skip_templates", {})
+        if isinstance(templates, dict) and templates.get(stale_template) != item_id:
+            templates[stale_template] = item_id
+            dirty = True
+    if isinstance(state.get("stale_items"), dict) and item_id in state["stale_items"]:
+        state["stale_items"].pop(item_id, None)
+        dirty = True
+    if dirty:
         _save_run(state_dir, state)
     else:
         _touch_run(state_dir, state["run"])
