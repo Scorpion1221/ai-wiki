@@ -6,10 +6,13 @@ is sandboxed to the bundle root (safe-path gate).
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import os
+import posixpath
 import re
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -18,6 +21,7 @@ import weakref
 from array import array
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -33,6 +37,7 @@ from aiwiki.engine.document import (
     concept_metadata,
     has_symlink_component,
     parse_document,
+    scalar_text,
 )
 from aiwiki.engine.validate import OKF_VERSION, validate_profile_document
 from aiwiki.service import malloc as _malloc
@@ -58,9 +63,33 @@ def _private(parts: tuple[str, ...]) -> bool:
         lowered[:2] == ["sources", "inbox"] and len(lowered) > 2 and lowered[2] != "intake")
 
 
+def _okf_version_fast(root: Path) -> str:
+    """Read ``okf_version`` from ``index.md`` frontmatter without reading a multi-megabyte body."""
+    index = root / "index.md"
+    if has_symlink_component(root, index) or not index.is_file():
+        return ""
+    try:
+        with open(index, encoding="utf-8") as f:
+            first = f.readline()
+            if first.strip() != "---":
+                return ""
+            fm_lines: list[str] = []
+            for _ in range(128):
+                line = f.readline()
+                if not line:
+                    return ""
+                if line.strip() == "---":
+                    fm, _body = parse("---\n" + "".join(fm_lines) + "---\n")
+                    return scalar_text(fm.get("okf_version"))
+                fm_lines.append(line)
+    except (OSError, UnicodeError, OKFDocumentError):
+        return ""
+    return bundle_okf_version(root)
+
+
 def _bundle_is_v02(root: Path) -> bool:
     """Read surfaces expose concepts only from an explicitly versioned v0.2 bundle."""
-    return bundle_okf_version(root) == OKF_VERSION
+    return _okf_version_fast(root) == OKF_VERSION
 
 
 def _candidate_rel(root: Path, path: Path) -> str | None:
@@ -69,7 +98,8 @@ def _candidate_rel(root: Path, path: Path) -> str | None:
         return None
     try:
         rel = path.relative_to(root)
-        path.resolve().relative_to(root.resolve())
+        if ".." in rel.parts:
+            path.resolve().relative_to(root.resolve())
     except (OSError, ValueError):
         return None
     if (
@@ -83,13 +113,30 @@ def _candidate_rel(root: Path, path: Path) -> str | None:
     return rel.as_posix()
 
 
+def _read_text_nofollow(path: Path) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return None
+    try:
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with handle:
+            return handle.read()
+    except (OSError, UnicodeError):
+        return None
+
+
 def _profile_document(root: Path, path: Path) -> tuple[dict, str, str] | None:
     """Parse one safe concept and fail closed on every strict-profile error."""
     if _candidate_rel(root, path) is None:
         return None
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+    text = _read_text_nofollow(path)
+    if text is None:
         return None
     return _profile_text(text)
 
@@ -120,6 +167,7 @@ class _Snapshot:
     began: int  # time.monotonic_ns() before the fingerprint was taken
     settled: bool  # no file changed within _RACY_NS of the scan: reusable while the stats hold
     derived: dict = field(default_factory=dict, compare=False, repr=False)  # see _derived
+    derived_locks: dict = field(default_factory=dict, compare=False, repr=False)  # per-builder locks
     lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
     scanned: int = 0  # time.time_ns() the settled test of each fingerprint entry was made against
     # The snapshot whose search fields ``_SearchIndex`` may reuse for the records this scan carried over
@@ -259,19 +307,56 @@ def _unchanged_records(previous: _Snapshot | None, fingerprint: tuple, okf_versi
     return unchanged
 
 
+def _concept_files(root: Path) -> list[tuple[Path, str]]:
+    """Symlink-safe ``os.scandir`` walk of candidate concept markdown files, sorted component-wise
+    identically to ``sorted(root.rglob("*.md"))`` while skipping ``.git`` and top-level
+    ``sources``/``.okf`` trees."""
+    base = os.fspath(root)
+    if os.path.islink(base):
+        return []
+    found: list[tuple[tuple[str, ...], Path, str]] = []
+    pending: list[tuple[str, tuple[str, ...]]] = [(base, ())]
+    while pending:
+        cur_dir, rel_parts = pending.pop()
+        try:
+            with os.scandir(cur_dir) as listing:
+                children = list(listing)
+        except OSError:
+            continue
+        for child in children:
+            name = child.name
+            if name.lower() in PRIVATE_COMPONENTS:
+                continue
+            if not rel_parts and name in SKIP_TOP:
+                continue
+            try:
+                if child.is_symlink():
+                    continue
+                if child.is_dir(follow_symlinks=False):
+                    pending.append((child.path, (*rel_parts, name)))
+                    continue
+                if not name.endswith(".md") or name in RESERVED or Path(name).suffix != ".md":
+                    continue
+                if not child.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            parts = (*rel_parts, name)
+            found.append((parts, Path(child.path), "/".join(parts)))
+    found.sort(key=lambda item: item[0])
+    return [(path, rel) for _parts, path, rel in found]
+
+
 def _scan(root: Path, fingerprint: tuple, began: int, settled: bool, previous: _Snapshot | None = None,
           scanned: int = 0) -> _Snapshot:
     """Parse every valid v0.2 concept, in path order, exactly as each read used to, except that the
     record of a file unchanged since ``previous`` is carried over (``_unchanged_records``)."""
-    okf_version = bundle_okf_version(root)
+    okf_version = _okf_version_fast(root)
     records = []
     unchanged: dict = {}
     if okf_version == OKF_VERSION:
         unchanged = _unchanged_records(previous, fingerprint, okf_version)
-        for path in sorted(root.rglob("*.md")):
-            rel = _candidate_rel(root, path)
-            if rel is None:
-                continue
+        for path, rel in _concept_files(root):
             if rel in unchanged:
                 records.append(unchanged[rel])
                 continue
@@ -322,12 +407,17 @@ def _snapshot(root: Path) -> _Snapshot:
 
 
 def _derived(snapshot: _Snapshot, build):
-    """``build(snapshot)``, computed once per snapshot while concurrent readers wait for it."""
+    """``build(snapshot)``, computed once per snapshot while concurrent readers of the same
+    builder wait for it (distinct derived builders never block one another)."""
     try:
         return snapshot.derived[build]
     except KeyError:
         pass
     with snapshot.lock:
+        if build in snapshot.derived:
+            return snapshot.derived[build]
+        build_lock = snapshot.derived_locks.setdefault(build, threading.Lock())
+    with build_lock:
         if build not in snapshot.derived:
             snapshot.derived[build] = build(snapshot)
         return snapshot.derived[build]
@@ -511,35 +601,71 @@ def git_revision(root: Path) -> str | None:
     return revision or None
 
 
+class _HealthSummary:
+    """Per-(snapshot, today) aggregate counts for ``health()`` so repeated /health polls
+    during cold-start readiness waits do not re-evaluate concept_metadata for every concept."""
+
+    def __init__(self, snapshot: _Snapshot) -> None:
+        self.records = snapshot.records
+        self.lock = threading.Lock()
+        self._cache: tuple[date, dict] | None = None
+
+    def summary(self, today: date | None = None) -> dict:
+        day = today or date.today()
+        cached = self._cache
+        if cached is not None and cached[0] == day:
+            data = cached[1]
+        else:
+            with self.lock:
+                cached = self._cache
+                if cached is not None and cached[0] == day:
+                    data = cached[1]
+                else:
+                    types: Counter = Counter()
+                    statuses: Counter = Counter()
+                    trusts: Counter = Counter()
+                    freshness_counts: Counter = Counter()
+                    bases: Counter = Counter()
+                    total = current = 0
+                    for _path, _rel, fm, _body, _text in self.records:
+                        meta = concept_metadata(fm)
+                        total += 1
+                        types[str(fm.get("type") or "")] += 1
+                        statuses[meta["status"]] += 1
+                        trusts[meta["trust"]] += 1
+                        freshness_counts[meta["freshness"]] += 1
+                        bases[meta["freshness_basis"]] += 1
+                        current += bool(meta["verification_current"])
+                    data = {
+                        "concepts": total,
+                        "by_type": dict(types),
+                        "by_status": dict(statuses),
+                        "by_trust": dict(trusts),
+                        "by_freshness": dict(freshness_counts),
+                        "by_freshness_basis": dict(bases),
+                        "verified_current": current,
+                    }
+                    self._cache = (day, data)
+        return {
+            "concepts": data["concepts"],
+            "by_type": dict(data["by_type"]),
+            "by_status": dict(data["by_status"]),
+            "by_trust": dict(data["by_trust"]),
+            "by_freshness": dict(data["by_freshness"]),
+            "by_freshness_basis": dict(data["by_freshness_basis"]),
+            # Concepts whose verification confirms the version a reader gets (by_trust counts history too).
+            "verified_current": data["verified_current"],
+        }
+
+
 def health(root: Path) -> dict:
     """Bundle health summary with OKF v0.2 trust/freshness signals."""
-    types: Counter = Counter()
-    statuses: Counter = Counter()
-    trusts: Counter = Counter()
-    freshness_counts: Counter = Counter()
-    bases: Counter = Counter()  # declared stale_after, the type-tiered default (90/180 days), or neither
-    total = current = 0
     snapshot = _read_snapshot(root)
-    for _path, _rel, fm, _body, _text in snapshot.records:
-        meta = concept_metadata(fm)
-        total += 1
-        types[str(fm.get("type") or "")] += 1
-        statuses[meta["status"]] += 1
-        trusts[meta["trust"]] += 1
-        freshness_counts[meta["freshness"]] += 1
-        bases[meta["freshness_basis"]] += 1
-        current += bool(meta["verification_current"])
+    counts = _derived(snapshot, _HealthSummary).summary()
     return {
         "okf_version": snapshot.okf_version,
         "git_revision": git_revision(root),
-        "concepts": total,
-        "by_type": dict(types),
-        "by_status": dict(statuses),
-        "by_trust": dict(trusts),
-        "by_freshness": dict(freshness_counts),
-        "by_freshness_basis": dict(bases),
-        # Concepts whose verification confirms the version a reader gets (by_trust counts history too).
-        "verified_current": current,
+        **counts,
     }
 
 
@@ -630,7 +756,16 @@ def metadata_for_path(root: Path, path: Path, text: str | None = None) -> dict |
     """Derived metadata for one valid concept, or ``None`` when it is not consumable. ``text`` is
     the file as the caller read it: when the snapshot read holds another version (a pull it has
     not prepared yet), the metadata is that text's, so it always describes what the caller serves."""
-    listing = _derived(_read_snapshot(root), _Listing)
+    view = _ready_view(root)
+    if view is None and text is not None:
+        # Cold-start fast path: the caller already read this single file's text, so avoid
+        # blocking /cat behind a full-bundle cold scan when no prepared view exists yet.
+        if not _bundle_is_v02(root) or _candidate_rel(root, path) is None:
+            return None
+        document = _profile_text(text)
+        return concept_metadata(document[0]) if document is not None else None
+    snapshot = view.snapshot if view is not None else _snapshot(root)
+    listing = _derived(snapshot, _Listing)
     if not listing.bundle_v02:
         return None
     rel = _candidate_rel(root, path)
@@ -756,6 +891,9 @@ def grep(root: Path, pattern: str, subdir: str | None = None, fixed: bool = Fals
 
 
 _LATIN_CJK_BOUNDARY = re.compile(rf"(?<=[a-z0-9])(?=[{_CJK}])|(?<=[{_CJK}])(?=[a-z0-9])")
+_NORM_TOKEN_RE = re.compile(rf"[a-z0-9]+|[{_CJK}]+")
+_CJK_GE3_RE = re.compile(rf"[{_CJK}]{{3,}}")
+_ALNUM_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _LATIN_TERM_RE = re.compile(r"[a-z0-9]+")
 _LATIN_PHRASE_RE = re.compile(r"[a-z0-9]+(?: [a-z0-9]+)+")
 _CJK_BIGRAM_RE = re.compile(rf"[{_CJK}]{{2}}")
@@ -771,10 +909,11 @@ _VECTOR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aiwiki-embe
 
 def _normalize_search_text(value: object) -> str:
     """Normalize lexical separators without inventing domain-specific synonyms."""
-    text = unicodedata.normalize("NFKC", str(value)).lower()
-    text = re.sub(rf"[^a-z0-9{_CJK}]+", " ", text)
-    text = _LATIN_CJK_BOUNDARY.sub(" ", text)
-    return " ".join(text.split())
+    s = value if isinstance(value, str) else str(value)
+    if not s:
+        return ""
+    text = s.lower() if s.isascii() else unicodedata.normalize("NFKC", s).lower()
+    return " ".join(_NORM_TOKEN_RE.findall(text))
 
 
 def _tokens(q: str) -> tuple[str, ...]:
@@ -820,9 +959,16 @@ def _term_count(text: str, term: str) -> int:
 
 
 def _field_length(text: str) -> int:
-    latin = len(re.findall(r"[a-z0-9]+", text))
-    cjk = sum(max(1, len(run) - 1) for run in re.findall(rf"[{_CJK}]+", text))
-    return max(1, latin + cjk)
+    if not text:
+        return 1
+    if len(text) > 2 and text[0] == " " and text[-1] == " " and text[1] != " ":
+        n_tokens = text.count(" ") - 1
+    else:
+        n_tokens = len(text.split())
+    if text.isascii():
+        return max(1, n_tokens)
+    extra = sum(len(run) - 2 for run in _CJK_GE3_RE.findall(text))
+    return max(1, n_tokens + extra)
 
 
 def _camel_parts(word: str) -> tuple[str, ...]:
@@ -831,19 +977,45 @@ def _camel_parts(word: str) -> tuple[str, ...]:
     return parts if len(parts) >= 2 else ()
 
 
+def _camel_from_nfkc(raw: str) -> str:
+    it = _CAMEL_BOUNDARY_RE.finditer(raw)
+    m = next(it, None)
+    if m is None:
+        return ""
+    segs: list[str] = []
+    last_end = -1
+    n = len(raw)
+    alnum = _ALNUM_CHARS
+    while m is not None:
+        pos = m.start()
+        if pos >= last_end:
+            left = pos
+            while left > 0 and raw[left - 1] in alnum:
+                left -= 1
+            right = m.end()
+            while right < n and raw[right] in alnum:
+                right += 1
+            last_end = right
+            parts = _camel_parts(raw[left:right])
+            if parts:
+                segs.append(" ".join(parts))
+        m = next(it, None)
+    if not segs:
+        return ""
+    return " \x00 " + " \x00 ".join(segs) + " \x00 "
+
+
 def _camel_field_text(value: object) -> str:
     """Space-and-NUL-padded CamelCase split segments for one field (empty when none exist).
 
     Kept separate from ``_SearchIndex.fields`` so splitting brand names like ``BigQuery`` or
     ``PayPal`` never pollutes ordinary word postings (``query``, ``pay``) or exact phrases.
     """
-    raw = unicodedata.normalize("NFKC", str(value))
-    if not raw or not _CAMEL_BOUNDARY_RE.search(raw):
+    s = value if isinstance(value, str) else str(value)
+    if not s:
         return ""
-    segs = [" ".join(parts) for w in _CAMEL_WORD_RE.findall(raw) if (parts := _camel_parts(w))]
-    if not segs:
-        return ""
-    return " \x00 " + " \x00 ".join(segs) + " \x00 "
+    raw = s if s.isascii() else unicodedata.normalize("NFKC", s)
+    return _camel_from_nfkc(raw)
 
 
 def _camel_fields(rel: str, fm: dict, body: str) -> tuple[str, ...]:
@@ -911,6 +1083,161 @@ def _pad_field(text: str) -> str:
     return f" {text} " if text else ""
 
 
+_IDX_MAGIC = b"AWIDX001"
+_IDX_HEADER = struct.Struct("<8s16sI")
+_IDX_REC_HEADER = struct.Struct("<16s6I12I")
+_IDX_MAX_ENTRY_BYTES = 32 << 20  # sanity cap per concept entry (fail open on corruption)
+_IDX_ALGO_SIG = hashlib.blake2b(
+    "\0".join(
+        (
+            "v1",
+            _CJK,
+            _NORM_TOKEN_RE.pattern,
+            _CJK_GE3_RE.pattern,
+            _CAMEL_BOUNDARY_RE.pattern,
+            _CAMEL_SPLIT_RE.pattern,
+            ",".join(f"{k}:{v}" for k, v in _SEARCH_WEIGHTS.items()),
+        )
+    ).encode("utf-8"),
+    digest_size=16,
+).digest()
+
+
+def _raw_search_inputs(rel: str, fm: dict, body: str) -> tuple[str, ...]:
+    return (
+        rel.removesuffix(".md"),
+        str(fm.get("title") or ""),
+        " ".join(map(str, fm.get("aliases") or [])),
+        " ".join(map(str, fm.get("tags") or [])),
+        str(fm.get("description") or ""),
+        body,
+    )
+
+
+def _search_entry_key(raws: tuple[str, ...]) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    for rv in raws:
+        b = rv.encode("utf-8", "surrogatepass")
+        h.update(len(b).to_bytes(4, "little"))
+        h.update(b)
+    return h.digest()
+
+
+def _compute_search_entry(raws: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]:
+    """Compute (fields, camel_fields, lengths) in one shared NFKC pass per field."""
+    sfs: list[str] = []
+    cfs: list[str] = []
+    lns: list[int] = []
+    for rv in raws:
+        if not rv:
+            sfs.append("")
+            cfs.append("")
+            lns.append(1)
+            continue
+        is_ascii = rv.isascii()
+        nfkc = rv if is_ascii else unicodedata.normalize("NFKC", rv)
+        toks = _NORM_TOKEN_RE.findall(nfkc.lower())
+        if toks:
+            joined = " ".join(toks)
+            sfs.append(f" {joined} ")
+            if is_ascii:
+                lns.append(len(toks))
+            else:
+                extra = sum(len(run) - 2 for run in _CJK_GE3_RE.findall(joined))
+                lns.append(len(toks) + extra)
+        else:
+            sfs.append("")
+            lns.append(1)
+        cfs.append(_camel_from_nfkc(nfkc))
+    return tuple(sfs), tuple(cfs), tuple(lns)
+
+
+def _search_index_cache_path(root: Path) -> Path | None:
+    cfg = _vectors.settings()
+    if cfg is None:
+        return None
+    bundle_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return cfg.cache_dir / f"{bundle_hash}-search-index-v1.idx"
+
+
+def _load_search_index_cache(
+    path: Path,
+    needed: set[bytes],
+) -> tuple[dict[bytes, tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]], int]:
+    """Stream matching per-concept entries from ``path``; fail open with ({}, -1) on any error."""
+    if not needed:
+        return {}, 0
+    loaded: dict[bytes, tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]] = {}
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(_IDX_HEADER.size)
+            if len(hdr) != _IDX_HEADER.size:
+                return {}, -1
+            magic, sig, count = _IDX_HEADER.unpack(hdr)
+            if magic != _IDX_MAGIC or sig != _IDX_ALGO_SIG:
+                return {}, -1
+            rec_hdr_size = _IDX_REC_HEADER.size
+            rec_unpack = _IDX_REC_HEADER.unpack
+            for _ in range(count):
+                rh = f.read(rec_hdr_size)
+                if len(rh) != rec_hdr_size:
+                    return {}, -1
+                vals = rec_unpack(rh)
+                key = vals[0]
+                lns = vals[1:7]
+                blens = vals[7:19]
+                total_bytes = sum(blens)
+                if total_bytes > _IDX_MAX_ENTRY_BYTES or any(ln < 1 for ln in lns):
+                    return {}, -1
+                if key not in needed:
+                    if total_bytes:
+                        f.seek(total_bytes, os.SEEK_CUR)
+                    continue
+                payload = f.read(total_bytes) if total_bytes else b""
+                if len(payload) != total_bytes:
+                    return {}, -1
+                strs: list[str] = []
+                off = 0
+                for bl in blens:
+                    if bl:
+                        strs.append(payload[off : off + bl].decode("utf-8"))
+                        off += bl
+                    else:
+                        strs.append("")
+                loaded[key] = (tuple(strs[:6]), tuple(strs[6:]), lns)
+    except (OSError, UnicodeDecodeError, struct.error):
+        return {}, -1
+    return loaded, count
+
+
+def _persist_search_index_cache(root: Path, search_index: _SearchIndex) -> None:
+    """Atomically stream ``search_index`` entries to the per-bundle binary cache (best-effort)."""
+    path = _search_index_cache_path(root)
+    if path is None:
+        return
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    pack_rec = _IDX_REC_HEADER.pack
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        keys = search_index._keys
+        if keys is None:
+            keys = [_search_entry_key(_raw_search_inputs(rec[1], rec[2], rec[3])) for rec in search_index.records]
+        with open(tmp, "wb", buffering=65536) as f:
+            f.write(_IDX_HEADER.pack(_IDX_MAGIC, _IDX_ALGO_SIG, len(search_index.records)))
+            for key, sfs, cfs, lns in zip(
+                keys, search_index.fields, search_index.camel_fields, search_index.lengths, strict=True
+            ):
+                bstrs = [s.encode("utf-8") for s in (*sfs, *cfs)]
+                f.write(pack_rec(key, *lns, *(len(b) for b in bstrs)))
+                for b in bstrs:
+                    if b:
+                        f.write(b)
+        os.replace(tmp, path)
+    except OSError:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def _search_fields(rel: str, fm: dict, body: str) -> tuple[str, ...]:
     """A concept's normalized, space-padded searchable text, one entry per field of ``_SEARCH_WEIGHTS``."""
     return (
@@ -921,6 +1248,10 @@ def _search_fields(rel: str, fm: dict, body: str) -> tuple[str, ...]:
         _pad_field(_normalize_search_text(fm.get("description") or "")),
         _pad_field(_normalize_search_text(body)),
     )
+
+
+_DEFAULT_SEARCH_FIELDS = _search_fields
+_DEFAULT_CAMEL_FIELDS = _camel_fields
 
 
 class _SearchIndex:
@@ -941,11 +1272,28 @@ class _SearchIndex:
             if previous is not None and previous._day_cache is not None and previous._day_cache[0] == today
             else None
         )
+        # On a cold start with embedding cache configured, stream matching per-concept normalized
+        # fields from disk (read-only here; warm() persists updates atomically after handover).
+        use_fast_entry = _search_fields is _DEFAULT_SEARCH_FIELDS and _camel_fields is _DEFAULT_CAMEL_FIELDS
+        disk_hits: dict[bytes, tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]] = {}
+        entry_keys: list[bytes] | None = None
+        raws_list: list[tuple[str, ...]] | None = None
+        disk_count = -1
+        if previous is None and self.records and use_fast_entry:
+            idx_path = _search_index_cache_path(snapshot.root)
+            if idx_path is not None:
+                raws_list = [_raw_search_inputs(rec[1], rec[2], rec[3]) for rec in self.records]
+                entry_keys = [_search_entry_key(r) for r in raws_list]
+                if idx_path.is_file():
+                    disk_hits, disk_count = _load_search_index_cache(idx_path, set(entry_keys))
+
         self.fields, self.camel_fields, self.lengths = [], [], []
         metas: list[dict] = []
         ranks: list[int] = []
         mults: list[float] = []
-        for record in self.records:
+        disk_misses = 0
+        changed_from_prev = previous is not None and len(self.records) != len(previous.records)
+        for pos, record in enumerate(self.records):
             i = known.get(id(record))
             if i is not None:
                 self.fields.append(previous.fields[i])
@@ -957,10 +1305,26 @@ class _SearchIndex:
                     mults.append(prev_day[3][i])
                     continue
             else:
-                fields = _search_fields(record[1], record[2], record[3])
+                changed_from_prev = True
+                cached_entry = disk_hits.pop(entry_keys[pos], None) if entry_keys is not None else None
+                if cached_entry is not None:
+                    fields, camel, lengths = cached_entry
+                else:
+                    disk_misses += 1
+                    if use_fast_entry:
+                        raws = (
+                            raws_list[pos]
+                            if raws_list is not None
+                            else _raw_search_inputs(record[1], record[2], record[3])
+                        )
+                        fields, camel, lengths = _compute_search_entry(raws)
+                    else:
+                        fields = _search_fields(record[1], record[2], record[3])
+                        camel = _camel_fields(record[1], record[2], record[3])
+                        lengths = tuple(map(_field_length, fields))
                 self.fields.append(fields)
-                self.camel_fields.append(_camel_fields(record[1], record[2], record[3]))
-                self.lengths.append(tuple(map(_field_length, fields)))
+                self.camel_fields.append(camel)
+                self.lengths.append(lengths)
             meta = concept_metadata(record[2])
             metas.append(meta)
             ranks.append(_knowledge_rank(meta))
@@ -968,10 +1332,25 @@ class _SearchIndex:
         self.averages = tuple(
             sum(lengths[i] for lengths in self.lengths) / len(self.lengths) for i in range(len(_SEARCH_WEIGHTS))
         ) if self.lengths else ()
-        self.characters = Counter(char for fields in self.fields for char in set("".join(fields)))
+        chars: Counter = Counter()
+        upd = chars.update
+        for f in self.fields:
+            s = set(f[0])
+            s.update(f[1], f[2], f[3], f[4], f[5])
+            upd(s)
+        self.characters = chars
         self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
         self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
         self.lock = threading.Lock()
+        self._keys: list[bytes] | None = entry_keys
+        self._needs_persist: bool = (
+            bool(self.records)
+            and (
+                (previous is None and (disk_misses > 0 or disk_count != len(self.records)))
+                or changed_from_prev
+            )
+        )
+        self._persisted: bool = False
 
     def metadata_view(self, today: date | None = None) -> tuple[list[dict], list[int], list[float]]:
         """Precomputed (meta, knowledge_rank, quality_multiplier) per concept for ``today``."""
@@ -1329,7 +1708,7 @@ def warm(root: Path) -> bool:
     index = None
     if vstore is not None:
         index = vstore.ensure(snapshot, _embedding_inputs(snapshot), restart=False)
-    _derived(snapshot, _SearchIndex)
+    search_index = _derived(snapshot, _SearchIndex)
     _derived(snapshot, _LinkGraph)
     _derived(snapshot, _Listing)
     if vstore is not None and index is not None:
@@ -1348,6 +1727,10 @@ def warm(root: Path) -> bool:
     view = replaced = None  # the last references to the previous generation (its snapshot, indexes, matrix)
     if freed:
         _malloc.trim()  # once they are gone: the trims at its scan and matrix ran while reads still held it
+    if vstore is not None and search_index._needs_persist and not search_index._persisted:
+        _persist_search_index_cache(root, search_index)
+        search_index._persisted = True
+        search_index._keys = None
     return False
 
 
@@ -1657,17 +2040,32 @@ _LINK_RE = re.compile(r"\]\(([^)\s]+\.md)(?:#[^)]*)?\)")
 
 def _outbound(root: Path, body: str, rel: str, ids: set[str]) -> list[str]:
     """Concept paths this concept's body links to (relative markdown links only)."""
-    out, cdir = [], (root / rel).parent
+    out: list[str] = []
+    cdir: Path | None = None
+    cdir_posix = posixpath.dirname(rel)
+    root_resolved: Path | None = None
     for m in _LINK_RE.finditer(body):
         target = m.group(1)
         if "://" in target:
             continue
+        if _lexical_link(rel, target):
+            raw = target.lstrip("/")
+            if not raw:
+                continue
+            resolved = posixpath.normpath(raw if target.startswith("/") else posixpath.join(cdir_posix, raw))
+            if resolved in ids and resolved != rel and resolved not in out:
+                out.append(resolved)
+            continue
         try:
+            if cdir is None:
+                cdir = (root / rel).parent
+            if root_resolved is None:
+                root_resolved = root.resolve()
             base = root if target.startswith("/") else cdir
             candidate = base / target.lstrip("/")
             if has_symlink_component(root, candidate):
                 continue
-            resolved = candidate.resolve().relative_to(root.resolve()).as_posix()
+            resolved = candidate.resolve().relative_to(root_resolved).as_posix()
         except ValueError:
             continue
         if resolved in ids and resolved != rel and resolved not in out:

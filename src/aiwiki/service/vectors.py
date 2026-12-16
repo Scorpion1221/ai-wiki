@@ -17,6 +17,8 @@ import json
 import math
 import os
 import re
+import struct
+import sys
 import threading
 import time
 import unicodedata
@@ -25,6 +27,7 @@ import urllib.request
 from array import array
 from collections import Counter, OrderedDict
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -236,18 +239,44 @@ class _Index:
         return self.matrix
 
 
+_BIN_MAGIC = b"AWVEC001"
+_BIN_HEADER = struct.Struct("<8sI")
+_BIN_SHA_BYTES = 32
+_BIN_LOAD_CHUNK_RECS = 4096
+_BIN_NORM_MIN = 0.99
+_BIN_NORM_MAX = 1.01
+
+
+def _encode_bin_record(sha: str, vec: array, dims: int) -> bytes | None:
+    if not isinstance(sha, str) or len(sha) != _BIN_SHA_BYTES * 2 or len(vec) != dims:
+        return None
+    try:
+        digest = bytes.fromhex(sha)
+    except ValueError:
+        return None
+    if sys.byteorder == "little":
+        raw_vec = vec.tobytes()
+    else:
+        raw_vec = np.frombuffer(vec, dtype=np.float32).astype("<f4").tobytes()
+    return digest + raw_vec
+
+
 class Store:
     """The vector side of one bundle path: a disk cache shared by every snapshot, and the index of
     the newest snapshot it was asked about. Thread-safe; one builder at a time, always working on
     the newest index, so a pull during a build never embeds a chunk twice.
 
-    The cache file holds exactly the current index's vectors once a build completes (it is
-    rewritten atomically, so it never grows with history); an unwritable cache directory only
-    means the vectors live in memory until the next restart."""
+    The cache file uses a fixed-width binary format (``.vec``) holding exactly the current index's
+    vectors once a build completes (rewritten atomically, so it never grows with history); legacy
+    ``.jsonl`` caches are migrated transparently on startup without deleting the ``.jsonl`` file so
+    rollbacks remain safe. An unwritable cache directory only means the vectors live in memory until
+    the next restart."""
 
     def __init__(self, config: Settings, bundle: Path):
         self.config = config
-        self.path = config.cache_dir / f"{_sha(str(bundle.resolve()))[:12]}-{config.tag}.jsonl"
+        stem = f"{_sha(str(bundle.resolve()))[:12]}-{config.tag}"
+        self.path = config.cache_dir / f"{stem}.vec"
+        self.legacy_path = config.cache_dir / f"{stem}.jsonl"
         self.lock = threading.Lock()
         self.cache: dict[str, array] = {}
         self.index: _Index | None = None
@@ -263,29 +292,150 @@ class Store:
         self.queries: OrderedDict[str, array] = OrderedDict()
         self._load()
 
-    def _load(self) -> None:
+    def _load_bin(self) -> bool:
+        dims = self.config.dims
+        rec_size = _BIN_SHA_BYTES + dims * 4
+        dt = np.dtype([("sha", f"V{_BIN_SHA_BYTES}"), ("vec", "<f4", (dims,))])
+        chunk_bytes = rec_size * _BIN_LOAD_CHUNK_RECS
         try:
-            raw = self.path.read_bytes()
+            with open(self.path, "rb") as f:
+                hdr = f.read(_BIN_HEADER.size)
+                if len(hdr) != _BIN_HEADER.size:
+                    return False
+                magic, file_dims = _BIN_HEADER.unpack(hdr)
+                if magic != _BIN_MAGIC or file_dims != dims:
+                    return False
+                while True:
+                    buf = f.read(chunk_bytes)
+                    if not buf:
+                        break
+                    n_recs = len(buf) // rec_size
+                    if n_recs == 0:
+                        break  # torn trailing bytes (< 1 full record)
+                    usable = memoryview(buf)[: n_recs * rec_size]
+                    recs = np.frombuffer(usable, dtype=dt, count=n_recs)
+                    vecs = recs["vec"]
+                    finite = np.isfinite(vecs).all(axis=1)
+                    norms = np.linalg.norm(vecs, axis=1)
+                    valid = finite & (norms > _BIN_NORM_MIN) & (norms < _BIN_NORM_MAX)
+                    native_vecs = (
+                        np.ascontiguousarray(vecs, dtype=np.float32) if sys.byteorder != "little" else vecs
+                    )
+                    shas = recs["sha"]
+                    for i in np.flatnonzero(valid):
+                        idx = int(i)
+                        arr = array("f")
+                        arr.frombytes(native_vecs[idx].tobytes())
+                        self.cache[bytes(shas[idx]).hex()] = arr
+                    if len(buf) < chunk_bytes:
+                        break
         except OSError:
-            return
-        complete, _sep, _torn = raw.rpartition(b"\n")  # a torn last line after a crash is dropped
-        for line in complete.decode("utf-8", "replace").splitlines():
-            try:
-                row = json.loads(line)
-                vec = _unit(row["v"])
-                sha = row["s"]
-            except (ValueError, KeyError, TypeError):
-                continue
-            if vec is not None and len(vec) == self.config.dims and isinstance(sha, str):
-                self.cache[sha] = vec
+            return False
+        return True
 
-    def _append(self, rows: list[tuple[str, array]]) -> None:
+    def _load_jsonl(self) -> bool:
+        dims = self.config.dims
+        try:
+            with open(self.legacy_path, "rb") as f:
+                for raw_line in f:
+                    if not raw_line.endswith(b"\n"):
+                        continue  # a torn last line after a crash is dropped
+                    try:
+                        row = json.loads(raw_line)
+                        sha = row["s"]
+                        raw_v = row["v"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if not isinstance(sha, str) or not isinstance(raw_v, list) or len(raw_v) != dims:
+                        continue
+                    try:
+                        arr = np.asarray(raw_v, dtype=np.float64)
+                    except (TypeError, ValueError):
+                        continue
+                    if arr.ndim != 1 or arr.shape[0] != dims or not np.isfinite(arr).all():
+                        continue
+                    norm = float(np.linalg.norm(arr))
+                    if not norm or not math.isfinite(norm):
+                        continue
+                    unit = array("f")
+                    unit.frombytes((arr / norm).astype(np.float32).tobytes())
+                    self.cache[sha] = unit
+        except OSError:
+            return False
+        return True
+
+    def _write_bin_atomic(self, items: dict[str, array]) -> None:
+        dims = self.config.dims
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write("".join(json.dumps({"s": sha, "v": [round(x, 6) for x in vec]}) + "\n"
-                                for sha, vec in rows))
+            with open(tmp, "wb") as f:
+                f.write(_BIN_HEADER.pack(_BIN_MAGIC, dims))
+                for sha, vec in items.items():
+                    rec = _encode_bin_record(sha, vec, dims)
+                    if rec is not None:
+                        f.write(rec)
+            os.replace(tmp, self.path)
             self.disk_error = None
+        except OSError as exc:
+            self.disk_error = _why(exc)
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+    def _load(self) -> None:
+        vec_stat = None
+        legacy_stat = None
+        with suppress(OSError):
+            vec_stat = self.path.stat()
+        with suppress(OSError):
+            legacy_stat = self.legacy_path.stat()
+
+        vec_ok = self._load_bin() if vec_stat is not None else False
+        need_legacy = legacy_stat is not None and (
+            not vec_ok or vec_stat is None or legacy_stat.st_mtime_ns > vec_stat.st_mtime_ns
+        )
+        if need_legacy:
+            self._load_jsonl()
+            if self.cache:
+                self._write_bin_atomic(self.cache)
+
+    def _append(self, rows: list[tuple[str, array]]) -> None:
+        if not rows:
+            return
+        dims = self.config.dims
+        rec_size = _BIN_SHA_BYTES + dims * 4
+        payload = bytearray()
+        for sha, vec in rows:
+            rec = _encode_bin_record(sha, vec, dims)
+            if rec is not None:
+                payload.extend(rec)
+        if not payload:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            need_init = True
+            if self.path.is_file():
+                with open(self.path, "r+b") as f:
+                    hdr = f.read(_BIN_HEADER.size)
+                    if len(hdr) == _BIN_HEADER.size:
+                        magic, file_dims = _BIN_HEADER.unpack(hdr)
+                        if magic == _BIN_MAGIC and file_dims == dims:
+                            f.seek(0, os.SEEK_END)
+                            size = f.tell()
+                            rem = (size - _BIN_HEADER.size) % rec_size
+                            if rem:
+                                f.truncate(size - rem)
+                                f.seek(0, os.SEEK_END)
+                            f.write(payload)
+                            need_init = False
+            if need_init:
+                with self.lock:
+                    snapshot_cache = dict(self.cache)
+                for sha, vec in rows:
+                    snapshot_cache[sha] = vec
+                self._write_bin_atomic(snapshot_cache)
+            else:
+                self.disk_error = None
         except OSError as exc:
             self.disk_error = _why(exc)
 
@@ -296,15 +446,7 @@ class Store:
                 return
             keep = {sha: self.cache[sha] for sha in index.shas if sha in self.cache}
             self.cache = keep
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                for sha, vec in keep.items():
-                    f.write(json.dumps({"s": sha, "v": [round(x, 6) for x in vec]}) + "\n")
-            os.replace(tmp, self.path)
-            self.disk_error = None
-        except OSError as exc:
-            self.disk_error = _why(exc)
+        self._write_bin_atomic(keep)
 
     def ensure(self, key: object, concepts, restart: bool = True) -> _Index:
         """The index for snapshot ``key`` (its (path, title, description, body) concepts), starting
@@ -377,16 +519,15 @@ class Store:
                     time.sleep(min(60, 2 ** failures))
                     continue
                 failures = 0
-                rows = []
+                rows = [(index.shas[i], vec) for i, vec in zip(part, vectors, strict=True)]
+                self._append(rows)
                 with self.lock:
                     for i, vec in zip(part, vectors, strict=True):
                         sha = index.shas[i]
                         self.cache[sha] = vec
-                        rows.append((sha, vec))
                         if i in index.pending:
                             index.vectors[i] = vec  # before leaving pending: rank reads vectors once pending is empty
                             del index.pending[i]
-                self._append(rows)
                 index.error = None
         finally:
             with self.lock:
