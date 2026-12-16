@@ -101,6 +101,7 @@ def embedder(tmp_path, monkeypatch):
     V._stores.clear()
     yield e
     e.server.shutdown()
+    e.server.server_close()
     V._stores.clear()
 
 
@@ -242,6 +243,7 @@ def test_a_search_never_waits_for_chunk_embedding(tmp_path, embedder) -> None:
     assert time.monotonic() - started < 0.5
     assert retrieval["mode"] == "lexical" and "being built" in retrieval["reason"]
     assert [r["path"] for r in rows] == [r["path"] for r in B._lexical_search_page(root, "needle", 10)[0]]
+    _builder_idle(root)  # let the slow 1s background build finish before fixture teardown closes the server
 
 
 def test_chunk_vectors_are_cached_on_disk_and_only_changes_are_embedded(tmp_path, embedder) -> None:
@@ -268,9 +270,9 @@ def test_a_torn_cache_line_is_embedded_again(tmp_path, embedder) -> None:
     root = _bundle(tmp_path / "kb")
     _ready(root)
     _builder_idle(root)  # the compaction that ends the build rewrites the file: tear it afterwards
-    cache = next((tmp_path / "embed-cache").glob("*.jsonl"))
-    lines = cache.read_text(encoding="utf-8").splitlines()
-    cache.write_text("\n".join(lines[:-1] + [lines[-1][:20]]) + "\n", encoding="utf-8")
+    cache = next((tmp_path / "embed-cache").glob("*.vec"))
+    raw = cache.read_bytes()
+    cache.write_bytes(raw[:-10])  # truncate the final fixed-width vector record mid-write
 
     V._stores.clear()
     embedder.requests.clear()
@@ -463,8 +465,10 @@ def test_the_cache_keeps_only_current_chunks(tmp_path, embedder) -> None:
         _ready(root)
     _builder_idle(root)  # compaction runs when the builder finishes
 
-    cache = next((tmp_path / "embed-cache").glob("*.jsonl"))
-    assert len(cache.read_text(encoding="utf-8").splitlines()) == 3
+    cache = next((tmp_path / "embed-cache").glob("*.vec"))
+    rec_size = V._BIN_SHA_BYTES + DIMS * 4
+    payload_bytes = len(cache.read_bytes()) - V._BIN_HEADER.size
+    assert payload_bytes == 3 * rec_size
 
 
 def test_total_counts_every_lexical_match_whatever_the_embedder_does(tmp_path, embedder) -> None:
@@ -643,6 +647,7 @@ def test_the_warmer_leaves_a_builder_that_gave_up_to_the_next_search(tmp_path, e
         while len(embedder.requests) == asked:              # a search restarts the build
             assert time.monotonic() < end
             time.sleep(0.01)
+        _builder_idle(root)                                  # let the restarted builder give up while sleep is mocked
 
 
 def test_rank_matches_a_reference_scan_and_builds_the_matrix_once(tmp_path, embedder) -> None:
