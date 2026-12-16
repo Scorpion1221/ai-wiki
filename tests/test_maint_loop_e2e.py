@@ -1298,17 +1298,26 @@ def test_stale_attention_skip_guards_reject_boilerplate_short_and_duplicate_note
     unv_id = r_unv.json()["items"][0]["id"]
     repo_id = enqueue(loop, "repo:normal#1", "Minor formatting tweak only.\n")
 
-    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-STALE", "--only", "inbox", "--state-dir", st,
-                        "--config", loop["config"])
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-STALE", "--max-items", "12", "--only", "inbox",
+                        "--state-dir", st, "--config", loop["config"])
     assert code == 0
 
-    # 1. Claim stale item #1; empty, short, boilerplate, path-templated, and reason-swap skips fail with exit 2.
+    # 1. Claim stale item #1; empty, short, boilerplate, path-templated, punctuation-bypass,
+    # repeated-word, and reason-swap skips fail with exit 2.
     code, c1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
     assert code == 0 and c1["item"] == s1, c1
     for bad_args in (
         ["--reason", "insufficient_evidence"],
         ["--reason", "insufficient_evidence", "--note", "short stale note under 40 chars"],
         ["--reason", "insufficient_evidence", "--note", "stale_after reached; no newer evidence in hand"],
+        ["--reason", "insufficient_evidence", "--note",
+         "stale_after:reached; no.newer evidence in hand for this attention item"],
+        ["--reason", "insufficient_evidence", "--note",
+         "stale_after reached; filler filler filler no newer evidence in hand"],
+        ["--reason", "insufficient_evidence", "--note",
+         "stale_after reached on 2026-12-14; no newer evidence in hand for this item"],
+        ["--reason", "insufficient_evidence", "--note",
+         "概念已过期超过有效期无新证据没有新证据暂无更新不批量续期未发现更新外部记录保留原状"],
         ["--reason", "insufficient_evidence", "--note",
          "Stale by declared/default date; no Git file or issue newer than the page's generation on this topic "
          "was collected in this run to re-check experiments/sa-v3-readout-plan-waio-5289-2026-11-29.md; "
@@ -1320,9 +1329,27 @@ def test_stale_attention_skip_guards_reject_boilerplate_short_and_duplicate_note
         assert "shell loop" in err["error"].lower() or "for/while" in err["error"].lower(), err
         assert item(loop, s1)["status"] == "in_progress"
 
-    # Concept-specific >=40-char note succeeds on stale item #1.
+    # Failed POST /resolve on a stale item must NOT persist stale_skip_templates or pop stale_items.
+    real_call = maint._call
     note1 = ("Checked WAIO-5289 (in_review, last comment 2026-11-29 already cited); "
              "no newer Saudi SA v3 localized pricing readout exists in bundle or issues.")
+
+    def _boom_once(method, route, **kwargs):
+        if method == "POST" and route.endswith("/resolve"):
+            raise maint.MaintError("simulated 500", maint.FAILED, status=500)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", _boom_once)
+    code, fail_res = wiki_json(capsys, "maint", "skip", s1, "--reason", "insufficient_evidence", "--note", note1,
+                               "--state-dir", st)
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert code == maint.FAILED, fail_res
+    run_file = maint.run_dir(Path(st), "R-STALE") / "run.json"
+    after_fail = json.loads(run_file.read_text(encoding="utf-8"))
+    assert s1 in (after_fail.get("stale_items") or {})
+    assert not (after_fail.get("stale_skip_templates") or {})
+
+    # Concept-specific >=40-char note succeeds on stale item #1 once the writer answers 200.
     code, ok1 = wiki_json(capsys, "maint", "skip", s1, "--reason", "insufficient_evidence", "--note", note1,
                           "--state-dir", st)
     assert code == 0 and ok1["status"] == "skipped", ok1
@@ -1386,6 +1413,67 @@ def test_stale_attention_skip_guards_reject_boilerplate_short_and_duplicate_note
     code, ok5 = wiki_json(capsys, "maint", "skip", repo_id, "--reason", "no_durable_knowledge", "--state-dir", st)
     assert code == 0 and ok5["status"] == "skipped", ok5
 
+    # 5. Valid unpunctuated CJK note, valid cited-source path note, duplicate_of:<active> exemption, and
+    # oversized+also:stale negative control all succeed cleanly.
+    s_cjk = _enqueue_stale_attention(loop, "risks/member-renewal-grace-period-2026-11.md", priority=95)
+    s_src = _enqueue_stale_attention(loop, "experiments/sa-v3-readout-plan-waio-5289-2026-11-29.md",
+                                     stale_on="2026-12-15", priority=94)
+    s_dup = _enqueue_stale_attention(loop, "risks/dup-stale-candidate-2026-11.md", priority=93)
+    ov_notice = (
+        "# Attention: metrics/web-landing-new-visitor-distribution-2026-09.md\n\n"
+        "- concept: `metrics/web-landing-new-visitor-distribution-2026-09.md`\n"
+        "- content hash: `ch1:" + "c" * 64 + "`\n"
+        "- reason: oversized\n"
+        "- body: 25000 characters\n"
+        "- cap: 20000 characters\n"
+        "- also due: stale\n"
+        "- stale on: 2026-12-14\n"
+        "- basis: declared\n"
+    ).encode()
+    r_ov = loop["gate"].client.post("/maint/items", params={"bundle": "kb-a"}, headers=loop["gate"].headers(), json={
+        "items": [{
+            "origin": {"kind": "attention", "path": "metrics/web-landing-new-visitor-distribution-2026-09.md",
+                       "reason": "oversized", "base": "ch1:" + "c" * 64,
+                       "also": {"reason": "stale", "stale_on": "2026-12-14", "basis": "declared"}},
+            "topic_key": "attention:metrics/web-landing-new-visitor-distribution-2026-09.md#ov",
+            "priority": 92,
+            "brief": "Split: body 25000 chars, cap 20000; notice.md also quotes a stale notice.",
+            "files": [{"name": "notice.md", "content_b64": base64.b64encode(ov_notice).decode(),
+                       "origin": {"kind": "attention",
+                                  "path": "metrics/web-landing-new-visitor-distribution-2026-09.md",
+                                  "reason": "oversized"}}],
+        }],
+    })
+    assert r_ov.status_code == 200, r_ov.text
+    ov_id = r_ov.json()["items"][0]["id"]
+
+    code, ccjk = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and ccjk["item"] == s_cjk, ccjk
+    cjk_note = "已核对原文引用来源确认关于会员自动续费宽限期及退款拦截逻辑边界描述完整准确且未发现更新外部记录。"
+    code, ok_cjk = wiki_json(capsys, "maint", "skip", s_cjk, "--reason", "insufficient_evidence", "--note", cjk_note,
+                             "--state-dir", st)
+    assert code == 0 and ok_cjk["status"] == "skipped", ok_cjk
+
+    code, csrc = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and csrc["item"] == s_src, csrc
+    src_note = ("Checked sources/waio-5289-sa-v3-pricing-readout-2026-11-29.md.source; "
+                "no newer evidence in git or issues.")
+    code, ok_src = wiki_json(capsys, "maint", "skip", s_src, "--reason", "insufficient_evidence", "--note", src_note,
+                             "--state-dir", st)
+    assert code == 0 and ok_src["status"] == "skipped", ok_src
+
+    code, cdup = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and cdup["item"] == s_dup, cdup
+    code, ok_dup = wiki_json(capsys, "maint", "skip", s_dup,
+                             "--reason", "duplicate_of:experiments/ai-study-deferred-login-ab.md", "--state-dir", st)
+    assert code == 0 and ok_dup["status"] == "duplicate", ok_dup
+
+    code, cov = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and cov["item"] == ov_id, cov
+    assert ov_id not in (json.loads(run_file.read_text(encoding="utf-8")).get("stale_items") or {})
+    code, ok_ov = wiki_json(capsys, "maint", "skip", ov_id, "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 0 and ok_ov["status"] == "skipped", ok_ov
+
 
 def test_batch_hints_on_maint_next_validate_and_propose_with_budget_and_limits(loop, capsys) -> None:
     """2026-12-16: batching collapsed to 1.00-1.28 across 11 runs (especially after context compaction)
@@ -1424,10 +1512,21 @@ def test_batch_hints_on_maint_next_validate_and_propose_with_budget_and_limits(l
     code, v1_toon = wiki(capsys, "validate", "--dir", ws, "--item", n1["item"])
     assert code == 0 and "batch_hint:" in v1_toon and "maint next --batch" in v1_toon, v1_toon
 
-    # Proposing 1 item while ready=3 succeeds AND emits a single-item batch_hint reminder.
-    code, p1 = wiki_json(capsys, "propose", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    # validate rejection (e.g. broken YAML) and propose --dry-run must NOT emit batch_hint.
+    saved_probe = (Path(ws) / PROBE).read_text(encoding="utf-8")
+    (Path(ws) / PROBE).write_text("---\ntitle: [unclosed\n---\nbody\n", encoding="utf-8")
+    code, v_bad = wiki_json(capsys, "validate", "--dir", ws, "--item", n1["item"])
+    (Path(ws) / PROBE).write_text(saved_probe, encoding="utf-8")
+    assert code == 6 and "batch_hint" not in v_bad, v_bad
+
+    code, p_dry = wiki_json(capsys, "propose", "--dry-run", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    assert code == 0 and "batch_hint" not in p_dry, p_dry
+
+    # Proposing 1 item while ready=3 succeeds AND emits a single-item batch_hint reminder
+    # (even when --state-dir is omitted on propose, it infers the custom state_dir from ws).
+    code, p1 = wiki_json(capsys, "propose", "--dir", ws, "--item", n1["item"])
     assert code == 0 and p1["status"] == "done", p1
-    assert "batch_hint" in p1 and "maint next --batch" in p1["batch_hint"], p1
+    assert "batch_hint" in p1 and "maint next --batch" in p1["batch_hint"] and str(st) in p1["batch_hint"], p1
 
     # 2. Claim r2 then r3 with --batch: proposing a 2-item batch must NOT emit a single-item nag.
     code, n2 = wiki_json(capsys, "maint", "next", "--state-dir", st)
@@ -1493,21 +1592,52 @@ def test_batch_hints_on_maint_next_validate_and_propose_with_budget_and_limits(l
 
 
 def test_batch_hint_respects_size_deprecation_budget_and_stale_cleanup_edges(loop, capsys) -> None:
-    st = loop["st"]
-    ws_dir = Path(st) / "runs" / "custom-ws-run" / "ws"
+    st = Path(loop["st"])
+    ws_dir = st / "runs" / "custom-ws-run" / "ws"
     ws_dir.mkdir(parents=True, exist_ok=True)
     run_file = ws_dir.parent / "run.json"
     future = "2099-01-01T00:00:00Z"
     base_state = {
         "run": "R-EDGE", "bundle": "kb-a", "workspace": str(ws_dir.resolve()),
-        "taken": ["it_111111111111"], "max_items": 5, "deadline": future, "last_ready": 12,
+        "taken": ["it_111111111111"], "max_items": 10, "deadline": future, "last_ready": 12,
     }
     run_file.write_text(json.dumps(base_state), encoding="utf-8")
+    # Ended/inactive run (no current-<bundle>.json pointer) must NOT emit batch_hint!
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_111111111111"], phase="validate") is None
+    # Superseded run (pointer names a different active run) must NOT emit batch_hint!
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-NEWER", "bundle": "kb-a"})
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_111111111111"], phase="validate") is None
 
-    # Eligible 1-item validate -> emits hint.
+    # Active run pointer matches R-EDGE -> eligible 1-item validate emits hint with custom --state-dir.
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-EDGE", "bundle": "kb-a"})
     h_ok = maint.batch_hint(ws_dir, "kb-a", items=["it_111111111111"], phase="validate",
                             changed_files=2, deprecations=1)
-    assert h_ok and "maint next --batch" in h_ok and "ready=12" in h_ok
+    assert h_ok and "maint next --batch" in h_ok and "ready=12" in h_ok and str(st) in h_ok
+    # Even when propose passes the default state_dir (non-None), ws under custom st still infers st.
+    h_prop = maint.batch_hint(ws_dir, "kb-a", items=["it_111111111111"], phase="propose",
+                              state_dir=maint.cli._STATE_DIR.expanduser().resolve())
+    assert h_prop and str(st) in h_prop, h_prop
+
+    # Open batch sizes 3..5 in next phase suggest propose-or-claim; size 6 suppresses both hint & commands --batch.
+    h_mid = maint._batch_hint_text(base_state, st, open_count=4, ready=12, phase="next")
+    assert h_mid and "propose now or run" in h_mid and str(st) in h_mid, h_mid
+    assert maint._batch_hint_text(base_state, st, open_count=6, ready=12, phase="next") is None
+    cmds_5 = maint._commands(base_state, st, "it_1", open_items=[f"it_{i}" for i in range(5)], ready=12)
+    cmds_6 = maint._commands(base_state, st, "it_1", open_items=[f"it_{i}" for i in range(6)], ready=12)
+    assert any("maint next --batch" in c for c in cmds_5)
+    assert not any("maint next --batch" in c for c in cmds_6)
+
+    # Custom external --workspace (outside <state_dir>/runs/<slug>/ws) resolves via _current() fallback.
+    ext_ws = loop["tmp"] / "external-ws"
+    ext_ws.mkdir(parents=True, exist_ok=True)
+    ext_state = {**base_state, "run": "R-EXT", "workspace": str(ext_ws.resolve())}
+    maint._write(maint.run_dir(st, "R-EXT") / "run.json", ext_state)
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-EXT", "bundle": "kb-a"})
+    h_ext = maint.batch_hint(ext_ws, "kb-a", items=["it_111111111111"], phase="validate", state_dir=st)
+    assert h_ext and "ready=12" in h_ext and str(st) in h_ext, h_ext
+
+    # Restore R-EDGE active pointer for remaining cap/budget checks.
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-EDGE", "bundle": "kb-a"})
     # At >=3 items, >=16 changed files, or >=3 deprecations -> suppressed.
     assert maint.batch_hint(ws_dir, "kb-a", items=["a", "b", "c"], phase="validate", changed_files=3) is None
     assert maint.batch_hint(ws_dir, "kb-a", items=["a"], phase="validate", changed_files=16) is None
@@ -1518,26 +1648,34 @@ def test_batch_hint_respects_size_deprecation_budget_and_stale_cleanup_edges(loo
     # Mismatched bundle -> suppressed.
     assert maint.batch_hint(ws_dir, "other-bundle", items=["a"], phase="validate") is None
     # Budget exhausted (taken == max_items) -> suppressed.
-    run_file.write_text(json.dumps({**base_state, "taken": [f"it_{i}" for i in range(5)]}), encoding="utf-8")
+    run_file.write_text(json.dumps({**base_state, "taken": [f"it_{i}" for i in range(10)]}), encoding="utf-8")
     assert maint.batch_hint(ws_dir, "kb-a", items=["a"], phase="validate") is None
     # Deadline passed -> suppressed.
     run_file.write_text(json.dumps({**base_state, "deadline": "2020-01-01T00:00:00Z"}), encoding="utf-8")
     assert maint.batch_hint(ws_dir, "kb-a", items=["a"], phase="validate") is None
-    # Traversal item_id never reads outside .ai-wiki/items/ even when items/ and a matching notice.md exist.
-    (ws_dir / ".ai-wiki" / "items").mkdir(parents=True, exist_ok=True)
-    escaped = ws_dir / ".ai-wiki" / "outside" / "notice.md"
-    escaped.parent.mkdir(parents=True, exist_ok=True)
-    escaped.write_text("- reason: stale\n- concept: `risks/escape.md`\n", encoding="utf-8")
-    assert maint._stale_item_path({"workspace": str(ws_dir)}, "../outside") is None
+
+    # Path traversal, absolute '/', '//', NUL byte, and symlinked item_dir are all safely blocked.
+    items_root = ws_dir / ".ai-wiki" / "items"
+    items_root.mkdir(parents=True, exist_ok=True)
+    escaped_dir = ws_dir / ".ai-wiki" / "outside"
+    escaped_dir.mkdir(parents=True, exist_ok=True)
+    (escaped_dir / "notice.md").write_text("- reason: stale\n- concept: `risks/escape.md`\n", encoding="utf-8")
+    sym_dir = items_root / "it_symlink_escape"
+    sym_dir.symlink_to(escaped_dir)
+    for bad_id in ("../outside", "/", "//", "it_bad\x00id", "it_symlink_escape"):
+        assert maint._stale_item_path({"workspace": str(ws_dir)}, bad_id) is None, bad_id
+    sym_dir.unlink()
+
     # maint.record() prunes closed items from stale_items on commit.
+    maint._pointer(st, "kb-a").unlink(missing_ok=True)
     code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-PRUNE", "--only", "inbox",
                         "--state-dir", st, "--config", loop["config"])
     assert code == 0
-    rf = maint.run_dir(Path(st), "R-PRUNE") / "run.json"
+    rf = maint.run_dir(st, "R-PRUNE") / "run.json"
     s = json.loads(rf.read_text(encoding="utf-8"))
     s["stale_items"] = {"it_aaaaaaaaaaaa": "risks/foo.md", "it_bbbbbbbbbbbb": "risks/bar.md"}
     rf.write_text(json.dumps(s), encoding="utf-8")
-    maint.record(Path(st), {"run": "R-PRUNE", "work_items": ["it_aaaaaaaaaaaa"], "files": []},
+    maint.record(st, {"run": "R-PRUNE", "work_items": ["it_aaaaaaaaaaaa"], "files": []},
                  0, {"status": "done", "id": "j-prune", "closed_items": ["it_aaaaaaaaaaaa"]})
     after = json.loads(rf.read_text(encoding="utf-8"))
     assert after["stale_items"] == {"it_bbbbbbbbbbbb": "risks/bar.md"}

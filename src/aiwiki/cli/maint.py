@@ -83,7 +83,13 @@ _SOURCE_REF = re.compile(r"source:(?P<path>sources/[^\s]+)")
 _STALE_NOTICE_REASON = re.compile(r"(?m)^-\s*reason:\s*stale\s*$")
 _STALE_NOTICE_CONCEPT = re.compile(r"(?m)^-\s*concept:\s*`([^`]+)`\s*$")
 _ITEM_ID_RE = re.compile(r"\bit_[0-9a-f]{12}\b", re.IGNORECASE)
-_SPECIFIC_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_./:-]*|[\u4e00-\u9fff]{2,}")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{2}-\d{2}\b")
+_LATIN_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CJK_BOILERPLATE_RE = re.compile(
+    r"已过期|到达过期日?|超过有效期|无新证据|没有新证据|暂无新证据|无更新证据|未发现更新|未找到更新|"
+    r"暂无更新|不批量续期|批量续期|跳过|外部记录|外部证据|引用来源|原文|已核对|概念|页面|本轮|保持原状|保留原状"
+)
 # Generic phrases observed in shell-loop stale blind skips (2026-12-01..16 backtest: 98/98 caught, 0/231 FP).
 _STALE_BOILERPLATE_WORDS = frozenset({
     "stale", "stale_after", "reached", "declared", "default", "date", "expired", "lapsed",
@@ -100,6 +106,7 @@ _STALE_BOILERPLATE_WORDS = frozenset({
     "since", "past", "due", "review", "skip", "skipped", "skipping", "insufficient", "insufficient_evidence",
     "path", "still", "more", "other", "cannot", "can", "could", "would", "nothing", "else", "here",
     "been", "being", "any", "all", "into", "about", "after", "before", "when", "where", "which",
+    "source", "sources", "md", "never",
 })
 
 
@@ -393,15 +400,26 @@ def _stale_item_path(state: dict, item_id: str) -> str | None:
     if isinstance(stale_map, dict) and item_id in stale_map:
         cached = stale_map[item_id]
         return cached if isinstance(cached, str) else ""
-    parts = PurePosixPath(item_id).parts if item_id else ()
-    if len(parts) != 1 or parts[0] in ("", ".", ".."):
+    if not isinstance(item_id, str) or not item_id or "/" in item_id or "\\" in item_id or "\0" in item_id:
         return None
-    notice = Path(state["workspace"]) / workspace.META / "items" / item_id / "notice.md"
-    if not notice.is_file() or notice.is_symlink():
+    if item_id in (".", ".."):
         return None
     try:
-        text = notice.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        items_dir = Path(state["workspace"]) / workspace.META / "items"
+        if items_dir.is_symlink():
+            return None
+        items_root = items_dir.resolve()
+        item_dir = items_dir / item_id
+        if item_dir.is_symlink():
+            return None
+        notice = item_dir / "notice.md"
+        if notice.is_symlink() or not notice.is_file():
+            return None
+        resolved_notice = notice.resolve()
+        if not resolved_notice.is_relative_to(items_root):
+            return None
+        text = resolved_notice.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
         return None
     if not _STALE_NOTICE_REASON.search(text):
         return None
@@ -427,17 +445,49 @@ def _stale_note_template(note: str, concept_path: str) -> str:
 
 
 def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
-    """Extract concept-specific non-boilerplate tokens remaining after stripping path and item id."""
+    """Extract unique concept-specific non-boilerplate tokens remaining after stripping path and item id."""
     stripped = _strip_stale_identity(note, concept_path)
+    seen: set[str] = set()
     specific: list[str] = []
-    for raw in _SPECIFIC_TOKEN_RE.findall(stripped):
-        tok = raw.strip(".:/-_")
-        if len(tok) < 2 or tok in _STALE_BOILERPLATE_WORDS:
+
+    def add(tok: str) -> None:
+        if tok not in seen:
+            seen.add(tok)
+            specific.append(tok)
+
+    # Preserve ISO/short dates as single atomic tokens so a bare date alone never counts as >=2 tokens.
+    dates: list[str] = []
+
+    def _stash_date(match: re.Match) -> str:
+        dates.append(match.group(0))
+        return " "
+
+    without_dates = _ISO_DATE_RE.sub(_stash_date, stripped)
+    for dt in dates:
+        add(dt)
+    # Split Latin text on whitespace and punctuation (including :, ., /, _) so 'stale_after:reached' or
+    # 'no.newer' cannot evade boilerplate filtering, while long hyphenated source slugs contribute parts.
+    for raw in _LATIN_TOKEN_RE.findall(re.sub(r"[_.:/\\]+", " ", without_dates)):
+        if len(raw) < 2 or raw in _STALE_BOILERPLATE_WORDS:
             continue
-        parts = [part for part in re.split(r"[-_/]", tok) if part]
+        parts = [part for part in raw.split("-") if part]
         if parts and all(part in _STALE_BOILERPLATE_WORDS for part in parts):
             continue
-        specific.append(tok)
+        if len(parts) >= 3:
+            for part in parts:
+                if len(part) >= 2 and part not in _STALE_BOILERPLATE_WORDS:
+                    add(part)
+        else:
+            add(raw)
+    # Handle CJK clauses: strip generic CJK boilerplate phrases and chunk remaining text into 4-char units
+    # so legitimate unpunctuated Chinese explanations are not collapsed into a single token.
+    for run in _CJK_RUN_RE.findall(without_dates):
+        cleaned = _CJK_BOILERPLATE_RE.sub(" ", run)
+        for seg in _CJK_RUN_RE.findall(cleaned):
+            for idx in range(0, len(seg), 4):
+                chunk = seg[idx:idx + 4]
+                if len(chunk) >= 2:
+                    add(chunk)
     return specific
 
 
@@ -484,22 +534,26 @@ def _has_budget(state: dict) -> bool:
             and _iso(_now()) < state.get("deadline", ""))
 
 
+def _state_dir_tail(state_dir: Path) -> str:
+    default_dir = cli._STATE_DIR.expanduser().resolve()
+    return "" if state_dir.expanduser().resolve() == default_dir else f" --state-dir {state_dir}"
+
+
 def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str) -> str | None:
     """Concise, context-compaction-resistant batching cue emitted by maint next, validate, and propose."""
     if ready <= 0 or not _has_budget(state):
         return None
     bundle = state.get("bundle")
     bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
-    tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
+    tail = _state_dir_tail(state_dir)
     cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
     if phase == "next":
-        short_cmd = f"ai-wiki {bundle_flag}maint next --batch --json"
         if open_count < BATCH_TARGET_MIN:
             return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}, ~65s/commit): "
-                    f"after editing run `{short_cmd}` before proposing; share one batch evidence id.")
+                    f"after editing run `{cmd}` before proposing; share one batch evidence id.")
         if open_count < BATCH_TARGET_MAX:
             return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}): "
-                    f"propose now or run `{short_cmd}` with the same batch evidence id.")
+                    f"propose now or run `{cmd}` with the same batch evidence id.")
         return None
     if phase == "validate":
         if open_count < BATCH_TARGET_MIN:
@@ -516,17 +570,21 @@ def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: in
 
 
 def _run_for_workspace(root: Path, bundle: str | None, state_dir: Path | None) -> tuple[dict, Path] | None:
-    """Locate the active run record and state_dir for ``root`` without network calls."""
+    """Locate the currently active run record and state_dir for ``root`` without network calls."""
     resolved_root = root.resolve()
     direct = _read(resolved_root.parent / "run.json")
     if isinstance(direct, dict):
-        ws = direct.get("workspace")
-        if (isinstance(ws, str) and Path(ws).resolve() == resolved_root
-                and (not bundle or direct.get("bundle") == bundle)):
+        ws, run_id, run_bundle = direct.get("workspace"), direct.get("run"), direct.get("bundle")
+        if (isinstance(ws, str) and isinstance(run_id, str) and run_id
+                and isinstance(run_bundle, str) and run_bundle
+                and Path(ws).resolve() == resolved_root
+                and (not bundle or run_bundle == bundle)):
             inferred = (resolved_root.parent.parent.parent
-                        if state_dir is None and resolved_root.parent.parent.name == "runs"
+                        if resolved_root.parent.parent.name == "runs"
                         else (state_dir or cli._STATE_DIR.expanduser()))
-            return direct, inferred
+            cur = _read(_pointer(inferred, run_bundle))
+            if isinstance(cur, dict) and cur.get("run") == run_id:
+                return direct, inferred
     eff_state_dir = state_dir or cli._STATE_DIR.expanduser()
     try:
         current = _current(eff_state_dir, bundle)
@@ -941,7 +999,7 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
 
 def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[str] | None = None,
               ready: int | None = None) -> list[str]:
-    tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
+    tail = _state_dir_tail(state_dir)
     ws = state["workspace"]
     items = open_items if open_items else [item_id]
     flags = " ".join(f"--item {i}" for i in items)
