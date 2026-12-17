@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.72 -->
+<!-- ai-wiki:version 0.3.73 -->
 
 # AI Wiki Curating Maintainer
 
@@ -145,7 +145,7 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
     The narrowing above still applies to the claims that edit targeted, under its guards; never
     re-make the change the gate refused (its new words, link or growth, or the caveat it removed).
     D_NO_EVIDENCE: the concept cites no frozen source; add one, or skip.
-  - `stale` (basis `declared`, or `default`: 180 days for `Decision`/`Contract`, 90 days otherwise):
+  - `stale` (basis `declared`, or `default`: 180 days for `Decision`/`Contract`/`Data Source`/`Hub`, 90 days otherwise):
     inspect each concept individually (never shell-loop `maint next` + `maint skip` or reuse a template `--note`): open the concept, check `$WS` for superseding/retired concepts, and check the claims against evidence newer than generation (a Git file or issue, not a cited copy); when no newer external evidence exists, still check cited frozen sources for omitted boundaries or unsupported claims and fix them via re-frozen evidence (keeping `stale_after` as it was), skipping `insufficient_evidence` only when cited sources reveal no gap — with a unique, concept-specific `--note` (>=40 chars) naming the source, issue, date, or claim checked (enforced by CLI exit `2`).
   - `oversized`: split the page as its brief says. `body_too_long`: a body past 20000 characters
     never grows; put a new reading in a dated concept of its own that links the page.
@@ -165,8 +165,8 @@ states it (a member's for a decision), never as a bare fact and never in a title
 Leave out what a comment only points to (a query, attachment or link). Never use this automation's
 own issues or reports as sources. A digest keeps the source's window, population, exclusions and
 preliminary or not-a-conclusion limits. Refresh a fact past its stale date (declared, or default:
-180 days for `Decision`/`Contract`, 90 days otherwise) only with new evidence; never bulk-renew.
-Set `stale_after` by the curator's Signals date rule: recompute an expired `stale_after` from the newest cited evidence date when updating with new external evidence, whereas a copy of a bundle source never extends it (`stale_after_needs_new_evidence`). On a genuine conflict keep both claims, mark both concepts
+180 days for `Decision`/`Contract`/`Data Source`/`Hub`, 90 days otherwise) only with new evidence; never bulk-renew.
+Set `stale_after` by the curator's Signals date rule (for evergreen `Decision`/`Contract`/`Data Source`/`Hub`, omit `stale_after` or use evidence date + 180 days when high-risk — never habitual 30/90-day dates): recompute an expired `stale_after` from the newest cited evidence date when updating with new external evidence, whereas a copy of a bundle source never extends it (`stale_after_needs_new_evidence`). On a genuine conflict keep both claims, mark both concepts
 `contested` with `contradictions`, and add or update an OpenQuestion. Correcting a claim: grep
 `$WS` for it and fix every copy in this changeset if it fits; else name the rest in the report (§5).
 
@@ -183,7 +183,7 @@ Follow okf-knowledge-curator in its remote maintainer mode. One changeset (singl
   definition. A changed concept that does not cite the packet is refused (`uncited_change`).
 - Quote YAML scalars containing `:`, `#`, `[`, `]`, `{` or `}`. Match the source language and
   keep identifiers, event names, prices, SQL, URLs and dates verbatim.
-- Every concept you write carries the curator's Signals (aliases, `stale_after`, a dated
+- Every concept you write carries the curator's Signals (aliases, `stale_after` where required — omitted or +180d on evergreen `Decision`/`Contract`/`Data Source`/`Hub`, a dated
   description); one the evidence retires or supersedes — including an earlier intermediate readout
   or launch/pre-archive page superseded by a newer readout or archive/rollout decision (except
   rolling/daily readout snapshots retired nightly by `ai-wiki-retire`, or when `deprecations_remaining`

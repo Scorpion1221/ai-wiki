@@ -87,15 +87,16 @@ def test_the_ninety_day_default_only_ever_makes_a_concept_stale() -> None:
 
 
 def test_decision_and_contract_default_ttl_is_180_days_and_never_fresh() -> None:
-    """Decision and Contract concepts without a valid stale_after default to 180 days from
-    generated.at (UTC date); every other type keeps 90 days. Declared stale_after always wins,
-    and default TTL remains a negative-only signal (unspecified before expiry, never fresh)."""
+    """Decision, Contract, Data Source, and Hub concepts without a valid stale_after default to
+    180 days from generated.at (UTC date); every other type keeps 90 days. Declared stale_after
+    always wins, and default TTL remains a negative-only signal (unspecified before expiry, never fresh)."""
     assert D.DEFAULT_STALE_DAYS == 90
     assert D.DEFAULT_EVERGREEN_STALE_DAYS == 180
-    assert D.EVERGREEN_STALE_TYPES == frozenset({"Decision", "Contract"})
+    assert D.EVERGREEN_STALE_TYPES == frozenset({"Decision", "Contract", "Data Source", "Hub"})
 
     base_gen = {"by": "process:curator", "at": "2026-08-13T23:30:00-02:00"}  # 2026-08-14 UTC
-    for ctype in ("Decision", "Contract", " Decision ", " Contract "):
+    for ctype in ("Decision", "Contract", "Data Source", "Hub",
+                  " Decision ", " Contract ", " Data Source ", " Hub "):
         fm = {"type": ctype, "generated": base_gen}
         assert D.default_stale_days(fm) == 180
         assert stale_date(fm) == date(2027, 2, 10)  # 2026-08-14 + 180 days
@@ -128,32 +129,38 @@ def test_decision_and_contract_default_ttl_is_180_days_and_never_fresh() -> None
             assert freshness(broken_fm, date(2026, 11, 12)) == "unspecified"
             assert concept_metadata(broken_fm)["freshness_basis"] == "default"
 
-    # Every other type (including case-mismatched, blank, or non-string) stays on 90 days.
-    for other in ("Feature", "Metric", "Experiment", "Data Source", "Playbook", "Reference", "Risk",
-                  "Hub", "decision", "contract", "", None, ["Decision"], 123):
+    # Every other type (including case-mismatched, spacing-mismatched, blank, or non-string) stays on 90 days.
+    for other in ("Feature", "Metric", "Experiment", "Playbook", "Reference", "Risk",
+                  "Monetization", "OpenQuestion", "decision", "contract", "data source",
+                  "Data  Source", "DataSource", "hub", "HUB", "", None, ["Data Source"], 123):
         fm = {"type": other, "generated": base_gen}
         assert D.default_stale_days(fm) == 90
         assert stale_date(fm) == date(2026, 11, 12)
         assert freshness(fm, date(2026, 11, 12)) == "stale"
 
     # Calendar overflow with +180 days (where +90 days would still fit in year 9999) fails closed to None.
-    near_max = {"type": "Decision", "generated": {"by": "process:curator", "at": "9999-07-05T00:00:00Z"}}
-    assert stale_date(near_max) is None
-    assert freshness(near_max) == "unspecified"
-    assert (concept_metadata(near_max)["stale_on"], concept_metadata(near_max)["freshness_basis"]) == ("", "none")
+    for ctype in ("Decision", "Data Source", "Hub"):
+        near_max = {"type": ctype, "generated": {"by": "process:curator", "at": "9999-07-05T00:00:00Z"}}
+        assert stale_date(near_max) is None
+        assert freshness(near_max) == "unspecified"
+        assert (concept_metadata(near_max)["stale_on"], concept_metadata(near_max)["freshness_basis"]) == ("", "none")
 
 
 def test_decision_default_ttl_drives_health_listing_and_search_at_day_100(tmp_path: Path) -> None:
-    """At day 100 without stale_after, a Decision stays unspecified (not stale, not fresh) while a
-    Feature is already stale; at day 180 a Decision flips stale."""
+    """At day 100 without stale_after, Decision, Data Source, and Hub stay unspecified (not stale,
+    not fresh) while Feature is already stale; at day 180 evergreen types flip stale."""
     today = date.today()
     day100 = today - timedelta(days=100)
     day180 = today - timedelta(days=180)
     specs = (
         ("fresh-ref", "Reference", today - timedelta(days=100), "2099-01-01"),
         ("decision-100d", "Decision", day100, ""),
+        ("datasource-100d", "Data Source", day100, ""),
+        ("hub-100d", "Hub", day100, ""),
         ("feature-100d", "Feature", day100, ""),
         ("decision-180d", "Decision", day180, ""),
+        ("datasource-180d", "Data Source", day180, ""),
+        ("hub-180d", "Hub", day180, ""),
     )
     for name, ctype, gen_day, stale_after in specs:
         _concept(tmp_path, name, verified="verified: {by: process:audit, at: 2099-01-01T00:00:00Z}\n")
@@ -165,23 +172,26 @@ def test_decision_default_ttl_drives_health_listing_and_search_at_day_100(tmp_pa
         path.write_text(text, encoding="utf-8")
 
     health = B.health(tmp_path)
-    assert health["by_freshness"] == {"fresh": 1, "unspecified": 1, "stale": 2}
-    assert health["by_freshness_basis"] == {"declared": 1, "default": 3}
+    assert health["by_freshness"] == {"fresh": 1, "unspecified": 3, "stale": 4}
+    assert health["by_freshness_basis"] == {"declared": 1, "default": 7}
 
     entries = {item["title"]: item for item in B.list_dir(tmp_path, "topics")}
-    assert entries["decision-100d"]["freshness"] == "unspecified"
-    assert entries["decision-100d"]["stale_on"] == (day100 + timedelta(days=180)).isoformat()
-    assert entries["decision-100d"]["freshness_basis"] == "default"
+    for name in ("decision-100d", "datasource-100d", "hub-100d"):
+        assert entries[name]["freshness"] == "unspecified"
+        assert entries[name]["stale_on"] == (day100 + timedelta(days=180)).isoformat()
+        assert entries[name]["freshness_basis"] == "default"
     assert entries["feature-100d"]["freshness"] == "stale"
     assert entries["feature-100d"]["stale_on"] == (day100 + timedelta(days=90)).isoformat()
-    assert entries["decision-180d"]["freshness"] == "stale"
-    assert entries["decision-180d"]["stale_on"] == (day180 + timedelta(days=180)).isoformat()
+    for name in ("decision-180d", "datasource-180d", "hub-180d"):
+        assert entries[name]["freshness"] == "stale"
+        assert entries[name]["stale_on"] == (day180 + timedelta(days=180)).isoformat()
 
     results = B.search(tmp_path, "needle", top_k=None)
-    assert [(r["title"], r["freshness"]) for r in results[:2]] == [
-        ("fresh-ref", "fresh"), ("decision-100d", "unspecified")]
-    assert {r["title"] for r in results[2:]} == {"feature-100d", "decision-180d"}
-    assert all(r["freshness"] == "stale" for r in results[2:])
+    assert results[0]["title"] == "fresh-ref" and results[0]["freshness"] == "fresh"
+    assert {r["title"] for r in results[1:4]} == {"decision-100d", "datasource-100d", "hub-100d"}
+    assert all(r["freshness"] == "unspecified" for r in results[1:4])
+    assert {r["title"] for r in results[4:]} == {"feature-100d", "decision-180d", "datasource-180d", "hub-180d"}
+    assert all(r["freshness"] == "stale" for r in results[4:])
 
 
 @pytest.mark.parametrize("at", ["9999-12-30T00:00:00Z", "9999-10-03T00:00:00+00:00", "0001-01-01T00:00:00+05:00"])
