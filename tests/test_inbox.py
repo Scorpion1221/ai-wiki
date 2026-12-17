@@ -151,8 +151,8 @@ def test_a_member_item_goes_through_the_maintainer_loop_to_its_changeset(gate, t
     assert intake["status"] == "committed" and intake["commit"] == gate.remote_head(), receipt
     gate.connect("curator")
 
-    code, begun = run(capsys, "maint", "begin", "--run", "WAIO-9", "--only", "repos", "--config", config,
-                      "--state-dir", st)
+    code, begun = run(capsys, "maint", "begin", "--run", "WAIO-9", "--max-items", "1", "--only", "repos",
+                      "--config", config, "--state-dir", st)
     assert code == 5 and begun["ready"] == {"member": 1, "repo": 1}, begun  # repos unconfigured: partial
     code, brief = run(capsys, "maint", "next", "--state-dir", st)
     assert code == 0 and brief["item"] == receipt["item"] and brief["origin"] == "member", brief
@@ -738,10 +738,10 @@ def test_an_unread_member_link_is_retried_not_lost(gate, tmp_path, monkeypatch, 
     assert M.get_item(bundle(gate), private["item"])["reopened"][-1]["reason"] == "resubmitted"
     assert ingest(gate, url=FEISHU + "?slow").json()["deduplicated"] is True  # parked: it comes back by itself
     run(capsys, "maint", "end", "--run", "WAIO-8", "--state-dir", st)
-    assert run(capsys, "maint", "begin", "--run", "WAIO-9", "--only", "inbox", "--config", config,
-               "--state-dir", st)[0] == 0
+    assert run(capsys, "maint", "begin", "--run", "WAIO-9", "--only", "inbox", "--deadline", "5m",
+               "--config", config, "--state-dir", st)[0] == 0
     assert M.get_item(bundle(gate), slow["item"])["status"] == "ready"
-    run(capsys, "maint", "end", "--run", "WAIO-9", "--state-dir", st)
+    assert run(capsys, "maint", "end", "--run", "WAIO-9", "--state-dir", st)[0] == 0
 
 
 def test_a_resubmission_relinks_an_item_whose_job_was_lost(gate, monkeypatch) -> None:

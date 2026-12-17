@@ -625,3 +625,25 @@ def test_installed_maintainer_skill_forbids_stale_skip_loops_and_aligns_batch_so
     hard_prohibitions = maint.split("## 6. Hard prohibitions", 1)[1]
     assert "maint next" in hard_prohibitions and "maint skip" in hard_prohibitions
     assert "loop" in hard_prohibitions.lower()
+
+
+def test_installed_maintainer_skill_guards_premature_end_and_plain_text_exits(tmp_path: Path) -> None:
+    """2026-12-17 (0.3.74): 20/27 scheduled 150m maintainer runs ended voluntarily with +10.6..51.6m
+    remaining (several confusing the 45m idle lease TTL with the run deadline) and 2/27 terminated via
+    plain-text progress updates without calling `maint end`."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "remaining_min" in loop_section
+    assert "idle" in loop_section.lower() and "lease" in loop_section.lower()
+
+    end_section = _section(maint_md, "## 5. End and report", "\n## 6. Hard prohibitions")
+    assert "exit `2`" in end_section.lower()
+    assert "premature_end" in end_section or "lease" in end_section
+    assert "next" in end_section.lower()
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "plain-text" in hard_prohibitions.lower()
+    assert "maint end" in hard_prohibitions

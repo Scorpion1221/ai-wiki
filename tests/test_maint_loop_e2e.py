@@ -335,8 +335,8 @@ def test_a_failed_collector_blocks_the_issue_but_not_the_loop(loop, capsys) -> N
     code, report = wiki_json(capsys, "maint", "end", "--run", RUN, "--state-dir", st)
     assert code == 0 and report["issue_status"] == "blocked" and report["blocked_by"] == ["issues"]
     # The next run collects the issues once they have a starting point; its report counts that.
-    assert wiki_json(capsys, "maint", "begin", "--run", "WAIO-10", "--state-dir", st, "--config",
-                     loop["config"])[0] == 5
+    assert wiki_json(capsys, "maint", "begin", "--run", "WAIO-10", "--deadline", "5m", "--state-dir", st,
+                     "--config", loop["config"])[0] == 5
     config = json.loads(loop["config"].read_text(encoding="utf-8"))
     config["issues"]["since"] = {"updated_at": T0, "id": "0"}
     loop["config"].write_text(json.dumps(config), encoding="utf-8")
@@ -413,7 +413,7 @@ def test_a_run_that_collects_no_issues_needs_no_multica(loop, capsys, monkeypatc
     st = loop["st"]
     for only in ("inbox", "repos"):
         code, begun = wiki_json(capsys, "maint", "begin", "--run", f"WAIO-{only}", "--only", only,
-                                "--state-dir", st, "--config", loop["config"])
+                                "--deadline", "5m", "--state-dir", st, "--config", loop["config"])
         assert code == 0 and "failed" not in begun, (only, begun)
         assert wiki_json(capsys, "maint", "end", "--run", f"WAIO-{only}", "--state-dir", st)[0] == 0
     code, failed = wiki_json(capsys, "maint", "begin", "--run", "WAIO-12", "--only", "issues", "--state-dir", st,
@@ -520,16 +520,18 @@ def test_add_evidence_reads_the_reference_checkout_before_the_network(loop, caps
 # --- recovery -------------------------------------------------------------------------------------
 
 
-def begin(capsys, loop: dict, run: str) -> dict:
-    code, begun = wiki_json(capsys, "maint", "begin", "--run", run, "--only", "repos", "--state-dir", loop["st"],
-                            "--config", loop["config"])
+def begin(capsys, loop: dict, run: str, *, max_items: int | None = None, deadline: str | None = None) -> dict:
+    extra = [*(("--max-items", str(max_items)) if max_items is not None else ()),
+             *(("--deadline", deadline) if deadline is not None else ())]
+    code, begun = wiki_json(capsys, "maint", "begin", "--run", run, "--only", "repos", *extra,
+                            "--state-dir", loop["st"], "--config", loop["config"])
     assert code == 0, begun
     return begun
 
 
 def test_end_reports_the_items_a_release_or_a_sweep_caps(loop, capsys) -> None:
     st = loop["st"]
-    begin(capsys, loop, "R-1")
+    begin(capsys, loop, "R-1", max_items=1)
     enqueue(loop, "repo:x#tasks/b", "# B\n")
     for path in maint_file(loop, "items").glob("*/item.json"):  # one more claim reaches the cap
         edit(path, attempts=lambda attempts: {**attempts, "started": 7})
@@ -613,7 +615,7 @@ def test_end_releases_the_lease_when_its_status_reads_fail(loop, capsys, monkeyp
 
 def test_end_reports_what_it_read_when_one_status_read_fails(loop, capsys, monkeypatch) -> None:
     st = loop["st"]
-    begin(capsys, loop, "R-1")
+    begin(capsys, loop, "R-1", deadline="5m")
     reads: list[str] = []
     status_fails(monkeypatch, reads, failing={2})  # the read after the release
 
@@ -764,7 +766,7 @@ def test_an_external_auditor_verifies_what_the_maintainer_proposed(loop, capsys)
         "items": [{"origin": {"kind": "repo"}, "topic_key": "repo:control#tasks/funnel", "priority": 999,
                    "brief": "funnel owner", "files": files}]})
     assert queued.status_code == 200, queued.text
-    ws = begin(capsys, loop, "R-1")["workspace"]
+    ws = begin(capsys, loop, "R-1", max_items=1)["workspace"]
     code, brief = wiki_json(capsys, "maint", "next", "--state-dir", st)
     assert code == 0 and brief["topic_key"] == "repo:control#tasks/funnel", brief
     assert wiki(capsys, "concept", "new", CAP, "--dir", ws, "--type", "Playbook", "--title", "Funnel owner",
@@ -969,7 +971,7 @@ def test_add_evidence_explicit_config_override_and_missing_config_error_paths(lo
 def test_maint_end_infers_active_run_and_fails_closed_when_unmatched_or_ambiguous(loop, capsys) -> None:
     st = loop["st"]
     # 1. Single active run: omitting --run infers the run from current-<bundle>.json.
-    begin(capsys, loop, "R-END-1")
+    begin(capsys, loop, "R-END-1", deadline="5m")
     code, report = wiki_json(capsys, "maint", "end", "--state-dir", st)
     assert code == 0 and report["run"] == "R-END-1" and report["lease"]["released"] is True, report
     assert not maint._pointer(Path(st), "kb-a").exists()
@@ -979,12 +981,12 @@ def test_maint_end_infers_active_run_and_fails_closed_when_unmatched_or_ambiguou
     assert code == 2 and "pass --run" in err["error"], err
 
     # 3. Explicit -b matching active run: omitting --run succeeds.
-    begin(capsys, loop, "R-END-2")
+    begin(capsys, loop, "R-END-2", deadline="5m")
     code, report = wiki_json(capsys, "-b", "kb-a", "maint", "end", "--state-dir", st)
     assert code == 0 and report["run"] == "R-END-2" and report["lease"]["released"] is True, report
 
     # 4. Mismatched -b or ambiguous multi-bundle without -b: fail closed without touching R-END-3.
-    begin(capsys, loop, "R-END-3")
+    begin(capsys, loop, "R-END-3", deadline="5m")
     code, err = wiki_json(capsys, "-b", "other-bundle", "maint", "end", "--state-dir", st)
     assert code == 2 and "pass --run" in err["error"], err
     assert maint._pointer(Path(st), "kb-a").is_file()
@@ -1679,3 +1681,452 @@ def test_batch_hint_respects_size_deprecation_budget_and_stale_cleanup_edges(loo
                  0, {"status": "done", "id": "j-prune", "closed_items": ["it_aaaaaaaaaaaa"]})
     after = json.loads(rf.read_text(encoding="utf-8"))
     assert after["stale_items"] == {"it_bbbbbbbbbbbb": "risks/bar.md"}
+
+
+# --- premature maint end guard and remaining_min echoes (2026-12-17, 0.3.74) ---------------------
+
+
+def test_maint_end_refuses_premature_exit_keeps_lease_and_echoes_remaining_min(
+    loop, capsys, monkeypatch,
+) -> None:
+    """2026-12-17: 20/27 scheduled 150m maintainer runs voluntarily called `maint end` with +10.6..51.6m
+    left while ready > 0 and budget remained. `maint end` must refuse with exit 2 (keeping lease,
+    pointer, workspace and writing no report), and loop verbs must echo `remaining_min`."""
+    from datetime import UTC, datetime, timedelta
+
+    st = Path(loop["st"])
+    start = datetime(2026, 12, 17, 2, 0, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    enqueue(loop, "repo:prem#1", "Rate limit A is 100/min.\n")
+    enqueue(loop, "repo:prem#2", "Rate limit B is 200/min.\n")
+    enqueue(loop, "repo:prem#3", "Rate limit C is 300/min.\n")
+
+    code, begun = wiki_json(capsys, "maint", "begin", "--run", "R-PREM", "--max-items", "10", "--deadline", "150m",
+                            "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0 and begun["budget"]["remaining_min"] == 150, begun
+
+    clock["now"] = start + timedelta(minutes=5)
+    code, n1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and n1["ready"] == 2 and n1["budget"]["remaining_min"] == 145, n1
+    assert len(json.dumps(n1, ensure_ascii=False).encode("utf-8")) <= maint.BRIEF_BYTES
+    ws = Path(n1["commands"][0].split()[3])
+
+    # Create an uncommitted workspace edit for open item #1.
+    code, out = wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "Premature end probe",
+                     "--description", "Checks premature end guard behavior", "--tags", "metric,guard",
+                     "--source-id", "prem-end-1")
+    assert code == 0, out
+    with (ws / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("Rate limit A is 100/min.[^prem-end-1]\n\n[^prem-end-1]: prem#1\n")
+
+    run_folder = maint.run_dir(st, "R-PREM")
+    ptr = maint._pointer(st, "kb-a")
+    assert ptr.is_file()
+
+    # 1. Premature end while workspace is dirty: refused (exit 2), next points to propose, lease & pointer kept.
+    code, ref_dirty = wiki_json(capsys, "maint", "end", "--run", "R-PREM", "--state-dir", st)
+    assert code == 2, ref_dirty
+    detail = ref_dirty["detail"]
+    assert detail["code"] == "premature_end"
+    assert detail["dirty_workspace"] is True and detail["open_items"] == [n1["item"]]
+    assert "propose" in detail["next"] and n1["item"] in detail["next"]
+    assert detail["remaining_min"] == 145 and detail["remaining_s"] == 145 * 60
+    assert detail["margin_s"] == maint.MAINT_END_MARGIN_S
+    assert "--early-reason" not in ref_dirty["error"]
+    assert ptr.is_file() and not (run_folder / "report.json").exists() and not (run_folder / "report.md").exists()
+    lease = loop["gate"].client.get("/maint/status", params={"bundle": "kb-a"}, headers=loop["gate"].headers()).json()
+    assert lease["leases"]["maintainer"]["active"] is True and lease["leases"]["maintainer"]["run"] == "R-PREM"
+
+    # Non-JSON (--format md) refusal prints TOON usage error to stdout AND mirrors refusal + next to stderr
+    # so redirected `maint end --format md > comment.md` calls surface the error immediately (R1-3).
+    capsys.readouterr()
+    try:
+        code = cli.main(["maint", "end", "--run", "R-PREM", "--format", "md", "--state-dir", str(st)])
+    except SystemExit as exit_:
+        code = exit_.code
+    captured = capsys.readouterr()
+    ref_md, ref_err = captured.out, captured.err
+    assert code == 2 and 'kind: "usage"' in ref_md and "propose" in ref_md, ref_md
+    assert "help[1]" in ref_md and "maint end --help" not in ref_md, ref_md
+    assert "ai-wiki: refusing to end run R-PREM early" in ref_err and "propose" in ref_err, ref_err
+    assert ptr.is_file() and not (run_folder / "report.md").exists()
+
+    # 2. Propose item #1: both JSON and TOON echo remaining_min; --dry-run stays clean.
+    code, p_dry = wiki_json(capsys, "propose", "--dry-run", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    assert code == 0 and "remaining_min" not in p_dry, p_dry
+    code, p1 = wiki_json(capsys, "propose", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    assert code == 0 and p1["status"] == "done" and p1["remaining_min"] == 145, p1
+
+    # 3. Premature end with clean workspace, ready=2, 1/10 taken, 145m left: refused, next points to maint next.
+    code, ref_clean = wiki_json(capsys, "maint", "end", "--run", "R-PREM", "--state-dir", st)
+    assert code == 2, ref_clean
+    d_clean = ref_clean["detail"]
+    assert d_clean["code"] == "premature_end" and d_clean["dirty_workspace"] is False
+    assert d_clean["ready"] == 2 and d_clean["taken"] == 1 and d_clean["max_items"] == 10
+    assert d_clean["remaining_budget"] == 9 and d_clean["remaining_min"] == 145
+    assert "maint next" in d_clean["next"] and str(st) in d_clean["next"]
+    assert ptr.is_file() and not (run_folder / "report.json").exists()
+
+    # 4. Boundary: 601s (> MAINT_END_MARGIN_S=600) is still refused; 600s (<= 600) is allowed.
+    clock["now"] = start + timedelta(minutes=150) - timedelta(seconds=maint.MAINT_END_MARGIN_S + 1)
+    code, ref_601 = wiki_json(capsys, "maint", "end", "--run", "R-PREM", "--state-dir", st)
+    assert code == 2 and ref_601["detail"]["code"] == "premature_end" and ref_601["detail"]["remaining_s"] == 601
+    assert ptr.is_file()
+
+    clock["now"] = start + timedelta(minutes=150) - timedelta(seconds=maint.MAINT_END_MARGIN_S)
+    code, ok_600 = wiki_json(capsys, "maint", "end", "--run", "R-PREM", "--state-dir", st)
+    assert code == 0 and ok_600["lease"]["released"] is True and not ptr.exists(), ok_600
+    assert (run_folder / "report.json").is_file() and (run_folder / "report.md").is_file()
+
+
+def test_maint_end_allows_legitimate_boundaries_and_fault_recovery_lifecycle(
+    loop, capsys, monkeypatch,
+) -> None:
+    """Verify 0 false positives across all legitimate end boundaries (budget full, live ready==0,
+    unrecovered 429/401/5xx faults, live changeset quota 0, lease expired/moved, failed DELETE retry)
+    while blocking stale recovered faults, deprecation-only 429, and dirty ready==0 workspaces."""
+    from datetime import UTC, datetime, timedelta
+
+    st = Path(loop["st"])
+    start = datetime(2026, 12, 17, 5, 0, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    # A. Budget full (taken == max_items) without a redundant final `maint next`: allowed + skip echoes remaining_min.
+    enqueue(loop, "repo:b1#1", "Fact 1.\n")
+    enqueue(loop, "repo:b1#2", "Fact 2.\n")
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-BUDGET", "--max-items", "1", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    clock["now"] = start + timedelta(minutes=10)
+    code, b1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and b1["ready"] == 1
+    code, skipped = wiki_json(capsys, "maint", "skip", b1["item"], "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 0 and skipped["remaining_min"] == 140, skipped
+    code, rep_budget = wiki_json(capsys, "maint", "end", "--run", "R-BUDGET", "--state-dir", st)
+    assert code == 0 and rep_budget["lease"]["released"] is True, rep_budget
+
+    # B. Live ready == 0 with dirty workspace is refused; once parked (clean) it is allowed + park echoes remaining_min.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-DIRTY0", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    code, b2 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and b2["ready"] == 0, b2
+    ws2 = Path(b2["commands"][0].split()[3])
+    assert wiki(capsys, "concept", "new", PROBE, "--dir", ws2, "--type", "Metric", "--title", "Dirty ready zero",
+                "--description", "Ensures dirty edits are not dropped on ready=0", "--tags", "metric",
+                "--source-id", "dirty-zero-1")[0] == 0
+    code, ref_d0 = wiki_json(capsys, "maint", "end", "--run", "R-DIRTY0", "--state-dir", st)
+    assert code == 2 and ref_d0["detail"]["code"] == "premature_end" and ref_d0["detail"]["dirty_workspace"] is True
+    # Live 524 on GET /maint/status must still release the lease even with uncommitted workspace edits (0.3.38).
+    reads_d0: list[str] = []
+    real_call_d0 = maint._call
+    status_fails(monkeypatch, reads_d0)
+    code, rep_d0_524 = wiki_json(capsys, "maint", "end", "--run", "R-DIRTY0", "--state-dir", st)
+    monkeypatch.setattr(maint, "_call", real_call_d0)
+    assert code == 0 and rep_d0_524["lease"]["released"] is True and len(reads_d0) == 1, rep_d0_524
+
+    # Re-begin R-DIRTY0B with clean ready=0 after park: park echoes remaining_min and clean ready=0 ends cleanly.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-DIRTY0B", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    code, b2b = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and b2b["ready"] == 0, b2b
+    code, parked = wiki_json(capsys, "maint", "park", b2b["item"], "--class", "context", "--detail", "recheck",
+                             "--state-dir", st)
+    assert code == 0 and parked["remaining_min"] == 150, parked
+    code, rep_clean0 = wiki_json(capsys, "maint", "end", "--run", "R-DIRTY0B", "--state-dir", st)
+    assert code == 0 and rep_clean0["lease"]["released"] is True, rep_clean0
+
+    # B2. Terminal `stopped == "queue_empty"` still allows end even if a new item arrives afterwards.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-STOPPED", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    # Unparked b2 is ready again; skip it, observe exit 10 (stopped=queue_empty), then enqueue a new item.
+    code, b2_again = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0
+    assert wiki_json(capsys, "maint", "skip", b2_again["item"], "--reason", "out_of_scope", "--state-dir", st)[0] == 0
+    code, empty_res = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 10 and empty_res["stopped"] == "queue_empty"
+    enqueue(loop, "repo:late#1", "Arrived after queue_empty.\n")
+    code, rep_stopped = wiki_json(capsys, "maint", "end", "--run", "R-STOPPED", "--state-dir", st)
+    assert code == 0 and rep_stopped["lease"]["released"] is True, rep_stopped
+
+    # C. Deprecation-only 429 (exit 6) does NOT unlock maint end; changesets_per_day 429 (exit 11) DOES,
+    #    survives `maint park --class capacity`, and is cleared by a subsequent committed propose.
+    enqueue(loop, "repo:q#1", "Quota item 1.\n")
+    enqueue(loop, "repo:q#2", "Quota item 2.\n")
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-QUOTA", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    code, q1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and q1["ready"] >= 1
+    rf_q = maint.run_dir(st, "R-QUOTA") / "run.json"
+    maint.record(st, {"run": "R-QUOTA", "work_items": [q1["item"]], "files": []},
+                 6, {"status": "rejected", "http_status": 429, "quota_scope": "deprecations_per_day",
+                     "errors": [{"code": "rate_limited", "limit": "deprecations_per_day"}]})
+    assert "active_fault" not in json.loads(rf_q.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-QUOTA", "--state-dir", st)[0] == 2
+
+    # Real changesets_per_day 429 (exit 11): records quota_exhausted, cleared on committed propose,
+    # then re-recorded and preserved across maint park --class capacity.
+    maint.record(st, {"run": "R-QUOTA", "work_items": [q1["item"]], "files": []},
+                 11, {"status": "rejected", "http_status": 429,
+                      "errors": [{"code": "rate_limited", "limit": "changesets_per_day",
+                                  "message": "changesets_per_day quota of 150 is used up"}]})
+    assert json.loads(rf_q.read_text(encoding="utf-8"))["active_fault"]["kind"] == "quota_exhausted"
+    maint.record(st, {"run": "R-QUOTA", "work_items": [], "files": []}, 0, {"status": "done", "id": "j-rec"})
+    assert "active_fault" not in json.loads(rf_q.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-QUOTA", "--state-dir", st)[0] == 2
+
+    maint.record(st, {"run": "R-QUOTA", "work_items": [q1["item"]], "files": []},
+                 11, {"status": "rejected", "http_status": 429,
+                      "errors": [{"code": "rate_limited", "limit": "changesets_per_day",
+                                  "message": "changesets_per_day quota of 150 is used up"}]})
+    code, pk_cap = wiki_json(capsys, "maint", "park", q1["item"], "--class", "capacity",
+                             "--detail", "429 changesets_per_day", "--state-dir", st)
+    assert code == 0
+    assert json.loads(rf_q.read_text(encoding="utf-8"))["active_fault"]["kind"] == "quota_exhausted"
+    code, rep_q = wiki_json(capsys, "maint", "end", "--run", "R-QUOTA", "--state-dir", st)
+    assert code == 0 and rep_q["lease"]["released"] is True, rep_q
+    assert "active_fault" not in json.loads(rf_q.read_text(encoding="utf-8"))
+
+    # D. Live changeset quota remaining == 0 in /maint/status allows end even without local active_fault;
+    #    live deprecations_per_day remaining == 0 does NOT.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-LIVEQ", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    real_status = maint._status
+
+    def status_dep_zero(bundle, unread):
+        snap = real_status(bundle, unread)
+        snap["quotas"] = {
+            "changesets_per_hour": {"limit": 30, "used": 1, "remaining": 29},
+            "changesets_per_day": {"limit": 150, "used": 1, "remaining": 149},
+            "deprecations_per_day": {"limit": 10, "used": 10, "remaining": 0},
+        }
+        return snap
+
+    monkeypatch.setattr(maint, "_status", status_dep_zero)
+    assert wiki_json(capsys, "maint", "end", "--run", "R-LIVEQ", "--state-dir", st)[0] == 2
+
+    def status_cs_zero(bundle, unread):
+        snap = real_status(bundle, unread)
+        snap["quotas"] = {
+            "changesets_per_hour": {"limit": 30, "used": 30, "remaining": 0},
+            "changesets_per_day": {"limit": 150, "used": 30, "remaining": 120},
+        }
+        return snap
+
+    monkeypatch.setattr(maint, "_status", status_cs_zero)
+    code, rep_lq = wiki_json(capsys, "maint", "end", "--run", "R-LIVEQ", "--state-dir", st)
+    assert code == 0 and rep_lq["lease"]["released"] is True, rep_lq
+    monkeypatch.setattr(maint, "_status", real_status)
+
+    # E. Loop verb 502 records service_error, subsequent recovery clears it, and failed lease DELETE keeps
+    #    active_fault + pointer so retrying `maint end` succeeds cleanly.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-FAULT", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    rf_f = maint.run_dir(st, "R-FAULT") / "run.json"
+    real_call = maint._call
+    fail_mode = {"next": True, "delete": False}
+
+    def flaky_call(method, route, **kwargs):
+        if fail_mode["next"] and (method, route) == ("POST", "/maint/items/next"):
+            raise MaintError("POST /maint/items/next answered 502", status=502)
+        if fail_mode["delete"] and (method, route) == ("DELETE", "/maint/lease/maintainer"):
+            raise MaintError("DELETE /maint/lease/maintainer answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", flaky_call)
+    code, err_502 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 1 and "502" in err_502["error"]
+    assert json.loads(rf_f.read_text(encoding="utf-8"))["active_fault"]["kind"] == "service_error"
+
+    # Recovery via successful `maint next` clears the stale service_error -> premature end refused again!
+    fail_mode["next"] = False
+    code, f1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and "active_fault" not in json.loads(rf_f.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-FAULT", "--state-dir", st)[0] == 2
+
+    # Another unrecovered 502 on skip unlocks `maint end`, and if DELETE lease fails with 524, pointer &
+    # active_fault stay intact so retrying `maint end` without --run succeeds once the writer recovers.
+    def flaky_skip(method, route, **kwargs):
+        if route.endswith("/resolve") and fail_mode["next"]:
+            raise MaintError(f"POST {route} answered 502", status=502)
+        return flaky_call(method, route, **kwargs)
+
+    monkeypatch.setattr(maint, "_call", flaky_skip)
+    fail_mode["next"] = True
+    code, err_skip = wiki_json(capsys, "maint", "skip", f1["item"], "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 1 and json.loads(rf_f.read_text(encoding="utf-8"))["active_fault"]["kind"] == "service_error"
+
+    # Successful skip clears the transient service_error -> premature end refused again!
+    fail_mode["next"] = False
+    code, ok_skip = wiki_json(capsys, "maint", "skip", f1["item"], "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 0 and "active_fault" not in json.loads(rf_f.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-FAULT", "--state-dir", st)[0] == 2
+
+    # Trigger another unrecovered 502 on next, then fail DELETE lease with 524: pointer & active_fault stay intact
+    # so retrying `maint end` without --run succeeds once the writer recovers.
+    fail_mode["next"] = True
+    code, err_502b = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 1 and json.loads(rf_f.read_text(encoding="utf-8"))["active_fault"]["kind"] == "service_error"
+
+    fail_mode["next"] = False
+    fail_mode["delete"] = True
+    code, rep_del_fail = wiki_json(capsys, "maint", "end", "--state-dir", st)
+    assert code == 0 and rep_del_fail["lease"]["released"] is False
+    assert maint._pointer(st, "kb-a").is_file()
+    assert json.loads(rf_f.read_text(encoding="utf-8")).get("active_fault", {}).get("verb") == "end"
+
+    fail_mode["delete"] = False
+    code, rep_del_ok = wiki_json(capsys, "maint", "end", "--state-dir", st)
+    assert code == 0 and rep_del_ok["lease"]["released"] is True and not maint._pointer(st, "kb-a").exists()
+    assert "active_fault" not in json.loads(rf_f.read_text(encoding="utf-8"))
+    monkeypatch.setattr(maint, "_call", real_call)
+
+    # F. Expired lease lets `maint end` clean up without being trapped by the guard.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-EXPIRED", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    expire_lease(loop)
+    code, rep_exp = wiki_json(capsys, "maint", "end", "--run", "R-EXPIRED", "--state-dir", st)
+    assert code == 0 and not maint._pointer(st, "kb-a").exists(), rep_exp
+
+    # G. Propose TOON output surfaces remaining_min cleanly.
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-TOON", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    clock["now"] = clock["now"] + timedelta(minutes=10)
+    code, t1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0
+    ws_t = Path(t1["commands"][0].split()[3])
+    assert wiki(capsys, "concept", "new", PROBE, "--dir", ws_t, "--type", "Metric", "--title", "Toon rem min",
+                "--description", "Verifies TOON propose output echoes remaining_min", "--tags", "metric",
+                "--source-id", "toon-rem-1")[0] == 0
+    with (ws_t / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("Quota item 1.[^toon-rem-1]\n\n[^toon-rem-1]: q#1\n")
+    code, p_toon = wiki(capsys, "propose", "--dir", ws_t, "--item", t1["item"], "--state-dir", st)
+    assert code == 0 and "remaining_min: 140" in p_toon, p_toon
+    clock["now"] = clock["now"] + timedelta(minutes=145)
+    assert wiki_json(capsys, "maint", "end", "--run", "R-TOON", "--state-dir", st)[0] == 0
+
+
+def test_maint_end_guard_excludes_4xx_client_errors_and_captures_propose_build_faults(
+    loop, capsys, monkeypatch,
+) -> None:
+    """R1-1 & R1-2 regressions: routine 4xx errors (404/409/413/422) on loop verbs or propose build
+    must NOT plant active_fault or bypass maint end; genuine 5xx, OSError, 401/403, and corrupt-SHA
+    failures during propose build()/_item_evidence() MUST record active_fault so maint end is not trapped."""
+    from datetime import UTC, datetime, timedelta
+
+    st = Path(loop["st"])
+    start = datetime(2026, 12, 17, 8, 0, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    i1 = enqueue(loop, "repo:r1#1", "Boundary A is 10.\n")
+    i2 = enqueue(loop, "repo:r1#2", "Boundary B is 20.\n")
+
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-R1", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    rf = maint.run_dir(st, "R-R1") / "run.json"
+    code, n1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and n1["ready"] == 1
+    ws = Path(n1["commands"][0].split()[3])
+    other_item = i2 if n1["item"] == i1 else i1
+
+    # Create a dirty workspace edit so propose enters build() -> _item_evidence().
+    assert wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "R1 guard probe",
+                "--description", "Checks 4xx exclusion and build fault capture", "--tags", "metric",
+                "--source-id", "r1-probe-1")[0] == 0
+    with (ws / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("Boundary A is 10.[^r1-probe-1]\n\n[^r1-probe-1]: r1#1\n")
+
+    # R1-1a: 404 on maint skip (non-existent item) must NOT set active_fault or unlock maint end.
+    code, err404 = wiki_json(capsys, "maint", "skip", "it_000000000000", "--reason", "out_of_scope", "--state-dir", st)
+    assert code == 1 and err404["status"] == 404, err404
+    assert "active_fault" not in json.loads(rf.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-R1", "--state-dir", st)[0] == 2
+
+    # R1-1b: 409 item_not_in_progress on maint park must NOT set active_fault or unlock maint end.
+    code, err409 = wiki_json(capsys, "maint", "park", other_item, "--class", "timeout", "--detail", "check",
+                             "--state-dir", st)
+    assert code == 1 and err409["status"] == 409, err409
+    assert "active_fault" not in json.loads(rf.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-R1", "--state-dir", st)[0] == 2
+
+    # R1-1c: 413/422 on maint add-evidence must NOT set active_fault or unlock maint end.
+    real_call = maint._call
+    for bad_status in (413, 422):
+        def fail_4xx(method, route, _st=bad_status, **kwargs):
+            if route.endswith("/files"):
+                raise MaintError(f"POST {route} answered {_st}", maint.FAILED, status=_st)
+            return real_call(method, route, **kwargs)
+
+        monkeypatch.setattr(maint, "_call", fail_4xx)
+        # Call add-evidence via monkeypatched _git_evidence so it hits POST .../files cleanly.
+        real_git_ev = maint._git_evidence
+        monkeypatch.setattr(maint, "_git_evidence", lambda *a, **k: {
+            "name": "x.md", "data": b"hi", "bytes": 2, "sha256": "0" * 64,
+            "origin": {"kind": "git-file", "truncated": False, "redactions": 0},
+        })
+        code, err_ev = wiki_json(capsys, "maint", "add-evidence", n1["item"],
+                                 "https://example.test/repo.git@" + "a" * 40 + ":x.md", "--state-dir", st)
+        monkeypatch.setattr(maint, "_git_evidence", real_git_ev)
+        monkeypatch.setattr(maint, "_call", real_call)
+        assert code == 1 and err_ev["status"] == bad_status, err_ev
+        assert "active_fault" not in json.loads(rf.read_text(encoding="utf-8"))
+        assert wiki_json(capsys, "maint", "end", "--run", "R-R1", "--state-dir", st)[0] == 2
+
+    # R1-1d: 404 in propose build()/_item_evidence() (bad item id) must NOT set active_fault or unlock maint end.
+    code, p404 = wiki(capsys, "propose", "--dir", ws, "--item", "it_000000000000")
+    assert code == 1 and "404" in p404, p404
+    assert "active_fault" not in json.loads(rf.read_text(encoding="utf-8"))
+    assert wiki_json(capsys, "maint", "end", "--run", "R-R1", "--state-dir", st)[0] == 2
+
+    # R1-2a: propose --dry-run failing 502 in build() must NOT record active_fault.
+    real_http = cli._http
+    monkeypatch.setattr(cli, "_http", lambda method, route, **kw: (502, {}, b'{"detail":"bad gateway"}')
+                        if route == f"/maint/items/{n1['item']}" else real_http(method, route, **kw))
+    code, p_dry502 = wiki(capsys, "propose", "--dry-run", "--dir", ws, "--item", n1["item"])
+    assert code == 1 and "502" in p_dry502, p_dry502
+    assert "active_fault" not in json.loads(rf.read_text(encoding="utf-8"))
+
+    # R1-2b: real propose (omitting --state-dir & --run) hitting 502 in build()/_item_evidence() records service_error.
+    code, p502 = wiki(capsys, "propose", "--dir", ws, "--item", n1["item"])
+    monkeypatch.setattr(cli, "_http", real_http)
+    assert code == 1 and "502" in p502, p502
+    saved = json.loads(rf.read_text(encoding="utf-8"))
+    assert saved["active_fault"]["kind"] == "service_error" and saved["active_fault"]["status"] == 502
+    code, rep_r1 = wiki_json(capsys, "maint", "end", "--run", "R-R1", "--state-dir", st)
+    assert code == 0 and rep_r1["lease"]["released"] is True, rep_r1
+
+    # R1-2c..e: file-fetch 503, 401, OSError, and HTTP-200 corrupt SHA in _item_evidence() all unlock maint end.
+    scenarios = [
+        ("R-R2-503", "service_error", 1, lambda _m, _r, **_k: (503, {}, b"unavailable")),
+        ("R-R2-401", "auth_failed", 4, lambda _m, _r, **_k: (401, {}, b"revoked")),
+        ("R-R2-OS", "service_error", 1, lambda _m, _r, **_k: (_ for _ in ()).throw(OSError("network down"))),
+        ("R-R2-SHA", "service_error", 1, lambda _m, _r, **_k: (200, {}, b"corrupted bytes")),
+    ]
+    for run_id, exp_kind, exp_code, handler in scenarios:
+        assert wiki_json(capsys, "maint", "begin", "--run", run_id, "--max-items", "10", "--deadline", "150m",
+                         "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+        code, taken = wiki_json(capsys, "maint", "next", "--state-dir", st)
+        assert code == 0
+        ws_s = Path(taken["commands"][0].split()[3])
+        assert wiki(capsys, "concept", "new", PROBE, "--dir", ws_s, "--type", "Metric", "--title", f"Probe {run_id}",
+                    "--description", "Checks _item_evidence fault capture", "--tags", "metric",
+                    "--source-id", f"src-{run_id.lower()}")[0] == 0
+        with (ws_s / PROBE).open("a", encoding="utf-8") as concept:
+            concept.write(f"Fact.[^src-{run_id.lower()}]\n\n[^src-{run_id.lower()}]: ev\n")
+        # Remove cached evidence file so build() -> _item_evidence() must re-fetch from writer.
+        ev_dir = ws_s / ".ai-wiki" / "items" / taken["item"]
+        for cached_file in ev_dir.iterdir():
+            cached_file.unlink()
+        target_prefix = f"/maint/items/{taken['item']}/files/"
+        monkeypatch.setattr(cli, "_http", lambda m, r, _h=handler, _p=target_prefix, **kw:
+                            _h(m, r, **kw) if r.startswith(_p) else real_http(m, r, **kw))
+        code, out = wiki(capsys, "propose", "--dir", ws_s, "--item", taken["item"])
+        monkeypatch.setattr(cli, "_http", real_http)
+        assert code == exp_code, (run_id, code, out)
+        rf_s = maint.run_dir(st, run_id) / "run.json"
+        assert json.loads(rf_s.read_text(encoding="utf-8"))["active_fault"]["kind"] == exp_kind, run_id
+        code, rep_s = wiki_json(capsys, "maint", "end", "--run", run_id, "--state-dir", st)
+        assert code == 0 and rep_s["lease"]["released"] is True, (run_id, rep_s)
+        clock["now"] = clock["now"] + timedelta(minutes=1)
