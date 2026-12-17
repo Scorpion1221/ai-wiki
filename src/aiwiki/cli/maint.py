@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -65,6 +66,12 @@ AUDIT_ATTEMPTS = 3  # failed Codex audits of one parent before it needs a human 
 BATCH = 20  # items per POST /maint/items
 LIST_LIMIT = 1000  # the most items GET /maint/items returns at once
 BRIEF_BYTES = 2048
+MAINT_END_MARGIN_S = 600  # allow maint end within 10 minutes of deadline without exit 10/11
+STOPPED_TERMINAL = frozenset({"queue_empty", "budget", "deadline"})
+FAULT_KINDS = frozenset({"quota_exhausted", "auth_failed", "service_error"})
+TRANSIENT_FAULT_KINDS = frozenset({"auth_failed", "service_error"})
+LOOP_FAULT_VERBS = frozenset({"next", "add-evidence", "skip", "park", "split"})
+CHANGESET_QUOTA_KEYS = ("changesets_per_hour", "changesets_per_day")
 STALE_SKIP_NOTE_MIN = 40  # matches maint_state.TRIAGE_NOTE
 STALE_SKIP_SPECIFIC_MIN = 2  # concept-specific non-boilerplate tokens required after stripping path/id
 BATCH_TARGET_MIN = 3
@@ -529,6 +536,24 @@ def _validate_stale_skip(state: dict, item_id: str, concept_path: str, note: obj
     return template
 
 
+def _remaining_seconds(deadline_iso: object) -> int | None:
+    """Whole seconds left until ``deadline_iso`` (negative once past); None when missing or invalid."""
+    if not isinstance(deadline_iso, str) or not deadline_iso:
+        return None
+    try:
+        target = datetime.fromisoformat(deadline_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if target.tzinfo is None:
+        return None
+    return int((target - _now()).total_seconds())
+
+
+def _remaining_minutes(deadline_iso: object) -> int | None:
+    rem_s = _remaining_seconds(deadline_iso)
+    return None if rem_s is None else max(0, rem_s // 60)
+
+
 def _has_budget(state: dict) -> bool:
     return (len(state.get("taken") or ()) < state.get("max_items", 0)
             and _iso(_now()) < state.get("deadline", ""))
@@ -619,11 +644,115 @@ def batch_hint(root: Path, bundle: str | None, *, items: list[str], phase: str,
     return _batch_hint_text(state, resolved_state_dir, open_count=len(items), ready=ready, phase=phase)
 
 
-def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
+def run_remaining_min(root: Path, bundle: str | None, *, state_dir: Path | None = None) -> int | None:
+    """Remaining minutes until the active run's deadline for ``root``, without network calls."""
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    return _remaining_minutes(found[0].get("deadline"))
+
+
+def _set_fault(state: dict, *, kind: str, verb: str, code: int, status: int | None, error: str) -> None:
+    state["active_fault"] = {
+        "kind": kind,
+        "verb": verb,
+        "code": code,
+        "status": status,
+        "error": error[:300],
+        "at": _iso(_now()),
+    }
+
+
+def _clear_transient_fault(state: dict) -> bool:
+    """Drop a recovered service/auth fault while preserving a run-terminal quota_exhausted fault."""
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in TRANSIENT_FAULT_KINDS:
+        state.pop("active_fault", None)
+        return True
+    return False
+
+
+def _fault_text(result: dict, fallback: str) -> str:
+    for key in ("error", "detail"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:300]
+    for err in result.get("errors") or ():
+        if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+            return err["message"].strip()[:300]
+    return fallback
+
+
+def _fault_kind_for(code: int, status: object) -> str | None:
+    """Map an exit code + HTTP status to an unrecoverable fault kind, excluding 4xx client errors."""
+    if code == PREFLIGHT:
+        return "auth_failed"
+    is_5xx = isinstance(status, int) and not isinstance(status, bool) and status >= 500
+    if code == FAILED and (status is None or is_5xx):
+        return "service_error"
+    return None
+
+
+def _record_cli_fault(state_dir: Path, bundle: str | None, *, verb: str, code: int, status: int | None,
+                      error: str) -> None:
+    """Persist an unrecovered loop-verb service/auth failure into the active run's ``run.json``."""
+    kind = _fault_kind_for(code, status)
+    if kind is None:
+        return
+    with contextlib.suppress(Exception):
+        current = _current(state_dir, bundle)
+        run = current.get("run")
+        if not isinstance(run, str) or not run:
+            return
+        state = _read(run_dir(state_dir, run) / "run.json")
+        if state is None or "collect" not in state:
+            return
+        _set_fault(state, kind=kind, verb=verb, code=code, status=status, error=error)
+        _save_run(state_dir, state)
+
+
+def record_propose_exception(state_dir: Path, request: dict, exc: Exception, *,
+                             root: Path | None = None, bundle: str | None = None) -> None:
+    """Persist a pre-response ``propose`` service/auth exception so ``maint end`` stays unblocked."""
+    from aiwiki.cli import workspace
+
+    code = FAILED if isinstance(exc, OSError) else getattr(exc, "code", FAILED)
+    status = None if isinstance(exc, OSError) else getattr(exc, "status", None)
+    kind = _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code, status)
+    if kind is None:
+        return
+    with contextlib.suppress(Exception):
+        resolved_dir, run = state_dir, request.get("run")
+        current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == run), None)
+        if current is None and root is not None:
+            found = _run_for_workspace(root, bundle, state_dir)
+            if found is not None and (not run or found[0].get("run") == run):
+                resolved_dir, run = found[1], found[0].get("run")
+        elif current is not None:
+            run = current["run"]
+        else:
+            return
+        if not isinstance(run, str) or not run:
+            return
+        state = _read(run_dir(resolved_dir, run) / "run.json")
+        if state is None or "collect" not in state:
+            return
+        _set_fault(state, kind=kind, verb="propose", code=code, status=status, error=str(exc))
+        _save_run(resolved_dir, state)
+
+
+def record(state_dir: Path, request: dict, code: int, result: dict, *,
+           root: Path | None = None, bundle: str | None = None) -> None:
     """Note what ``propose`` sent during a current run, for its report; outside a run, nothing."""
     from aiwiki.cli import workspace
 
+    resolved_dir = state_dir
     current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == request.get("run")), None)
+    if current is None and root is not None:
+        found = _run_for_workspace(root, bundle, state_dir)
+        if found is not None and (not request.get("run") or found[0].get("run") == request.get("run")):
+            resolved_dir = found[1]
+            current = {"run": found[0]["run"], "bundle": found[0].get("bundle")}
     if current is None:
         return
     row = {"at": _iso(_now()), "items": request.get("work_items") or [], "exit": code, "job": result.get("id"),
@@ -632,16 +761,18 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
            "sent": bool(result.get("id")) or "validation" not in result,
            "errors": sorted({error["code"] for error in result.get("errors") or []
                              if isinstance(error, dict) and isinstance(error.get("code"), str)})}
-    path = run_dir(state_dir, current["run"]) / "proposals.jsonl"
+    path = run_dir(resolved_dir, current["run"]) / "proposals.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as out:
         out.write(json.dumps(row, ensure_ascii=False) + "\n")
-    state = _read(run_dir(state_dir, current["run"]) / "run.json")
+    state = _read(run_dir(resolved_dir, current["run"]) / "run.json")
     if state is None:
         return
     dirty = False
     committed = code == OK or (code == workspace.CONFLICT and result.get("status") == "done")
     if committed:
+        if state.pop("active_fault", None) is not None:
+            dirty = True
         if isinstance(result.get("closed_items"), list):
             closed = set(result["closed_items"])
         elif request.get("close_items", True) is False:
@@ -680,8 +811,18 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
             if isinstance(dep.get("limit"), int):
                 dep["used"] = max(int(dep.get("used") or 0), dep["limit"])
             dirty = True
+    elif code == workspace.RATE_LIMITED:
+        _set_fault(state, kind="quota_exhausted", verb="propose", code=code,
+                   status=result.get("http_status") or 429, error=_fault_text(result, "propose rate limited"))
+        dirty = True
+    elif (kind := _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code,
+                                  result.get("http_status"))) is not None:
+        fallback = "propose authentication failed" if kind == "auth_failed" else "propose failed"
+        _set_fault(state, kind=kind, verb="propose", code=code,
+                   status=result.get("http_status"), error=_fault_text(result, fallback))
+        dirty = True
     if dirty:
-        _save_run(state_dir, state)
+        _save_run(resolved_dir, state)
 
 
 def _proposals(state_dir: Path, run: str) -> list[dict]:
@@ -973,7 +1114,9 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     queue = _status(bundle, unread)  # only the summary's ready counts: unread, they are null
     if isinstance((queue or {}).get("quotas"), dict) and "quotas" not in state:
         state["quotas"] = queue["quotas"]
+    state.pop("active_fault", None)
     _save_run(state_dir, state)
+    rem_min = _remaining_minutes(state.get("deadline"))
     # A summary of at most ~2 KB; the lists behind its counts are in run.json.
     return _collect_code(collected), {
         "run": run, "bundle": bundle, "workspace": state["workspace"], "base_revision": pulled["base_revision"],
@@ -988,7 +1131,8 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
             kind: group["count"] for kind, group in sorted((queue.get("ready_by_origin") or {}).items())},
         **({"quotas": state["quotas"]} if isinstance(state.get("quotas"), dict) else {}),
         **({"status_error": unread[0]} if unread else {}),
-        "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"])},
+        "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"]),
+                   **({"remaining_min": rem_min} if rem_min is not None else {})},
         "record": str(folder / "run.json"),
         "next": f"ai-wiki maint next --state-dir {state_dir} --json",
     }
@@ -1117,6 +1261,11 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
     else:
         open_items = [item["id"]]
     dirty = False
+    if state.get("stopped") is not None:
+        state["stopped"] = None
+        dirty = True
+    if _clear_transient_fault(state):
+        dirty = True
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
         dirty = True
@@ -1138,13 +1287,15 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
     hints = _triage_hints(item, len(files))
     b_hint = (_batch_hint_text(state, state_dir, open_count=len(open_items), ready=ready, phase="next")
               if isinstance(ready, int) else None)
+    rem_min = _remaining_minutes(state.get("deadline"))
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
         "priority": item["priority"], "brief": item["brief"][:300], "resumed": answer.get("resumed"),
         "attempts": {"started": item["attempts"]["started"], "counted": item["attempts"]["counted"],
                      **({"last_class": history[-1].get("class")} if history else {})},
         "ready": ready, "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
-                                   "deadline": state["deadline"]},
+                                   "deadline": state["deadline"],
+                                   **({"remaining_min": rem_min} if rem_min is not None else {})},
         "batch": {"open": open_items, "size": len(open_items)},
         **({"batch_hint": b_hint} if b_hint else {}),
         **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
@@ -1250,14 +1401,19 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     if isinstance(state.get("stale_items"), dict) and item_id in state["stale_items"]:
         state["stale_items"].pop(item_id, None)
         dirty = True
+    # Preserve active_fault across `maint park` (SKILL.md §3.4: propose exit 11/4/1 -> park -> maint end).
+    if body.get("outcome") != "parked" and _clear_transient_fault(state):
+        dirty = True
     if dirty:
         _save_run(state_dir, state)
     else:
         _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if held else _reset(state)
+    rem_min = _remaining_minutes(state.get("deadline"))
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
+                **({"remaining_min": rem_min} if rem_min is not None else {}),
                 "next": "ai-wiki maint next --json"}
 
 
@@ -1424,7 +1580,10 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str,
                          "source:sources/<file>", USAGE)
     _call("POST", f"/maint/items/{quote(item_id, safe='')}/files", bundle=state["bundle"], run=state["run"],
           body={"name": file["name"], "origin": file["origin"], "content_b64": base64.b64encode(file["data"]).decode()})
-    _touch_run(state_dir, state["run"])
+    if _clear_transient_fault(state):
+        _save_run(state_dir, state)
+    else:
+        _touch_run(state_dir, state["run"])
     root = Path(state["workspace"])
     workspace._item_evidence(root, state["bundle"], item_id)
     result = {"item": item_id, "file": file["name"], "bytes": file["bytes"], "sha256": file["sha256"],
@@ -1439,6 +1598,110 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str,
 
 
 # --- end and status ------------------------------------------------------------------------------
+
+
+def _workspace_has_changes(state: dict) -> bool:
+    """True when the run's local workspace holds uncommitted edits or unresolved conflicts."""
+    from aiwiki.cli import workspace
+
+    ws = state.get("workspace")
+    if not isinstance(ws, str) or not ws:
+        return False
+    root = Path(ws)
+    if not (root / workspace.META / "workspace.json").is_file():
+        return False
+    try:
+        changed = workspace.changes(root, workspace.load(root))[0]
+        pending = workspace.conflicts(root)
+    except (workspace.WorkspaceError, OSError, ValueError):
+        return False
+    return bool(changed or pending)
+
+
+def _live_changeset_quota_exhausted(snapshot: dict) -> bool:
+    quotas = snapshot.get("quotas")
+    if not isinstance(quotas, dict):
+        return False
+    for key in CHANGESET_QUOTA_KEYS:
+        row = quotas.get(key)
+        if isinstance(row, dict):
+            rem = row.get("remaining")
+            if isinstance(rem, int) and not isinstance(rem, bool) and rem <= 0:
+                return True
+    return False
+
+
+def _check_end_guard(state: dict, state_dir: Path, run: str, bundle: str | None,
+                     snapshot: dict, unread: list[str]) -> None:
+    """Refuse a voluntary premature ``maint end`` while budget, queue work and deadline margin remain.
+
+    Never traps a lease on incomplete begin, genuine terminal stops, near-deadline close-out
+    (<= ``MAINT_END_MARGIN_S``), empty clean queue, live status outage (0.3.38), expired/moved lease,
+    exhausted changeset quotas, or a deterministically recorded CLI fault in ``run.json``.
+    """
+    if "collect" not in state:
+        return
+    max_items = state.get("max_items")
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return
+    if state.get("stopped") in STOPPED_TERMINAL:
+        return
+    taken = len(state.get("taken") or ())
+    if taken >= max_items:
+        return
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return
+    if unread:
+        return
+    if "leases" in snapshot and isinstance(snapshot.get("leases"), dict):
+        lease = snapshot["leases"].get("maintainer")
+        if not isinstance(lease, dict) or not lease.get("active") or lease.get("run") != run:
+            return
+    if _live_changeset_quota_exhausted(snapshot):
+        return
+    items_map = snapshot.get("items") if isinstance(snapshot.get("items"), dict) else {}
+    live_ready = int(((items_map.get("ready") or {}).get("count")) or 0)
+    open_items = [item_id for item_id in (state.get("open_items") or ()) if isinstance(item_id, str) and item_id]
+    dirty_ws = _workspace_has_changes(state) if open_items else False
+    if live_ready <= 0 and not (dirty_ws and open_items):
+        return
+    rem_min = max(0, rem_s // 60)
+    bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
+    tail = _state_dir_tail(state_dir)
+    if dirty_ws and open_items and isinstance(state.get("workspace"), str) and state["workspace"]:
+        flags = " ".join(f"--item {item_id}" for item_id in open_items)
+        next_cmd = f"ai-wiki {bundle_flag}propose --dir {state['workspace']} {flags}{tail}"
+    else:
+        next_cmd = f"ai-wiki {bundle_flag}maint next{tail} --json"
+    detail = {
+        "code": "premature_end",
+        "run": run,
+        "bundle": bundle,
+        "taken": taken,
+        "max_items": max_items,
+        "remaining_budget": max(0, max_items - taken),
+        "deadline": state.get("deadline"),
+        "remaining_min": rem_min,
+        "remaining_s": rem_s,
+        "margin_s": MAINT_END_MARGIN_S,
+        "ready": live_ready,
+        "open_items": open_items,
+        "dirty_workspace": dirty_ws,
+        "next": next_cmd,
+    }
+    dirty_note = (f", {len(open_items)} open item(s) with uncommitted workspace edits"
+                  if dirty_ws and open_items else "")
+    raise MaintError(
+        f"refusing to end run {run} early (lease kept): {taken}/{max_items} items taken "
+        f"({max_items - taken} budget left), ~{rem_min}m remaining before deadline {state.get('deadline')} "
+        f"(guard margin {MAINT_END_MARGIN_S // 60}m), {live_ready} ready in queue{dirty_note}; "
+        f"continue with `{next_cmd}`",
+        USAGE, detail=detail,
+    )
 
 
 def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[int, dict, str]:
@@ -1468,14 +1731,22 @@ def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[in
     # Neither status read may stop the release: an unread one leaves its fields unknown in the report.
     unread: list[str] = []
     snapshot = _status(bundle, unread) or {}
+    _check_end_guard(state, state_dir, run, bundle, snapshot, unread)
+    lease_delete_failed = False
     try:
         released = _call("DELETE", "/maint/lease/maintainer", bundle=bundle, run=run)[1]
     except MaintError as exc:
+        lease_delete_failed = True
         released = {"released": False, "error": str(exc)}
+        kind = _fault_kind_for(exc.code, exc.status)
+        if kind is not None and "collect" in state:
+            _set_fault(state, kind=kind, verb="end", code=exc.code, status=exc.status, error=str(exc))
+            with contextlib.suppress(OSError):
+                _save_run(state_dir, state)
     # needs_human as the release leaves it: an interrupted item may reach its attempt cap there.
     # Not after a failed read: a writer that just took ~100 s to answer 524 would take as long
     # again, and the report would wait on it (round-1 review R1-1).
-    after = None if unread else _status(bundle, unread)
+    after = None if (unread or lease_delete_failed) else _status(bundle, unread)
     snapshot["needs_human"] = None if after is None else after.get("needs_human") or []
     items = []
     for item_id in state["taken"]:
@@ -1494,8 +1765,13 @@ def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[in
     folder = run_dir(state_dir, run)
     _write(folder / "report.json", built)
     (folder / "report.md").write_text(markdown, encoding="utf-8")
-    if bundle and (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
-        _pointer(state_dir, bundle).unlink()
+    if not lease_delete_failed:
+        if "collect" in state and state.pop("active_fault", None) is not None:
+            with contextlib.suppress(OSError):
+                _save_run(state_dir, state)
+        if bundle and (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
+            with contextlib.suppress(OSError):
+                _pointer(state_dir, bundle).unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # disk housekeeping never fails the run's report
         built["workspaces_pruned"] = prune_workspaces(state_dir, "runs")
     code = PREFLIGHT if "collect" not in state else NEEDS_HUMAN if built["needs_human"] else OK
@@ -1894,10 +2170,18 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = OK, import_ledger(_bundle(selected), a.ledger.expanduser())
     except (MaintError, workspace.WorkspaceError, OSError) as exc:  # OSError: the writer or a file unreachable
         code = FAILED if isinstance(exc, OSError) else exc.code
+        if a.action in LOOP_FAULT_VERBS:
+            _record_cli_fault(state_dir, selected, verb=a.action, code=code,
+                              status=getattr(exc, "status", None), error=str(exc))
+        detail = getattr(exc, "detail", None)
         if as_json:
             print(json.dumps({"error": str(exc), "status": getattr(exc, "status", None),
-                              "detail": getattr(exc, "detail", None)}, ensure_ascii=False))
+                              "detail": detail}, ensure_ascii=False))
             return code
-        cli._fail(str(exc), help_command=f"ai-wiki maint {a.action} --help", code=code)
+        if isinstance(detail, dict) and detail.get("code") == "premature_end":
+            print(f"ai-wiki: {exc}", file=sys.stderr)
+        help_cmd = (detail["next"] if isinstance(detail, dict) and isinstance(detail.get("next"), str)
+                    and detail["next"] else f"ai-wiki maint {a.action} --help")
+        cli._fail(str(exc), help_command=help_cmd, code=code)
     _print(result, as_json, a.action.replace("-", "_"))
     return code

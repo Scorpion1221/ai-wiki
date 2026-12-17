@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.73 -->
+<!-- ai-wiki:version 0.3.74 -->
 
 # AI Wiki Curating Maintainer
 
@@ -65,7 +65,7 @@ judge none of this. Run `begin` and `propose` with a 600 s tool timeout; rerun a
 
 ## 3. The serial loop
 
-Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 says stop. **Never emit a plain-text progress summary or status update without a tool call while the loop is running**: an assistant message with no tool call ends the Multica run immediately, skipping `maint end` and leaving the lease held. Keep invoking tools until `maint next` exits `10`/`11` (or a §4/§5 failure stop) and `maint end` + the final issue comment/status update complete.
+Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 says stop. The 45-min lease is an idle TTL renewed by every CLI call—not the run deadline: use `remaining_min` from `maint next`/`propose`/`skip`/`park` instead of guessing time left, and never call `maint end` early to "leave margin" while budget, `ready > 0`, and `remaining_min > 10` remain. **Never emit a plain-text progress summary or status update without a tool call while the loop is running**: an assistant message with no tool call ends the Multica run immediately, skipping `maint end` and leaving the lease held. Keep invoking tools until `maint next` exits `10`/`11` (or a §3.4/§4 failure stop) and `maint end` + the final issue comment/status update complete.
 
 ### 3.1 Claim: `ai-wiki -b "$bundle" maint next --json`
 
@@ -267,7 +267,7 @@ ai-wiki -b "$bundle" maint end --run "$run" --format md > "${TMPDIR:-/tmp}/ai-wi
 ```
 
 `end` releases the lease and renders the report from the writer's receipts (exit `0`; `3` new
-needs_human items, still done; `4` never collected). Its first line ends `status=done` or
+needs_human items, still done; `4` never collected). Exit `2` (`premature_end`) means the CLI refused an early stop and kept the lease because work, budget and >10 min remain with no recorded unrecoverable fault: do not post that error or close the issue—run the printed `next` command and resume §3. Its first line ends `status=done` or
 `status=blocked`: the issue status. Only append to that file (`cat >> … <<'EOF'`), at most 5
 lines on notable knowledge changes (concept paths, what changed, copies of a corrected claim left
 for later; never claim verification). Then:
@@ -294,5 +294,6 @@ file again.
   `admin` verbs, token or `~/.ai-wiki/config.json` edits; write `cfg` only as the prompt gives it.
 - No hand-written evidence, no copied secrets, no `stale_after` extension without outside evidence.
 - Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop or bulk-skip `stale` items with repeated/boilerplate `--note`.
+- Never end a turn with a plain-text progress update without a tool call before `maint end` + issue close, and never voluntarily call `maint end` early while budget, `ready > 0`, and >10 min remain.
 - No subagents, child issues, background model processes, or monitoring, polling and retries
   of your own. A deterministic watchdog pages humans.
