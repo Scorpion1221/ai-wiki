@@ -1109,3 +1109,107 @@ def test_dropping_stale_after_on_decision_respects_180_day_default_gate(gate) ->
     assert refused.status_code == 422, refused.text
     [error] = refused.json()["errors"]
     assert (error["code"], error["path"]) == ("stale_after_needs_new_evidence", decision), error
+
+
+@pytest.mark.parametrize(
+    ("rel", "ctype", "tag"),
+    [
+        ("analytics/paywall-events-contract.md", "Data Source", "data-source"),
+        ("hubs/data-contracts-overview-hub.md", "Hub", "hub"),
+    ],
+)
+def test_data_source_and_hub_default_ttl_queues_attention_at_180_days_with_180d_brief(
+    gate, monkeypatch, rel: str, ctype: str, tag: str
+) -> None:
+    """Data Source and Hub concepts without stale_after are not queued stale at day 90 or 179;
+    at day 180 they queue with the same origin/notice schema and a brief naming the 180-day default."""
+    content = cite(
+        "---\n"
+        f"type: {ctype}\n"
+        f"title: Evergreen {ctype} contract\n"
+        f"description: Durable {ctype} boundary.\n"
+        f"tags: [{tag}]\n"
+        "status: stable\n"
+        "generated: {by: process:ai-wiki-curator, at: '2026-09-17T21:04:00Z'}\n"
+        "confidence: medium\n"
+        "sources:\n"
+        "---\n"
+        "# Summary\n\n"
+        "Evergreen contract recorded.\n",
+        claim="Evergreen contract confirmed.",
+    )
+    res = gate.post(gate.request(gate.put(rel, content)), token="operator")
+    assert res.status_code == 201, res.text
+    fm = parse_document(gate.read(rel)).frontmatter
+    gen_day = date.fromisoformat(str(fm["generated"]["at"])[:10])
+    stale_90 = gen_day + timedelta(days=90)
+    stale_179 = gen_day + timedelta(days=179)
+    stale_180 = gen_day + timedelta(days=180)
+
+    for day in (stale_90, stale_179):
+        specs = {spec["origin"]["path"]: spec for spec in attention.plan(gate.writer, today=day)}
+        assert rel not in specs, f"{ctype} must not be due stale on {day} (gen={gen_day})"
+
+    monkeypatch.setattr(attention, "today", lambda: stale_180)
+    specs = {spec["origin"]["path"]: spec for spec in attention.plan(gate.writer, today=stale_180)}
+    assert rel in specs
+    spec = specs[rel]
+    assert spec["origin"] | {"base": None} == {
+        "kind": "attention",
+        "path": rel,
+        "reason": "stale",
+        "base": None,
+        "stale_on": stale_180.isoformat(),
+        "basis": "default",
+    }
+    decoded_notice = base64.b64decode(spec["files"][0]["content_b64"]).decode("utf-8")
+    assert f"- stale on: {stale_180.isoformat()}\n- basis: default\n" in decoded_notice
+    assert spec["brief"].startswith(f"Stale since {stale_180.isoformat()} (180 days after generation, the default)")
+
+
+@pytest.mark.parametrize(
+    ("rel", "ctype", "tag"),
+    [
+        ("analytics/mid-horizon-data-contract.md", "Data Source", "data-source"),
+        ("hubs/mid-horizon-nav-hub.md", "Hub", "hub"),
+    ],
+)
+def test_dropping_stale_after_on_data_source_and_hub_respects_180_day_default_gate(
+    gate, rel: str, ctype: str, tag: str
+) -> None:
+    """Dropping a declared stale_after set between +90d and +180d on a Data Source or Hub extends
+    its effective stale date to +180d, so bundle-only packets must fail with stale_after_needs_new_evidence."""
+    declared_mid = (datetime.now(UTC).date() + timedelta(days=120)).isoformat()
+    existing_src, _ = ledger_entry(gate)
+    base_doc = cite(
+        "---\n"
+        f"type: {ctype}\n"
+        f"title: Mid horizon {ctype}\n"
+        f"description: {ctype} with 120-day declared stale_after.\n"
+        f"tags: [{tag}]\n"
+        "status: stable\n"
+        "confidence: medium\n"
+        f"stale_after: {declared_mid}\n"
+        "sources:\n"
+        "  - id: seed-existing\n"
+        f"    resource: /{existing_src}\n"
+        "---\n"
+        "# Summary\n\n"
+        "Initial contract.\n",
+        claim="Seeded.",
+    )
+    seeded = gate.post(gate.request(gate.put(rel, base_doc)), token="operator")
+    assert seeded.status_code == 201, seeded.text
+
+    item_id, name = bundle_source_item(gate, rel)
+    dropped = re.sub(r"(?m)^stale_after: .*\n", "", gate.read(rel))
+    request = gate.request(
+        gate.put(rel, cite(dropped, "attention-fix", claim="Still holds.")),
+        work_items=[item_id],
+    )
+    request["evidence"] = {"id": "attention-fix", "item_files": [f"{item_id}/notice.md", f"{item_id}/{name}"]}
+
+    refused = gate.post(request, run="WAIO-1")
+    assert refused.status_code == 422, refused.text
+    [error] = refused.json()["errors"]
+    assert (error["code"], error["path"]) == ("stale_after_needs_new_evidence", rel), error

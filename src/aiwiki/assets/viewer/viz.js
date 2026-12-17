@@ -422,8 +422,8 @@
     if (data.freshness) {
       const b = document.createElement("span");
       b.className = "badge freshness-" + String(data.freshness).toLowerCase();
-      // The 90-day default only ever makes a concept stale (before it, freshness reads unspecified):
-      // say so, to tell it from a declared stale_after.
+      // The type-tiered default (180d Decision/Contract/Data Source/Hub, 90d otherwise) only ever
+      // makes a concept stale (before it, freshness reads unspecified): say so, to tell it from a declared stale_after.
       b.textContent = data.freshness_basis === "default" && data.freshness === "stale"
         ? `${data.freshness} (default)` : data.freshness;
       badges.appendChild(b);

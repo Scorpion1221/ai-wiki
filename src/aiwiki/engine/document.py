@@ -3,7 +3,7 @@
 This module is deliberately small: it parses one concept and derives the two
 read-side signals defined by OKF v0.2.  Freshness is derived, never written: a concept
 without a valid ``stale_after`` goes stale ``default_stale_days(frontmatter)`` after its
-generation (``DEFAULT_EVERGREEN_STALE_DAYS`` for ``Decision``/``Contract``,
+generation (``DEFAULT_EVERGREEN_STALE_DAYS`` for ``Decision``/``Contract``/``Data Source``/``Hub``,
 ``DEFAULT_STALE_DAYS`` otherwise), so the default churns neither Git nor the audit backlog.
 The default is a negative signal only: before it, such a concept reads ``unspecified``, never
 ``fresh``.  Validation policy lives in ``aiwiki.engine.validate`` so consumers can remain
@@ -39,12 +39,13 @@ FRESHNESS_FRESH = "fresh"
 FRESHNESS_STALE = "stale"
 FRESHNESS_UNSPECIFIED = "unspecified"
 
-# Tiered default TTL when a concept declares no valid ``stale_after``: architectural decisions
-# and contracts default to 180 days from ``generated.at``; every other type defaults to 90 days.
-# Only a declared date makes a concept read ``fresh``.
+# Tiered default TTL when a concept declares no valid ``stale_after``: evergreen architectural
+# decisions, contracts, data-source contracts, and cross-directory hubs default to 180 days from
+# ``generated.at``; every other type defaults to 90 days. Only a declared date makes a concept
+# read ``fresh``.
 DEFAULT_STALE_DAYS = 90
 DEFAULT_EVERGREEN_STALE_DAYS = 180
-EVERGREEN_STALE_TYPES: frozenset[str] = frozenset({"Decision", "Contract"})
+EVERGREEN_STALE_TYPES: frozenset[str] = frozenset({"Decision", "Contract", "Data Source", "Hub"})
 BASIS_DECLARED, BASIS_DEFAULT, BASIS_NONE = "declared", "default", "none"
 
 
@@ -298,8 +299,8 @@ def declared_stale_date(frontmatter: dict[str, Any]) -> date | None:
 def default_stale_days(frontmatter: dict[str, Any]) -> int:
     """Default stale TTL in days when ``stale_after`` is absent or invalid.
 
-    ``Decision`` and ``Contract`` concepts default to ``DEFAULT_EVERGREEN_STALE_DAYS`` (180);
-    all other types default to ``DEFAULT_STALE_DAYS`` (90).
+    ``Decision``, ``Contract``, ``Data Source``, and ``Hub`` concepts default to
+    ``DEFAULT_EVERGREEN_STALE_DAYS`` (180); all other types default to ``DEFAULT_STALE_DAYS`` (90).
     """
     raw = frontmatter.get("type")
     if isinstance(raw, str) and raw.strip() in EVERGREEN_STALE_TYPES:

@@ -72,6 +72,11 @@ def test_lint_uses_180_day_default_for_decision_and_contract(tmp_path: Path):
         ("decisions", "old-decision.md", "Decision", day185, ""),
         ("decisions", "declared-decision.md", "Decision", day100, "stale_after: 2020-01-01\n"),
         ("contracts", "old-contract.md", "Contract", day185, ""),
+        ("analytics", "recent-datasource.md", "Data Source", day100, ""),
+        ("analytics", "old-datasource.md", "Data Source", day185, ""),
+        ("analytics", "declared-datasource.md", "Data Source", day100, "stale_after: 2020-01-01\n"),
+        ("hubs", "recent-hub.md", "Hub", day100, ""),
+        ("hubs", "old-hub.md", "Hub", day185, ""),
         ("features", "old-feature.md", "Feature", day100, ""),
     )
     for folder, name, ctype, gen_day, stale_after in fixtures:
@@ -90,5 +95,8 @@ def test_lint_uses_180_day_default_for_decision_and_contract(tmp_path: Path):
         ("decisions/old-decision.md", f"stale since {stale_185} (the 180-day default from generated.at)"),
         ("decisions/declared-decision.md", "stale since 2020-01-01"),
         ("contracts/old-contract.md", f"stale since {stale_185} (the 180-day default from generated.at)"),
+        ("analytics/old-datasource.md", f"stale since {stale_185} (the 180-day default from generated.at)"),
+        ("analytics/declared-datasource.md", "stale since 2020-01-01"),
+        ("hubs/old-hub.md", f"stale since {stale_185} (the 180-day default from generated.at)"),
         ("features/old-feature.md", f"stale since {stale_100_90d} (the 90-day default from generated.at)"),
     }
