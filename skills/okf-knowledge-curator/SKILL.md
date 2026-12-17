@@ -7,7 +7,7 @@ description: >-
   leave generated/verified bookkeeping to the service without faking verification, and hand
   concept edits back to deterministic service gates.
 ---
-<!-- ai-wiki:version 0.3.72 -->
+<!-- ai-wiki:version 0.3.73 -->
 
 # OKF Knowledge Curator
 
@@ -171,7 +171,8 @@ after it). Never present a previous verification as confirmation of a new claim.
 - `deprecated`: historical/superseded; retain for links and history.
 - `stale_after`: absolute date; `fresh` before it, stale when `today >= stale_after`.
   Without it a concept reads `unspecified`, then stale 180 days after `generated.at` for
-  `Decision`/`Contract` or 90 days otherwise (`freshness_basis: default`); never fresh by default.
+  `Decision`/`Contract`/`Data Source`/`Hub` or 90 days otherwise (`freshness_basis: default`);
+  never fresh by default.
 
 Staleness is not a status. A changed source or expired concept remains structurally valid
 but must not be treated as a current fact until re-curated and re-audited. Set and extend
@@ -202,15 +203,15 @@ edited for its evidence) meets all three; never touch a concept only to add them
   optional elsewhere, by the same rule. The evidence date is the newest date the cited evidence
   gives for the concept's main claim (the definition, reading, state or price its title names):
   a comment's time, a frozen commit's time, a document's own date. Evidence that gives no date
-  gets no `stale_after`: the default never reads fresh, so readers fail closed. Take the earliest
-  row that applies to the concept's main claim:
+  gets no `stale_after`: the default never reads fresh, so readers fail closed. Match top-to-bottom
+  and stop at the first row that applies to the concept's main claim:
 
   | Main claim | `stale_after` |
   |---|---|
-  | a `Decision` or `Contract` (architectural rule, data/API contract, archived rollout or winner decision) | the evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim (so readers see `freshness: fresh`), or omit `stale_after` for non-high-risk rules/contracts (180-day evergreen default); never apply the 30-day reading row merely because the decision cites a rollout date or supporting reading |
+  | a `Decision`, `Contract`, `Data Source`, or `Hub` (architectural rule, data/API/telemetry contract, cross-directory hub, archived rollout or winner decision) | the evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim (so readers see `freshness: fresh`), or omit `stale_after` for non-high-risk rules, data contracts and hubs (180-day evergreen default); never habitually write a 30-day or 90-day `stale_after` on these evergreen types merely because they cite a rollout date, design/plan, or supporting reading |
   | a dated reading or snapshot | its window's end (or as-of date) + 30 days |
   | a running experiment | the evidence date + 30 days, or its stated planned end + 7 days if sooner |
-  | a definition, design, plan, feature, playbook, risk, price or release state | the evidence date + 90 days |
+  | a definition, design, plan, feature, playbook, risk, price or release state (other types) | the evidence date + 90 days |
 
   A date already past is right: the concept reads stale until evidence re-dates it. On
   re-curation with new external evidence that updates or reconfirms the main claim, recompute

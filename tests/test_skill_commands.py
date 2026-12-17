@@ -450,39 +450,36 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
 
 
 def test_installed_skills_document_tiered_default_stale_ttl(tmp_path: Path) -> None:
-    """2026-12-09 (0.3.59): Decision and Contract default to 180 days when stale_after is absent,
-    while all other types stay on 90 days; default TTL remains a negative-only signal (never fresh)."""
+    """2026-12-09 (0.3.59) & 2026-12-17 (0.3.73): Decision, Contract, Data Source, and Hub default
+    to 180 days when stale_after is absent, while all other types stay on 90 days; default TTL
+    remains a negative-only signal (never fresh)."""
     rows = skills.install(tmp_path)
     assert {row["status"] for row in rows} == {"installed"}
 
+    evergreen = ("Decision", "Contract", "Data Source", "Hub")
+
     reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
     evidence_gate = _section(reader, "## Evidence gate: status + trust + freshness", "\nUse this order")
-    assert "180 days" in evidence_gate and "Decision" in evidence_gate and "Contract" in evidence_gate
+    assert "180 days" in evidence_gate and all(t in evidence_gate for t in evergreen)
     assert "90 days" in evidence_gate and "never makes a concept fresh" in evidence_gate
 
     maint = " ".join((tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8").split())
-    assert "180 days" in maint and "Decision" in maint and "Contract" in maint and "90 days" in maint
+    assert "180 days" in maint and all(t in maint for t in evergreen) and "90 days" in maint
 
     curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
     fm_section = _section(curator, "## Lifecycle and freshness", "\nStaleness is not a status")
-    assert "180 days" in fm_section and "Decision" in fm_section and "Contract" in fm_section
+    assert "180 days" in fm_section and all(t in fm_section for t in evergreen)
     assert "90 days" in fm_section and "never fresh by default" in fm_section
 
     schema_tpl = " ".join(
         (tmp_path / "okf-knowledge-curator" / "assets" / "templates" / "SCHEMA.md").read_text(encoding="utf-8").split()
     )
-    assert (
-        "180 days" in schema_tpl and "Decision" in schema_tpl and "Contract" in schema_tpl
-        and "90 days" in schema_tpl
-    )
+    assert "180 days" in schema_tpl and all(t in schema_tpl for t in evergreen) and "90 days" in schema_tpl
 
     okf_profile = " ".join(
         (tmp_path / "okf-knowledge-curator" / "references" / "okf-profile.md").read_text(encoding="utf-8").split()
     )
-    assert (
-        "180 days" in okf_profile and "Decision" in okf_profile and "Contract" in okf_profile
-        and "90 days" in okf_profile
-    )
+    assert "180 days" in okf_profile and all(t in okf_profile for t in evergreen) and "90 days" in okf_profile
 
 
 def test_installed_p4_triage_skills_and_prompts_align_multifile_repo_cap_and_stage0_r2(tmp_path: Path) -> None:
@@ -555,37 +552,49 @@ def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason
 
 
 def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stale_attention(tmp_path: Path) -> None:
-    """2026-12-15 (0.3.70): Curator Signals table kept +90d for definitions/decisions so 100/101
-    last-7d Decision/Contract pages carried explicit stale_after (median 88d, 20 <=31d) and 11
-    updated pages landed already stale; 5/6 last-14d attention:skipped triage misses were Stale items."""
+    """2026-12-15 (0.3.70) & 2026-12-17 (0.3.73): Curator Signals table must cover Decision,
+    Contract, Data Source, and Hub in Row 1 with unambiguous top-to-bottom first-match precedence,
+    forbid habitual 30/90-day stale_after on those evergreen types, and reinforce the rule directly
+    in Maintainer §3.2/§3.3."""
     rows = skills.install(tmp_path)
     assert {row["status"] for row in rows} == {"installed"}
 
     curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
     signals = _section(curator, "- **`stale_after`.**", "\n- **Supersession.**")
-    assert "`Decision` or `Contract`" in signals
+    for token in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"):
+        assert token in signals
+    assert "Take the earliest row" not in signals
+    assert "first row that applies" in signals
     assert (
         "evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim"
         in signals
     )
     assert "freshness: fresh" in signals
-    assert "omit `stale_after` for non-high-risk rules/contracts" in signals
-    assert "never apply the 30-day reading row" in signals
-    # Decision/Contract row must precede the 30-day reading row under earliest-row-wins precedence.
-    assert signals.index("`Decision` or `Contract`") < signals.index("a dated reading or snapshot")
+    assert "omit `stale_after`" in signals
+    assert "30-day or 90-day" in signals
+    # Evergreen row must precede the 30-day reading row under top-to-bottom first-match precedence.
+    assert signals.index("`Data Source`") < signals.index("a dated reading or snapshot")
+    assert signals.index("`Hub`") < signals.index("a dated reading or snapshot")
     assert "plan" in signals and "90 days" in signals
     assert "expired `stale_after`" in signals
     assert "stale_after_needs_new_evidence" in signals
 
     maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
     stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
+    assert all(t in stale_bullet for t in ("Decision", "Contract", "Data Source", "Hub"))
     assert "cited frozen sources" in stale_bullet
     assert "keeping `stale_after` as it was" in stale_bullet
     assert "insufficient_evidence" in stale_bullet
 
     evidence = _section(maint, "**Evidence boundary.**", "\n### 3.3 Curate")
+    assert all(t in evidence for t in ("Decision", "Contract", "Data Source", "Hub"))
+    assert "180 days" in evidence and "30/90-day" in evidence
     assert "recompute an expired `stale_after`" in evidence
     assert "stale_after_needs_new_evidence" in evidence
+
+    curate = _section(maint, "### 3.3 Curate", "\n### 3.4 Validate")
+    assert all(t in curate for t in ("Decision", "Contract", "Data Source", "Hub"))
+    assert "+180d" in curate and "omitted" in curate
 
 
 def test_installed_maintainer_skill_forbids_stale_skip_loops_and_aligns_batch_source_id(tmp_path: Path) -> None:
