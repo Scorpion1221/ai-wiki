@@ -208,7 +208,7 @@ edited for its evidence) meets all three; never touch a concept only to add them
 
   | Main claim | `stale_after` |
   |---|---|
-  | a `Decision`, `Contract`, `Data Source`, or `Hub` (architectural rule, data/API/telemetry contract, cross-directory hub, archived rollout or winner decision) | the evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim (so readers see `freshness: fresh`), or omit `stale_after` for non-high-risk rules, data contracts and hubs (180-day evergreen default); never habitually write a 30-day or 90-day `stale_after` on these evergreen types merely because they cite a rollout date, design/plan, or supporting reading |
+  | a `Decision`, `Contract`, `Data Source`, or `Hub` (architectural rule, data/API/telemetry contract, cross-directory hub, archived rollout or winner decision — unless its main claim is itself a dated reading/snapshot, in which case use row 2) | the evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim (so readers see `freshness: fresh`), or omit `stale_after` for non-high-risk rules, data contracts and hubs (180-day evergreen default); never habitually write a 30-day or 90-day `stale_after` on these evergreen types merely because they cite a rollout date, design/plan, or supporting reading |
   | a dated reading or snapshot | its window's end (or as-of date) + 30 days |
   | a running experiment | the evidence date + 30 days, or its stated planned end + 7 days if sooner |
   | a definition, design, plan, feature, playbook, risk, price or release state (other types) | the evidence date + 90 days |

@@ -141,10 +141,10 @@ Hold each to the evidence boundary:
   own primary defining identifier grounded in cited evidence, and never mark a concept `corrected`
   solely to trim a harmless search alias when every material claim is already supported. Unverified,
   the note naming the evidence part: a `stale_after` on evidence with no date (a reading would read
-  fresh too long; one later than that skill's date rule gives is corrected to the earlier date); a
+  fresh too long; one later than the date rule — +180d evergreen `Decision`/`Contract`/`Data Source`/`Hub`,
+  +30d dated readings/running experiments, +90d other types — is corrected to the earlier date); a
   `description` past the body's latest state or its evidence boundary; a stable concept the body or
-  its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or
-  `stale_after` is no verdict.
+  its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or `stale_after` is no verdict.
 
 - **`type: Hub` navigation pages:** check each `derived_concept` target in `$WS`: every linked
   target must exist and its navigation summary must stay within the target's title, description

@@ -572,12 +572,18 @@ def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stal
     assert "freshness: fresh" in signals
     assert "omit `stale_after`" in signals
     assert "30-day or 90-day" in signals
+    assert "unless its main claim is itself a dated reading/snapshot" in signals
     # Evergreen row must precede the 30-day reading row under top-to-bottom first-match precedence.
-    assert signals.index("`Data Source`") < signals.index("a dated reading or snapshot")
-    assert signals.index("`Hub`") < signals.index("a dated reading or snapshot")
+    for token in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"):
+        assert signals.index(token) < signals.index("a dated reading or snapshot")
     assert "plan" in signals and "90 days" in signals
     assert "expired `stale_after`" in signals
     assert "stale_after_needs_new_evidence" in signals
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    auditor_signals = _section(auditor, "- okf-knowledge-curator's Signals", "\n- **`type: Hub`")
+    assert "+180d" in auditor_signals and "+30d" in auditor_signals and "+90d" in auditor_signals
+    assert all(t in auditor_signals for t in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"))
 
     maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
     stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
