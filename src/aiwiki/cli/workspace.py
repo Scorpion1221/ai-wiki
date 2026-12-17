@@ -1023,20 +1023,32 @@ def run(a, bundle: str | None) -> int:
             _print(result, a.json, name="validation",
                    fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint"))
             return verdict_code(result)
-    code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
+    try:
+        code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
+    except (WorkspaceError, OSError) as exc:
+        if not a.dry_run:
+            from aiwiki.cli import maint
+
+            st_dir = Path(a.state_dir).expanduser().resolve()
+            maint.record_propose_exception(st_dir, request, exc, root=root, bundle=state["bundle"])
+        raise
     if not a.dry_run:
         from aiwiki.cli import maint
 
         st_dir = Path(a.state_dir).expanduser().resolve()
-        maint.record(st_dir, request, code, result)  # for the run's report
+        maint.record(st_dir, request, code, result, root=root, bundle=state["bundle"])  # for the run's report
         if code == OK and request.get("work_items"):
             hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="propose",
                                     state_dir=st_dir)
             if hint:
                 result = {**result, "batch_hint": hint}
+        if request.get("work_items"):
+            rem_min = maint.run_remaining_min(root, state["bundle"], state_dir=st_dir)
+            if rem_min is not None:
+                result = {**result, "remaining_min": rem_min}
     _print(result, a.json, name="changeset", fields=(
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
-        "run_should_continue", "hint", "batch_hint", "error", "detail", "park", "workspace"))
+        "run_should_continue", "hint", "batch_hint", "remaining_min", "error", "detail", "park", "workspace"))
     return code
 
 
