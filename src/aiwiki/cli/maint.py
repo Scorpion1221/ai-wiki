@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -682,9 +683,22 @@ def _fault_text(result: dict, fallback: str) -> str:
     return fallback
 
 
+def _fault_kind_for(code: int, status: object) -> str | None:
+    """Map an exit code + HTTP status to an unrecoverable fault kind, excluding 4xx client errors."""
+    if code == PREFLIGHT:
+        return "auth_failed"
+    is_5xx = isinstance(status, int) and not isinstance(status, bool) and status >= 500
+    if code == FAILED and (status is None or is_5xx):
+        return "service_error"
+    return None
+
+
 def _record_cli_fault(state_dir: Path, bundle: str | None, *, verb: str, code: int, status: int | None,
                       error: str) -> None:
     """Persist an unrecovered loop-verb service/auth failure into the active run's ``run.json``."""
+    kind = _fault_kind_for(code, status)
+    if kind is None:
+        return
     with contextlib.suppress(Exception):
         current = _current(state_dir, bundle)
         run = current.get("run")
@@ -693,7 +707,6 @@ def _record_cli_fault(state_dir: Path, bundle: str | None, *, verb: str, code: i
         state = _read(run_dir(state_dir, run) / "run.json")
         if state is None or "collect" not in state:
             return
-        kind = "auth_failed" if code == PREFLIGHT else "service_error"
         _set_fault(state, kind=kind, verb=verb, code=code, status=status, error=error)
         _save_run(state_dir, state)
 
@@ -704,7 +717,9 @@ def record_propose_exception(state_dir: Path, request: dict, exc: Exception, *,
     from aiwiki.cli import workspace
 
     code = FAILED if isinstance(exc, OSError) else getattr(exc, "code", FAILED)
-    if code not in (FAILED, PREFLIGHT, workspace.PREFLIGHT):
+    status = None if isinstance(exc, OSError) else getattr(exc, "status", None)
+    kind = _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code, status)
+    if kind is None:
         return
     with contextlib.suppress(Exception):
         resolved_dir, run = state_dir, request.get("run")
@@ -722,8 +737,7 @@ def record_propose_exception(state_dir: Path, request: dict, exc: Exception, *,
         state = _read(run_dir(resolved_dir, run) / "run.json")
         if state is None or "collect" not in state:
             return
-        kind = "auth_failed" if code in (PREFLIGHT, workspace.PREFLIGHT) else "service_error"
-        _set_fault(state, kind=kind, verb="propose", code=code, status=getattr(exc, "status", None), error=str(exc))
+        _set_fault(state, kind=kind, verb="propose", code=code, status=status, error=str(exc))
         _save_run(resolved_dir, state)
 
 
@@ -801,13 +815,11 @@ def record(state_dir: Path, request: dict, code: int, result: dict, *,
         _set_fault(state, kind="quota_exhausted", verb="propose", code=code,
                    status=result.get("http_status") or 429, error=_fault_text(result, "propose rate limited"))
         dirty = True
-    elif code == workspace.PREFLIGHT:
-        _set_fault(state, kind="auth_failed", verb="propose", code=code,
-                   status=result.get("http_status"), error=_fault_text(result, "propose authentication failed"))
-        dirty = True
-    elif code == FAILED:
-        _set_fault(state, kind="service_error", verb="propose", code=code,
-                   status=result.get("http_status"), error=_fault_text(result, "propose failed"))
+    elif (kind := _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code,
+                                  result.get("http_status"))) is not None:
+        fallback = "propose authentication failed" if kind == "auth_failed" else "propose failed"
+        _set_fault(state, kind=kind, verb="propose", code=code,
+                   status=result.get("http_status"), error=_fault_text(result, fallback))
         dirty = True
     if dirty:
         _save_run(resolved_dir, state)
@@ -1726,9 +1738,9 @@ def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[in
     except MaintError as exc:
         lease_delete_failed = True
         released = {"released": False, "error": str(exc)}
-        if exc.code in (FAILED, PREFLIGHT) and "collect" in state:
-            _set_fault(state, kind="auth_failed" if exc.code == PREFLIGHT else "service_error",
-                       verb="end", code=exc.code, status=exc.status, error=str(exc))
+        kind = _fault_kind_for(exc.code, exc.status)
+        if kind is not None and "collect" in state:
+            _set_fault(state, kind=kind, verb="end", code=exc.code, status=exc.status, error=str(exc))
             with contextlib.suppress(OSError):
                 _save_run(state_dir, state)
     # needs_human as the release leaves it: an interrupted item may reach its attempt cap there.
@@ -2158,7 +2170,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = OK, import_ledger(_bundle(selected), a.ledger.expanduser())
     except (MaintError, workspace.WorkspaceError, OSError) as exc:  # OSError: the writer or a file unreachable
         code = FAILED if isinstance(exc, OSError) else exc.code
-        if a.action in LOOP_FAULT_VERBS and code in (FAILED, PREFLIGHT):
+        if a.action in LOOP_FAULT_VERBS:
             _record_cli_fault(state_dir, selected, verb=a.action, code=code,
                               status=getattr(exc, "status", None), error=str(exc))
         detail = getattr(exc, "detail", None)
@@ -2166,6 +2178,8 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             print(json.dumps({"error": str(exc), "status": getattr(exc, "status", None),
                               "detail": detail}, ensure_ascii=False))
             return code
+        if isinstance(detail, dict) and detail.get("code") == "premature_end":
+            print(f"ai-wiki: {exc}", file=sys.stderr)
         help_cmd = (detail["next"] if isinstance(detail, dict) and isinstance(detail.get("next"), str)
                     and detail["next"] else f"ai-wiki maint {a.action} --help")
         cli._fail(str(exc), help_command=help_cmd, code=code)

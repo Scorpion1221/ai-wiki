@@ -52,11 +52,12 @@ OK, USAGE, PREFLIGHT, REJECTED, CONFLICT, TRANSIENT, RATE_LIMITED = 0, 2, 4, 6, 
 
 
 class WorkspaceError(Exception):
-    """A verb that cannot run; ``code`` is its exit code."""
+    """A verb that cannot run; ``code`` is its exit code and ``status`` its HTTP status when remote."""
 
-    def __init__(self, message: str, code: int = USAGE):
+    def __init__(self, message: str, code: int = USAGE, *, status: int | None = None):
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 def _sha(data: bytes) -> str:
@@ -81,7 +82,7 @@ def _write(path: Path, data: bytes) -> None:
 def _failed(what: str, status: int, body: bytes) -> WorkspaceError:
     detail = _json(body).get("detail")
     return WorkspaceError(f"{what} answered {status}" + (f": {detail}" if isinstance(detail, str) else ""),
-                          PREFLIGHT if status in (401, 403) else 1)
+                          PREFLIGHT if status in (401, 403) else 1, status=status)
 
 
 # --- the workspace on disk --------------------------------------------------------------
@@ -624,7 +625,10 @@ def _item_evidence(root: Path, bundle: str, item_id: str, *,
         if _sha(data) != sha:
             status, _headers, data = cli._http("GET", f"/maint/items/{item_id}/files/{quote(name, safe='')}",
                                                bundle=bundle)
-            if status != 200 or _sha(data) != sha:
+            if status != 200:
+                raise WorkspaceError(f"evidence {item_id}/{name} could not be fetched intact ({status})",
+                                     PREFLIGHT if status in (401, 403) else 1, status=status)
+            if _sha(data) != sha:
                 raise WorkspaceError(f"evidence {item_id}/{name} could not be fetched intact ({status})", 1)
             _write(cached, data)
         files.append(changeset.EvidenceFile(f"{item_id}/{name}", data, entry.get("origin") or {}))
@@ -997,40 +1001,42 @@ def run(a, bundle: str | None) -> int:
         diffs = {rel: _diff(_read(base / rel), _read(root / rel), rel) for rel in changes(root, state)[0]}
         print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
         return OK
-    with _locked(root):  # built and judged on one base: a pull waits, never half way through either
-        state = load(root)
-        request, evidence = build(root, state, **_changeset_options(a))
-        if a.cmd == "workspace":  # diff --stamped
-            result = judge(root, state, request, evidence)
-            if result["status"] == "rejected":
-                _print(result, a.json, name="validation", fields=("status", "http_status"))
-                return verdict_code(result)
-            diffs = {rel: _diff(_read(base / rel), text, rel) for rel, text in result["files"].items()}
-            print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
-            return OK
-        if a.cmd == "validate":
-            result = judge(root, state, request, evidence)
-            _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
-            if result.get("status") == "would_apply" and request.get("work_items"):
-                from aiwiki.cli import maint
-
-                dep_ops = sum(1 for entry in request.get("files") or ()
-                              if isinstance(entry, dict) and entry.get("op") == "deprecate")
-                hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
-                                        changed_files=len(request.get("files") or ()), deprecations=dep_ops)
-                if hint:
-                    result = {**result, "batch_hint": hint}
-            _print(result, a.json, name="validation",
-                   fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint"))
-            return verdict_code(result)
+    request: dict | None = None
     try:
+        with _locked(root):  # built and judged on one base: a pull waits, never half way through either
+            state = load(root)
+            request, evidence = build(root, state, **_changeset_options(a))
+            if a.cmd == "workspace":  # diff --stamped
+                result = judge(root, state, request, evidence)
+                if result["status"] == "rejected":
+                    _print(result, a.json, name="validation", fields=("status", "http_status"))
+                    return verdict_code(result)
+                diffs = {rel: _diff(_read(base / rel), text, rel) for rel, text in result["files"].items()}
+                print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
+                return OK
+            if a.cmd == "validate":
+                result = judge(root, state, request, evidence)
+                _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
+                if result.get("status") == "would_apply" and request.get("work_items"):
+                    from aiwiki.cli import maint
+
+                    dep_ops = sum(1 for entry in request.get("files") or ()
+                                  if isinstance(entry, dict) and entry.get("op") == "deprecate")
+                    hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
+                                            changed_files=len(request.get("files") or ()), deprecations=dep_ops)
+                    if hint:
+                        result = {**result, "batch_hint": hint}
+                _print(result, a.json, name="validation",
+                       fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint"))
+                return verdict_code(result)
         code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
     except (WorkspaceError, OSError) as exc:
-        if not a.dry_run:
+        if a.cmd == "propose" and not a.dry_run:
             from aiwiki.cli import maint
 
             st_dir = Path(a.state_dir).expanduser().resolve()
-            maint.record_propose_exception(st_dir, request, exc, root=root, bundle=state["bundle"])
+            maint.record_propose_exception(st_dir, request or {"run": getattr(a, "run", None)}, exc,
+                                           root=root, bundle=state["bundle"])
         raise
     if not a.dry_run:
         from aiwiki.cli import maint
