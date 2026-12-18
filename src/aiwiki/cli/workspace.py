@@ -1017,17 +1017,26 @@ def run(a, bundle: str | None) -> int:
             if a.cmd == "validate":
                 result = judge(root, state, request, evidence)
                 _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
-                if result.get("status") == "would_apply" and request.get("work_items"):
+                v_loop_hint: str | None = None
+                if result.get("status") in ("would_apply", "noop") and request.get("work_items"):
                     from aiwiki.cli import maint
 
-                    dep_ops = sum(1 for entry in request.get("files") or ()
-                                  if isinstance(entry, dict) and entry.get("op") == "deprecate")
-                    hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
-                                            changed_files=len(request.get("files") or ()), deprecations=dep_ops)
-                    if hint:
-                        result = {**result, "batch_hint": hint}
+                    if result.get("status") == "would_apply":
+                        dep_ops = sum(1 for entry in request.get("files") or ()
+                                      if isinstance(entry, dict) and entry.get("op") == "deprecate")
+                        hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
+                                                changed_files=len(request.get("files") or ()), deprecations=dep_ops)
+                        if hint:
+                            result = {**result, "batch_hint": hint}
+                    v_loop_hint = maint.loop_hint(root, state["bundle"])
+                    if v_loop_hint:
+                        result = {**result, "loop_hint": v_loop_hint}
                 _print(result, a.json, name="validation",
-                       fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint"))
+                       fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint", "loop_hint"))
+                if v_loop_hint:
+                    from aiwiki.cli import maint
+
+                    maint.emit_loop_hint(v_loop_hint, as_json=a.json, in_stdout="loop_hint" in result)
                 return verdict_code(result)
         code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
     except (WorkspaceError, OSError) as exc:
@@ -1038,6 +1047,7 @@ def run(a, bundle: str | None) -> int:
             maint.record_propose_exception(st_dir, request or {"run": getattr(a, "run", None)}, exc,
                                            root=root, bundle=state["bundle"])
         raise
+    p_loop_hint: str | None = None
     if not a.dry_run:
         from aiwiki.cli import maint
 
@@ -1052,9 +1062,19 @@ def run(a, bundle: str | None) -> int:
             rem_min = maint.run_remaining_min(root, state["bundle"], state_dir=st_dir)
             if rem_min is not None:
                 result = {**result, "remaining_min": rem_min}
+            if (code == OK or (code == CONFLICT and result.get("status") == "done")
+                    or result.get("quota_scope") == "deprecations_per_day"):
+                p_loop_hint = maint.loop_hint(root, state["bundle"], state_dir=st_dir)
+                if p_loop_hint:
+                    result = {**result, "loop_hint": p_loop_hint}
     _print(result, a.json, name="changeset", fields=(
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
-        "run_should_continue", "hint", "batch_hint", "remaining_min", "error", "detail", "park", "workspace"))
+        "run_should_continue", "hint", "batch_hint", "loop_hint", "remaining_min", "error", "detail", "park",
+        "workspace"))
+    if p_loop_hint:
+        from aiwiki.cli import maint
+
+        maint.emit_loop_hint(p_loop_hint, as_json=a.json, in_stdout="loop_hint" in result)
     return code
 
 

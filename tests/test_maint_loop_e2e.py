@@ -2130,3 +2130,443 @@ def test_maint_end_guard_excludes_4xx_client_errors_and_captures_propose_build_f
         code, rep_s = wiki_json(capsys, "maint", "end", "--run", run_id, "--state-dir", st)
         assert code == 0 and rep_s["lease"]["released"] is True, (run_id, rep_s)
         clock["now"] = clock["now"] + timedelta(minutes=1)
+
+
+# --- post-compaction anti-text-drop loop_hint, safe stderr mirror, orphan-run telemetry (0.3.75) --
+
+
+def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
+    loop, capsys, monkeypatch,
+) -> None:
+    """2026-12-18 (0.3.75): 5/38 (and 3/4 post-0.3.74) scheduled Maintainer runs dropped on plain-text
+    progress updates 0.8-11.1m after Claude Code context compaction without calling `maint end`, right
+    after `maint next`, `validate`, or `propose`. All 6 loop verbs must surface `[KEEP LOOPING]`
+    `loop_hint` on stdout and mirror it to stderr while budget, work, and >10m remain, staying silent
+    on terminal/fault/dry-run/standalone/near-deadline edges and never starving `_fit_brief` files."""
+    from datetime import UTC, datetime, timedelta
+
+    st = Path(loop["st"])
+    start = datetime(2026, 12, 18, 2, 0, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    for n in range(1, 7):
+        enqueue(loop, f"repo:lh#{n}", f"Boundary {n} is {n * 10}.\n")
+
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-LH", "--max-items", "5", "--deadline", "150m",
+                        "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0
+
+    def run_both(*args) -> tuple[int, str, str]:
+        capsys.readouterr()
+        rc = cli.main(["-b", "kb-a", *(str(a) for a in args)])
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err
+
+    def parse_json_tail(raw: str) -> dict:
+        return json.loads(raw[raw.index("{"):])
+
+    # 1. maint next (JSON & TOON): emits loop_hint in stdout AND mirrors [KEEP LOOPING] status=running to stderr.
+    clock["now"] = start + timedelta(minutes=40)  # 110m left
+    rc, out, err = run_both("maint", "next", "--state-dir", st, "--json")
+    assert rc == 0
+    n1 = parse_json_tail(out)
+    assert "loop_hint" in n1 and "[KEEP LOOPING] status=running" in n1["loop_hint"], n1
+    assert "110m left" in n1["loop_hint"] and "1/5 taken" in n1["loop_hint"] and "ready=5" in n1["loop_hint"]
+    assert "NEVER emit text without a tool call" in n1["loop_hint"] and "`" not in n1["loop_hint"]
+    assert n1["loop_hint"] in err, err
+    ws = Path(n1["commands"][0].split()[3])
+    # Resuming same item in TOON mode also surfaces loop_hint in stdout & stderr.
+    rc, nt_out, nt_err = run_both("maint", "next", "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in nt_out and "[KEEP LOOPING] status=running" in nt_out
+    assert "[KEEP LOOPING]" in nt_err
+
+    # 2. validate (would_apply JSON & TOON, noop, rejected, standalone --upload): covers WAIO-9149 drop point!
+    assert wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "Loop hint probe",
+                "--description", "Checks post-compaction loop_hint across verbs", "--tags", "metric",
+                "--source-id", "lh-1")[0] == 0
+    with (ws / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("Boundary 1 is 10.[^lh-1]\n\n[^lh-1]: lh#1\n")
+
+    rc, v_out, v_err = run_both("validate", "--dir", ws, "--item", n1["item"], "--json")
+    assert rc == 0
+    vj = parse_json_tail(v_out)
+    assert "loop_hint" in vj and "[KEEP LOOPING] status=running" in vj["loop_hint"], vj
+    assert vj["loop_hint"] in v_err, v_err
+
+    rc, vt_out, vt_err = run_both("validate", "--dir", ws, "--item", n1["item"])
+    assert rc == 0 and "loop_hint:" in vt_out and "[KEEP LOOPING] status=running" in vt_out, vt_out
+    assert "[KEEP LOOPING] status=running" in vt_err, vt_err
+
+    # validate status=='noop' with --item still emits loop_hint; standalone --upload emits NONE.
+    from aiwiki.cli import workspace as ws_cli
+
+    real_judge = ws_cli.judge
+    monkeypatch.setattr(ws_cli, "judge", lambda *a, **k: {"status": "noop", "http_status": 200})
+    rc, vn_out, vn_err = run_both("validate", "--dir", ws, "--item", n1["item"], "--json")
+    monkeypatch.setattr(ws_cli, "judge", real_judge)
+    assert rc == 0
+    vnj = parse_json_tail(vn_out)
+    assert "loop_hint" in vnj and vnj["loop_hint"] in vn_err
+
+    up_file = loop["tmp"] / "standalone-upload.md"
+    up_file.write_text("Standalone upload evidence.\n", encoding="utf-8")
+    rc, vu_out, vu_err = run_both("validate", "--dir", ws, "--upload", up_file, "--source-id", "lh-1", "--json")
+    assert rc == 0 and "loop_hint" not in parse_json_tail(vu_out) and "KEEP LOOPING" not in vu_err
+
+    # validate rejected & propose --dry-run must NOT emit loop_hint (stdout or stderr).
+    saved_probe = (ws / PROBE).read_text(encoding="utf-8")
+    (ws / PROBE).write_text("---\ntitle: [broken\n---\nbody\n", encoding="utf-8")
+    rc, vb_out, vb_err = run_both("validate", "--dir", ws, "--item", n1["item"], "--json")
+    (ws / PROBE).write_text(saved_probe, encoding="utf-8")
+    assert rc == 6 and "loop_hint" not in parse_json_tail(vb_out) and "KEEP LOOPING" not in vb_err
+
+    rc, pd_out, pd_err = run_both("propose", "--dry-run", "--dir", ws, "--item", n1["item"], "--state-dir", st,
+                                  "--json")
+    assert rc == 0 and "loop_hint" not in parse_json_tail(pd_out) and "KEEP LOOPING" not in pd_err
+
+    # 3. propose (deprecation-only 429, CONFLICT+done vs CONFLICT+rejected, TOON OK, JSON OK, standalone --upload):
+    real_propose = ws_cli.propose
+    monkeypatch.setattr(
+        ws_cli, "propose",
+        lambda *a, **k: (ws_cli.REJECTED, {
+            "status": "rejected", "http_status": 429, "quota_scope": "deprecations_per_day",
+            "run_should_continue": True, "errors": [{"code": "rate_limited", "limit": "deprecations_per_day"}],
+        }),
+    )
+    rc, dep_out, dep_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
+    assert rc == ws_cli.REJECTED
+    dep_j = parse_json_tail(dep_out)
+    assert "loop_hint" in dep_j and "[KEEP LOOPING] status=running" in dep_j["loop_hint"]
+    assert dep_j["loop_hint"] in dep_err
+
+    # CONFLICT + status=='done' (committed with pull conflict) -> emits loop_hint; CONFLICT + rejected -> silent.
+    monkeypatch.setattr(
+        ws_cli, "propose",
+        lambda *a, **k: (ws_cli.CONFLICT, {"id": "j-conf-done", "status": "done", "http_status": 200}),
+    )
+    rc, cd_out, cd_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
+    assert rc == ws_cli.CONFLICT
+    cd_j = parse_json_tail(cd_out)
+    assert "loop_hint" in cd_j and cd_j["loop_hint"] in cd_err
+
+    monkeypatch.setattr(
+        ws_cli, "propose",
+        lambda *a, **k: (ws_cli.CONFLICT, {"status": "rejected", "http_status": 409, "errors": [{"code": "conflict"}]}),
+    )
+    rc, cr_out, cr_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
+    assert rc == ws_cli.CONFLICT
+    assert "loop_hint" not in parse_json_tail(cr_out) and "KEEP LOOPING" not in cr_err
+
+    # Standalone propose (--upload, no --item) must NOT emit loop_hint even on OK.
+    monkeypatch.setattr(ws_cli, "propose", lambda *a, **k: (ws_cli.OK, {"id": "j-up", "status": "done"}))
+    rc, pu_out, pu_err = run_both("propose", "--dir", ws, "--upload", up_file, "--source-id", "lh-1",
+                                  "--state-dir", st, "--json")
+    assert rc == 0 and "loop_hint" not in parse_json_tail(pu_out) and "KEEP LOOPING" not in pu_err
+    monkeypatch.setattr(ws_cli, "propose", real_propose)
+
+    # Real propose OK in TOON mode surfaces loop_hint in stdout fields AND stderr!
+    rc, pt_out, pt_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in pt_out and "[KEEP LOOPING] status=running" in pt_out, pt_out
+    assert "[KEEP LOOPING] status=running" in pt_err, pt_err
+
+    # 4. maint skip (JSON & TOON): emits loop_hint + stderr.
+    rc, n2_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    n2 = parse_json_tail(n2_out)
+    rc, s_out, s_err = run_both("maint", "skip", n2["item"], "--reason", "out_of_scope", "--state-dir", st, "--json")
+    assert rc == 0
+    sj = parse_json_tail(s_out)
+    assert "loop_hint" in sj and "[KEEP LOOPING] status=running" in sj["loop_hint"] and sj["loop_hint"] in s_err
+
+    rc, n2b_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    n2b = parse_json_tail(n2b_out)
+    rc, st_out, st_err = run_both("maint", "skip", n2b["item"], "--reason", "out_of_scope", "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in st_out and "[KEEP LOOPING] status=running" in st_err
+
+    # 5. maint park (TOON routine model_output -> emits; after active_fault -> suppressed).
+    rc, n3_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    n3 = parse_json_tail(n3_out)
+    rc, pk_out, pk_err = run_both("maint", "park", n3["item"], "--class", "model_output", "--detail", "retry",
+                                  "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in pk_out and "[KEEP LOOPING] status=running" in pk_err
+
+    # 6. maint next tight-brief stderr fallback: when _fit_brief trims loop_hint from stdout, stderr STILL gets it!
+    real_fit = maint._fit_brief
+    monkeypatch.setattr(maint, "_fit_brief", lambda b: {k: v for k, v in real_fit(b).items() if k != "loop_hint"})
+    rc, n4_out, n4_err = run_both("maint", "next", "--state-dir", st, "--json")
+    monkeypatch.setattr(maint, "_fit_brief", real_fit)
+    assert rc == 0
+    n4 = parse_json_tail(n4_out)
+    assert "loop_hint" not in n4 and "[KEEP LOOPING] status=running" in n4_err, (n4, n4_err)
+
+    # Plant an active_fault and park n4 -> loop_hint MUST be suppressed (both stdout & stderr)!
+    rf_lh = maint.run_dir(st, "R-LH") / "run.json"
+    st_data = json.loads(rf_lh.read_text(encoding="utf-8"))
+    st_data["active_fault"] = {"kind": "quota_exhausted", "verb": "propose", "code": 11, "status": 429}
+    rf_lh.write_text(json.dumps(st_data), encoding="utf-8")
+    rc, pkf_out, pkf_err = run_both("maint", "park", n4["item"], "--class", "capacity", "--detail", "429",
+                                    "--state-dir", st, "--json")
+    assert rc == 0
+    assert "loop_hint" not in parse_json_tail(pkf_out) and "KEEP LOOPING" not in pkf_err
+    assert wiki_json(capsys, "maint", "end", "--run", "R-LH", "--state-dir", st)[0] == 0
+    # After maint end, ended-run workspace must NOT emit loop_hint (validate/propose).
+    assert maint.loop_hint(ws, "kb-a", state_dir=st) is None
+
+    # 7. Real E2E `maint split` in a 2-item batch when last_ready == 0 (R1-2):
+    #    splitting item A creates 2 ready children AND persists state['last_ready']=2 so closing item B
+    #    (open_items -> []) STILL emits loop_hint (both TOON split and JSON skip)!
+    items_root = loop["gate"].writer / ".okf" / "maint" / "items"
+    for p in items_root.glob("it_*/item.json"):
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if d.get("status") in ("ready", "parked"):
+            d["status"] = "skipped"
+            p.write_text(json.dumps(d, indent=2), encoding="utf-8")
+    resp = loop["gate"].client.post(
+        "/maint/items", params={"bundle": "kb-a"}, headers=loop["gate"].headers(), json={
+            "items": [
+                {"origin": {"kind": "repo"}, "topic_key": "repo:split#1", "brief": "repo:split#1", "files": [
+                    {"name": "a.md", "content_b64": base64.b64encode(b"File A.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                    {"name": "b.md", "content_b64": base64.b64encode(b"File B.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                ]},
+                {"origin": {"kind": "repo"}, "topic_key": "repo:split#2", "brief": "repo:split#2", "files": [
+                    {"name": "c.md", "content_b64": base64.b64encode(b"File C.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                ]},
+            ]},
+    )
+    assert resp.status_code == 200, resp.text
+    two_file, batch_peer = resp.json()["items"][0]["id"], resp.json()["items"][1]["id"]
+
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-SPLIT", "--max-items", "10", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
+    rc, sp_n1_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    assert rc == 0, sp_n1_out
+    rc, sp_n2_out, _ = run_both("maint", "next", "--batch", "--state-dir", st, "--json")
+    assert rc == 0, sp_n2_out
+    sp_n2 = parse_json_tail(sp_n2_out)
+    assert sp_n2["ready"] == 0  # last_ready is 0 while holding both two_file and batch_peer!
+    rc, sp_out, sp_err = run_both("maint", "split", two_file, "--group", "a.md", "--group", "b.md",
+                                  "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in sp_out and "ready=2" in sp_out and "[KEEP LOOPING]" in sp_err, (sp_out, sp_err)
+    # R1-2: state['last_ready'] was persisted as 2 -> closing batch_peer (open_items -> []) STILL emits loop_hint!
+    rf_sp = maint.run_dir(st, "R-SPLIT") / "run.json"
+    assert json.loads(rf_sp.read_text(encoding="utf-8")).get("last_ready") == 2
+    rc, peer_out, peer_err = run_both("maint", "skip", batch_peer, "--reason", "out_of_scope",
+                                      "--state-dir", st, "--json")
+    assert rc == 0
+    peer_j = parse_json_tail(peer_out)
+    assert "loop_hint" in peer_j and "ready=2" in peer_j["loop_hint"] and peer_j["loop_hint"] in peer_err
+    clock["now"] = clock["now"] + timedelta(minutes=145)
+    assert wiki_json(capsys, "maint", "end", "--run", "R-SPLIT", "--state-dir", st)[0] == 0
+
+    # 8. Boundary tests via unit helpers on run.json state.
+    base_state = {
+        "run": "R-EDGE-LH", "bundle": "kb-a", "collect": {"inbox": {"status": "ok"}},
+        "taken": ["it_1", "it_2"], "max_items": 5,
+        "deadline": maint._iso(clock["now"] + timedelta(seconds=601)),
+        "stopped": None, "last_ready": 10, "open_items": [],
+    }
+    # 601s > 600s -> emitted; 600s <= 600s -> suppressed!
+    h601 = maint._loop_hint_text(base_state)
+    assert h601 and "[KEEP LOOPING] status=running" in h601 and "10m left" in h601
+    assert maint._loop_hint_text({**base_state, "deadline": maint._iso(clock["now"] + timedelta(seconds=600))}) is None
+    # Missing collect / stopped / active_fault -> suppressed.
+    no_collect = {k: v for k, v in base_state.items() if k != "collect"}
+    assert maint._loop_hint_text(no_collect) is None
+    for stp in ("queue_empty", "budget", "deadline"):
+        assert maint._loop_hint_text({**base_state, "stopped": stp}) is None
+    for fk in ("quota_exhausted", "auth_failed", "service_error"):
+        assert maint._loop_hint_text({**base_state, "active_fault": {"kind": fk}}) is None
+    # Budget exhausted (taken == max_items): open_count=0 suppressed, open_count=1 STILL emitted!
+    at_cap = {**base_state, "taken": [f"it_{i}" for i in range(5)]}
+    assert maint._loop_hint_text(at_cap, open_count=0) is None
+    assert maint._loop_hint_text(at_cap, open_count=1) is not None
+    # Queue empty (ready == 0): open_count=0 suppressed, open_count=1 STILL emitted!
+    no_ready = {**base_state, "last_ready": 0}
+    assert maint._loop_hint_text(no_ready, ready=0, open_count=0) is None
+    assert maint._loop_hint_text(no_ready, ready=0, open_count=1) is not None
+    # Split children count as ready even when last_ready == 0.
+    assert maint._loop_hint_text(no_ready, ready=2, open_count=0) is not None
+
+    # 9. _fit_brief trims loop_hint BEFORE batch_hint, triage_hints, and files while keeping <= BRIEF_BYTES.
+    long_ws = "/home/ubuntu/.ai-wiki/state/runs/00000000-0000-7000-8000-000000000001/ws"
+    tight = {
+        "item": "it_111111111111", "topic_key": "repo:t#1", "origin": "repo", "priority": 60,
+        "brief": "x" * 120, "resumed": False, "attempts": {"started": 1, "counted": 0},
+        "ready": 500,
+        "budget": {"taken": 1, "max_items": 150, "deadline": "2099-01-01T00:00:00Z", "remaining_min": 120},
+        "batch": {"open": ["it_111111111111"], "size": 1},
+        "loop_hint": "[KEEP LOOPING] status=running " + "L" * 450,
+        "batch_hint": "Batch 1/3..6 (ready=500): " + "B" * 300,
+        "triage_hints": ["Multi-file repo (3 files): check every frozen file."],
+        "evidence_dir": f"{long_ws}/.ai-wiki/items/it_111111111111",
+        "files_total": 3,
+        "files": [{"name": f"very-long-frozen-evidence-filename-number-{i}.md", "bytes": 2048} for i in (1, 2, 3)],
+        "commands": [
+            f"ai-wiki validate --dir {long_ws} --item it_111111111111",
+            f"ai-wiki propose --dir {long_ws} --item it_111111111111",
+            "ai-wiki maint skip it_111111111111 --reason <reason>",
+            "ai-wiki maint next --batch --json",
+        ],
+    }
+    assert len(json.dumps(tight, ensure_ascii=False).encode("utf-8")) > maint.BRIEF_BYTES
+    fitted = maint._fit_brief(tight)
+    assert len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")) <= maint.BRIEF_BYTES
+    assert "loop_hint" not in fitted and "batch_hint" in fitted and "triage_hints" in fitted
+    assert len(fitted["files"]) == 3
+
+
+def test_emit_loop_hint_posix_pipe_safety_preserves_json_on_2to1_and_mirrors_on_pipes() -> None:
+    """Real OS pipe/subprocess test: `--json 2>&1 | python3 -c json.load` (118 historical calls) must
+    NEVER be corrupted by stderr output, while `--json | python3` (separate stderr) MUST mirror
+    `[KEEP LOOPING]` to stderr, and merged TOON avoids duplicate output unless trimmed from stdout."""
+    import os
+    import subprocess
+    import sys
+
+    hint = "[KEEP LOOPING] status=running (100m left, 10/150 taken, ready=500): NEVER emit text without a tool call."
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+
+    def run_probe(as_json: bool, in_stdout: bool, merge_2to1: bool) -> subprocess.CompletedProcess:
+        code = (
+            "import json\n"
+            "from aiwiki.cli import maint\n"
+            f"hint = {hint!r}\n"
+            f"if {as_json!r}:\n"
+            f"    print(json.dumps({{'status': 'done', **({{'loop_hint': hint}} if {in_stdout!r} else {{}})}}))\n"
+            "else:\n"
+            f"    print('status: \"done\"' + ('\\nloop_hint: \"' + hint + '\"' if {in_stdout!r} else ''))\n"
+            f"maint.emit_loop_hint(hint, as_json={as_json!r}, in_stdout={in_stdout!r})\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_2to1 else subprocess.PIPE,
+            text=True, env=env, check=True, timeout=15,
+        )
+
+    # A. Separate pipes (`--json | python3`): stdout is pure JSON AND stderr carries [KEEP LOOPING].
+    sep = run_probe(as_json=True, in_stdout=True, merge_2to1=False)
+    assert json.loads(sep.stdout)["loop_hint"] == hint
+    assert hint in sep.stderr
+
+    # B. Merged `2>&1` (`--json 2>&1 | python3 -c json.load`): MUST stay 100% valid JSON (no extra stderr line!).
+    merged_json = run_probe(as_json=True, in_stdout=True, merge_2to1=True)
+    parsed = json.loads(merged_json.stdout)
+    assert parsed["status"] == "done" and parsed["loop_hint"] == hint
+
+    # B2. Merged `2>&1` even when trimmed from stdout JSON: still MUST NOT corrupt JSON!
+    merged_json_trim = run_probe(as_json=True, in_stdout=False, merge_2to1=True)
+    assert json.loads(merged_json_trim.stdout) == {"status": "done"}
+
+    # C. Merged TOON with loop_hint already in stdout: appears ONCE (no duplication).
+    merged_toon = run_probe(as_json=False, in_stdout=True, merge_2to1=True)
+    assert merged_toon.stdout.count("[KEEP LOOPING]") == 1
+
+    # D. Merged TOON when _fit_brief trimmed loop_hint from stdout: STILL emits once AND flushes stdout
+    #    first so [KEEP LOOPING] lands at the end of the tool output (R1-4).
+    merged_toon_trim = run_probe(as_json=False, in_stdout=False, merge_2to1=True)
+    assert merged_toon_trim.stdout.count("[KEEP LOOPING]") == 1
+    assert merged_toon_trim.stdout.rstrip().endswith(hint), merged_toon_trim.stdout
+
+
+def test_maint_begin_records_previous_unended_run_telemetry(loop, capsys, monkeypatch) -> None:
+    """When a previous run on the same bundle never called `maint end` (plain-text drop or crash),
+    the next `maint begin` records `previous_unended_run` in `run.json` and its output; clean prior
+    runs leave `previous_unended_run` absent."""
+    st = Path(loop["st"])
+    enqueue(loop, "repo:orph#1", "Orphan fact 1.\n")
+    enqueue(loop, "repo:orph#2", "Orphan fact 2.\n")
+
+    # 1. Clean run R-CLEAN (including repeat begin of same run) has NO previous_unended_run.
+    code, b0 = wiki_json(capsys, "maint", "begin", "--run", "R-CLEAN", "--max-items", "5", "--deadline", "5m",
+                         "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0 and "previous_unended_run" not in b0
+    code, b0_rep = wiki_json(capsys, "maint", "begin", "--run", "R-CLEAN", "--max-items", "5", "--deadline", "5m",
+                             "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0 and "previous_unended_run" not in b0_rep
+    assert wiki_json(capsys, "maint", "end", "--run", "R-CLEAN", "--state-dir", st)[0] == 0
+
+    code, b1 = wiki_json(capsys, "maint", "begin", "--run", "R-DROP", "--max-items", "10", "--deadline", "150m",
+                         "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0 and "previous_unended_run" not in b1
+    assert wiki_json(capsys, "maint", "next", "--state-dir", st)[0] == 0
+
+    # Simulate R-DROP dropping without calling maint end (pointer still on R-DROP, lease expires).
+    expire_lease(loop)
+
+    # 2. Next run R-AFTER-DROP detects orphaned R-DROP with has_report=False, taken=1, had_fault=False.
+    code, b2 = wiki_json(capsys, "maint", "begin", "--run", "R-AFTER-DROP", "--max-items", "10", "--deadline", "150m",
+                         "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0
+    prev = b2.get("previous_unended_run")
+    assert prev is not None and prev["run"] == "R-DROP" and prev["has_report"] is False, b2
+    assert prev["taken"] == 1 and prev["max_items"] == 10 and prev["had_fault"] is False, prev
+    saved = json.loads((maint.run_dir(st, "R-AFTER-DROP") / "run.json").read_text(encoding="utf-8"))
+    assert saved["previous_unended_run"] == prev
+
+    # 3. Repeating begin with the same run id preserves previous_unended_run even if the pointer drifted.
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-DRIFT", "bundle": "kb-a"})
+    code, b2_again = wiki_json(capsys, "maint", "begin", "--run", "R-AFTER-DROP", "--max-items", "10",
+                               "--deadline", "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0 and b2_again.get("previous_unended_run") == prev
+
+    # 4. Run whose `maint end` wrote report.json but DELETE lease failed -> next begin records has_report=True,
+    #    had_fault=True so daily health distinguishes a failed lease release from a plain-text drop.
+    real_call = maint._call
+
+    def fail_del(method, route, **kwargs):
+        if (method, route) == ("DELETE", "/maint/lease/maintainer"):
+            raise MaintError("DELETE /maint/lease/maintainer answered 524", status=524)
+        return real_call(method, route, **kwargs)
+
+    # Set short deadline so maint end passes guard cleanly.
+    rf2 = maint.run_dir(st, "R-AFTER-DROP") / "run.json"
+    d2 = json.loads(rf2.read_text(encoding="utf-8"))
+    d2["deadline"] = "2020-01-01T00:00:00Z"
+    rf2.write_text(json.dumps(d2), encoding="utf-8")
+    monkeypatch.setattr(maint, "_call", fail_del)
+    code, rep_df = wiki_json(capsys, "maint", "end", "--run", "R-AFTER-DROP", "--state-dir", st)
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert code == 0 and rep_df["lease"]["released"] is False
+    expire_lease(loop)
+
+    code, b3 = wiki_json(capsys, "maint", "begin", "--run", "R-AFTER-DELFAIL", "--max-items", "10", "--deadline",
+                         "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0
+    prev3 = b3.get("previous_unended_run")
+    assert prev3 is not None and prev3["run"] == "R-AFTER-DROP", b3
+    assert prev3["has_report"] is True and prev3["had_fault"] is True, prev3
+
+    # 5. R1-1: failure before pointer write (_cursor 502) MUST preserve the prior unended run's pointer
+    #    and still surface previous_unended_run on exit 4; failure after pointer write (workspace.pull)
+    #    unlinks only this run's pointer while surfacing previous_unended_run on exit 4.
+    expire_lease(loop)
+    real_cursor = maint._cursor
+    monkeypatch.setattr(maint, "_cursor", lambda *a, **k: (_ for _ in ()).throw(MaintError("cursor 502", status=502)))
+    code, b_curfail = wiki_json(capsys, "maint", "begin", "--run", "R-CURFAIL", "--max-items", "10", "--deadline",
+                                "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    monkeypatch.setattr(maint, "_cursor", real_cursor)
+    assert code == maint.PREFLIGHT and b_curfail["failed"] == "workspace", b_curfail
+    assert (b_curfail.get("previous_unended_run") or {}).get("run") == "R-AFTER-DELFAIL", b_curfail
+    assert (maint._read(maint._pointer(st, "kb-a")) or {}).get("run") == "R-AFTER-DELFAIL"
+
+    from aiwiki.cli import workspace as ws_cli
+
+    real_pull = ws_cli.pull
+    monkeypatch.setattr(ws_cli, "pull", lambda *a, **k: (_ for _ in ()).throw(ws_cli.WorkspaceError("pull boom", 1)))
+    code, b_pullfail = wiki_json(capsys, "maint", "begin", "--run", "R-PULLFAIL", "--max-items", "10", "--deadline",
+                                 "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    monkeypatch.setattr(ws_cli, "pull", real_pull)
+    assert code == maint.PREFLIGHT and b_pullfail["failed"] == "workspace", b_pullfail
+    assert (b_pullfail.get("previous_unended_run") or {}).get("run") == "R-AFTER-DELFAIL", b_pullfail
+    assert not maint._pointer(st, "kb-a").exists()
+
+    # 6. R1-5: malformed non-list `taken` in a corrupted prior run.json never raises TypeError inside begin().
+    corrupt_dir = maint.run_dir(st, "R-CORRUPT")
+    maint._write(corrupt_dir / "run.json", {"run": "R-CORRUPT", "bundle": "kb-a", "taken": 42, "max_items": 10})
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-CORRUPT", "bundle": "kb-a"})
+    prev_corrupt = maint._detect_previous_unended(st, "kb-a", "R-NEXT-OK")
+    assert prev_corrupt is not None and prev_corrupt["run"] == "R-CORRUPT" and prev_corrupt["taken"] is None
