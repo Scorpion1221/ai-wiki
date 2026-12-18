@@ -652,6 +652,93 @@ def run_remaining_min(root: Path, bundle: str | None, *, state_dir: Path | None 
     return _remaining_minutes(found[0].get("deadline"))
 
 
+def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | None = None) -> str | None:
+    """Concise, context-compaction-resistant anti-text-drop guard while work, budget and >10m remain."""
+    if "collect" not in state or state.get("stopped") in STOPPED_TERMINAL:
+        return None
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return None
+    max_items = state.get("max_items")
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return None
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return None
+    taken = len(state.get("taken") or ())
+    eff_open = open_count if open_count is not None else len(state.get("open_items") or ())
+    eff_ready = ready if isinstance(ready, int) and not isinstance(ready, bool) else state.get("last_ready")
+    has_ready = isinstance(eff_ready, int) and not isinstance(eff_ready, bool) and eff_ready > 0
+    if eff_open <= 0 and (taken >= max_items or not has_ready):
+        return None
+    rem_min = max(0, rem_s // 60)
+    ready_part = f", ready={eff_ready}" if isinstance(eff_ready, int) and not isinstance(eff_ready, bool) else ""
+    return (
+        f"[KEEP LOOPING] status=running ({rem_min}m left, {taken}/{max_items} taken{ready_part}): "
+        "NEVER emit text without a tool call (ends run & locks Auditor 6h); "
+        "invoke next tool now, maint end only after exit 10/11."
+    )
+
+
+def loop_hint(root: Path, bundle: str | None, *, state_dir: Path | None = None) -> str | None:
+    """Compute the active run's anti-text-drop ``loop_hint`` for ``validate`` or ``propose`` locally."""
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    return _loop_hint_text(found[0])
+
+
+def _same_stream(a, b) -> bool:
+    """True when two Python streams share the same underlying OS file/pipe (e.g. shell ``2>&1``)."""
+    if a is b:
+        return True
+    try:
+        fa, fb = a.fileno(), b.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if fa == fb:
+        return True
+    try:
+        sa, sb = os.fstat(fa), os.fstat(fb)
+    except OSError:
+        return False
+    return sa.st_ino != 0 and (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def emit_loop_hint(hint: str | None, *, as_json: bool, in_stdout: bool) -> None:
+    """Mirror ``loop_hint`` to stderr whenever safe: survives stdout pipes/captures (``| python3``,
+    ``out=$(...)``, ``> file``) while never corrupting ``--json 2>&1`` or duplicating TOON stdout."""
+    if not hint:
+        return
+    if _same_stream(sys.stdout, sys.stderr) and (as_json or in_stdout):
+        return
+    print(hint, file=sys.stderr)
+
+
+def _detect_previous_unended(state_dir: Path, bundle: str, run: str) -> dict | None:
+    """Record read-only telemetry when ``current-<bundle>.json`` still names a different prior run
+    that never finished ``maint end`` (e.g. a post-compaction plain-text drop or crash)."""
+    prev = _read(_pointer(state_dir, bundle))
+    if not isinstance(prev, dict):
+        return None
+    prev_run = prev.get("run")
+    if not isinstance(prev_run, str) or not prev_run or prev_run == run:
+        return None
+    prev_dir = run_dir(state_dir, prev_run)
+    prev_state = _read(prev_dir / "run.json")
+    info: dict[str, object] = {"run": prev_run, "has_report": (prev_dir / "report.json").is_file()}
+    if isinstance(prev_state, dict):
+        info.update(
+            started_at=prev_state.get("started_at"),
+            taken=len(prev_state.get("taken") or ()),
+            max_items=prev_state.get("max_items"),
+            deadline=prev_state.get("deadline"),
+            stopped=prev_state.get("stopped"),
+            had_fault=bool(prev_state.get("active_fault")),
+        )
+    return info
+
+
 def _set_fault(state: dict, *, kind: str, verb: str, code: int, status: int | None, error: str) -> None:
     state["active_fault"] = {
         "kind": kind,
@@ -1085,6 +1172,10 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     if (lease.get("attention") or {}).get("status") != "not_run" or "attention" not in state:
         state["attention"] = lease.get("attention")
     try:
+        if "previous_unended_run" not in state:
+            prev_unended = _detect_previous_unended(state_dir, bundle, run)
+            if prev_unended is not None:
+                state["previous_unended_run"] = prev_unended
         if "cursors_before" not in state:  # where the run found the cursors, over repeated begins
             state["cursors_before"] = {name: _cursor(bundle, name) for name in COLLECTORS}
         _save_run(state_dir, state)
@@ -1131,6 +1222,7 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
             kind: group["count"] for kind, group in sorted((queue.get("ready_by_origin") or {}).items())},
         **({"quotas": state["quotas"]} if isinstance(state.get("quotas"), dict) else {}),
         **({"status_error": unread[0]} if unread else {}),
+        **({"previous_unended_run": state["previous_unended_run"]} if state.get("previous_unended_run") else {}),
         "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"]),
                    **({"remaining_min": rem_min} if rem_min is not None else {})},
         "record": str(folder / "run.json"),
@@ -1173,6 +1265,8 @@ def _fit_brief(brief: dict) -> dict:
 
     if size() > BRIEF_BYTES and len(brief.get("brief", "")) > 120:
         brief["brief"] = brief["brief"][:120]
+    if size() > BRIEF_BYTES and "loop_hint" in brief:
+        brief.pop("loop_hint", None)
     if size() > BRIEF_BYTES and "batch_hint" in brief:
         brief.pop("batch_hint", None)
     if size() > BRIEF_BYTES and "triage_hints" in brief:
@@ -1188,7 +1282,8 @@ def _fit_brief(brief: dict) -> dict:
     return brief
 
 
-def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tuple[int, dict]:
+def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
+              loop_hint_out: list[str] | None = None) -> tuple[int, dict]:
     """Claim the next item within the run's budget and fetch its evidence into the workspace.
 
     ``batch`` claims one more beside the items the run already holds, with their edits still in
@@ -1287,6 +1382,9 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
     hints = _triage_hints(item, len(files))
     b_hint = (_batch_hint_text(state, state_dir, open_count=len(open_items), ready=ready, phase="next")
               if isinstance(ready, int) else None)
+    l_hint = _loop_hint_text(state, ready=ready, open_count=len(open_items))
+    if l_hint and loop_hint_out is not None:
+        loop_hint_out.append(l_hint)
     rem_min = _remaining_minutes(state.get("deadline"))
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
@@ -1298,6 +1396,7 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
                                    **({"remaining_min": rem_min} if rem_min is not None else {})},
         "batch": {"open": open_items, "size": len(open_items)},
         **({"batch_hint": b_hint} if b_hint else {}),
+        **({"loop_hint": l_hint} if l_hint else {}),
         **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
         **({"deprecation_hint": ("deprecations_per_day=0: omit --deprecate/--retire "
                                  "(park deprecation-only items as capacity; keep running).")} if dep_rem == 0 else {}),
@@ -1411,9 +1510,19 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if held else _reset(state)
     rem_min = _remaining_minutes(state.get("deadline"))
+    eff_ready: int | None = None
+    if body.get("outcome") == "split":
+        children = resolution.get("children")
+        child_count = len(children) if isinstance(children, list) else 0
+        last_ready = state.get("last_ready")
+        base_ready = last_ready if isinstance(last_ready, int) and not isinstance(last_ready, bool) else 0
+        if child_count > 0:
+            eff_ready = max(base_ready, child_count)
+    l_hint = _loop_hint_text(state, ready=eff_ready, open_count=len(open_items))
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
                 **({"remaining_min": rem_min} if rem_min is not None else {}),
+                **({"loop_hint": l_hint} if l_hint else {}),
                 "next": "ai-wiki maint next --json"}
 
 
@@ -2100,6 +2209,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
 
     state_dir = Path(a.state_dir).expanduser().resolve()
     as_json = getattr(a, "json", False)
+    stderr_loop_hint: str | None = None
     try:
         if a.action == "begin":
             code, result = begin(_bundle(selected), run=a.run, state_dir=state_dir, config=a.config,
@@ -2119,7 +2229,10 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
                 _save_run(state_dir, state)
             code, result = _collect_code(results), {"bundle": bundle, "run": run, "collect": results}
         elif a.action == "next":
-            code, result = next_item(state_dir, selected, batch=a.batch)
+            hint_out: list[str] = []
+            code, result = next_item(state_dir, selected, batch=a.batch, loop_hint_out=hint_out)
+            if code == OK and hint_out:
+                stderr_loop_hint = hint_out[0]
         elif a.action == "add-evidence":
             code, result = add_evidence(state_dir, selected, a.item, a.ref, a.config)
         elif a.action == "skip":
@@ -2129,13 +2242,19 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = resolve(state_dir, selected, a.item, {
                 "outcome": "duplicate" if duplicate else "skipped", "reason": a.reason,
                 **({"note": a.note} if a.note else {})})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "park":
             code, result = resolve(state_dir, selected, a.item,
                                    {"outcome": "parked", "class": a.cls, "reason": a.detail})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "split":
             code, result = resolve(state_dir, selected, a.item, {
                 "outcome": "split", "children": [{"files": group} for group in a.group],
                 **({"reason": a.reason} if a.reason else {})})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "end":
             code, result, markdown = end(state_dir, selected, a.run)
             if a.json or a.format == "json":
@@ -2184,4 +2303,5 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
                     and detail["next"] else f"ai-wiki maint {a.action} --help")
         cli._fail(str(exc), help_command=help_cmd, code=code)
     _print(result, as_json, a.action.replace("-", "_"))
+    emit_loop_hint(stderr_loop_hint, as_json=as_json, in_stdout=isinstance(result, dict) and "loop_hint" in result)
     return code
