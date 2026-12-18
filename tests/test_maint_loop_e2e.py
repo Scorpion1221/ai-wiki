@@ -2166,7 +2166,7 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
     def parse_json_tail(raw: str) -> dict:
         return json.loads(raw[raw.index("{"):])
 
-    # 1. maint next (JSON): emits loop_hint in stdout AND mirrors [KEEP LOOPING] status=running to stderr.
+    # 1. maint next (JSON & TOON): emits loop_hint in stdout AND mirrors [KEEP LOOPING] status=running to stderr.
     clock["now"] = start + timedelta(minutes=40)  # 110m left
     rc, out, err = run_both("maint", "next", "--state-dir", st, "--json")
     assert rc == 0
@@ -2176,8 +2176,12 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
     assert "NEVER emit text without a tool call" in n1["loop_hint"] and "`" not in n1["loop_hint"]
     assert n1["loop_hint"] in err, err
     ws = Path(n1["commands"][0].split()[3])
+    # Resuming same item in TOON mode also surfaces loop_hint in stdout & stderr.
+    rc, nt_out, nt_err = run_both("maint", "next", "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in nt_out and "[KEEP LOOPING] status=running" in nt_out
+    assert "[KEEP LOOPING]" in nt_err
 
-    # 2. validate (would_apply, JSON & TOON): emits loop_hint + stderr (covers WAIO-9149 drop point!).
+    # 2. validate (would_apply JSON & TOON, noop, rejected, standalone --upload): covers WAIO-9149 drop point!
     assert wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "Loop hint probe",
                 "--description", "Checks post-compaction loop_hint across verbs", "--tags", "metric",
                 "--source-id", "lh-1")[0] == 0
@@ -2194,6 +2198,22 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
     assert rc == 0 and "loop_hint:" in vt_out and "[KEEP LOOPING] status=running" in vt_out, vt_out
     assert "[KEEP LOOPING] status=running" in vt_err, vt_err
 
+    # validate status=='noop' with --item still emits loop_hint; standalone --upload emits NONE.
+    from aiwiki.cli import workspace as ws_cli
+
+    real_judge = ws_cli.judge
+    monkeypatch.setattr(ws_cli, "judge", lambda *a, **k: {"status": "noop", "http_status": 200})
+    rc, vn_out, vn_err = run_both("validate", "--dir", ws, "--item", n1["item"], "--json")
+    monkeypatch.setattr(ws_cli, "judge", real_judge)
+    assert rc == 0
+    vnj = parse_json_tail(vn_out)
+    assert "loop_hint" in vnj and vnj["loop_hint"] in vn_err
+
+    up_file = loop["tmp"] / "standalone-upload.md"
+    up_file.write_text("Standalone upload evidence.\n", encoding="utf-8")
+    rc, vu_out, vu_err = run_both("validate", "--dir", ws, "--upload", up_file, "--source-id", "lh-1", "--json")
+    assert rc == 0 and "loop_hint" not in parse_json_tail(vu_out) and "KEEP LOOPING" not in vu_err
+
     # validate rejected & propose --dry-run must NOT emit loop_hint (stdout or stderr).
     saved_probe = (ws / PROBE).read_text(encoding="utf-8")
     (ws / PROBE).write_text("---\ntitle: [broken\n---\nbody\n", encoding="utf-8")
@@ -2205,9 +2225,7 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
                                   "--json")
     assert rc == 0 and "loop_hint" not in parse_json_tail(pd_out) and "KEEP LOOPING" not in pd_err
 
-    # 3. propose OK (JSON & deprecation-only 429): emits loop_hint + stderr.
-    from aiwiki.cli import workspace as ws_cli
-
+    # 3. propose (deprecation-only 429, CONFLICT+done vs CONFLICT+rejected, TOON OK, JSON OK, standalone --upload):
     real_propose = ws_cli.propose
     monkeypatch.setattr(
         ws_cli, "propose",
@@ -2217,19 +2235,42 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
         }),
     )
     rc, dep_out, dep_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
-    monkeypatch.setattr(ws_cli, "propose", real_propose)
     assert rc == ws_cli.REJECTED
     dep_j = parse_json_tail(dep_out)
     assert "loop_hint" in dep_j and "[KEEP LOOPING] status=running" in dep_j["loop_hint"]
     assert dep_j["loop_hint"] in dep_err
 
-    rc, p_out, p_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
-    assert rc == 0
-    pj = parse_json_tail(p_out)
-    assert pj["status"] == "done" and "loop_hint" in pj and "[KEEP LOOPING] status=running" in pj["loop_hint"], pj
-    assert pj["loop_hint"] in p_err, p_err
+    # CONFLICT + status=='done' (committed with pull conflict) -> emits loop_hint; CONFLICT + rejected -> silent.
+    monkeypatch.setattr(
+        ws_cli, "propose",
+        lambda *a, **k: (ws_cli.CONFLICT, {"id": "j-conf-done", "status": "done", "http_status": 200}),
+    )
+    rc, cd_out, cd_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
+    assert rc == ws_cli.CONFLICT
+    cd_j = parse_json_tail(cd_out)
+    assert "loop_hint" in cd_j and cd_j["loop_hint"] in cd_err
 
-    # 4. maint skip (JSON): emits loop_hint + stderr.
+    monkeypatch.setattr(
+        ws_cli, "propose",
+        lambda *a, **k: (ws_cli.CONFLICT, {"status": "rejected", "http_status": 409, "errors": [{"code": "conflict"}]}),
+    )
+    rc, cr_out, cr_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st, "--json")
+    assert rc == ws_cli.CONFLICT
+    assert "loop_hint" not in parse_json_tail(cr_out) and "KEEP LOOPING" not in cr_err
+
+    # Standalone propose (--upload, no --item) must NOT emit loop_hint even on OK.
+    monkeypatch.setattr(ws_cli, "propose", lambda *a, **k: (ws_cli.OK, {"id": "j-up", "status": "done"}))
+    rc, pu_out, pu_err = run_both("propose", "--dir", ws, "--upload", up_file, "--source-id", "lh-1",
+                                  "--state-dir", st, "--json")
+    assert rc == 0 and "loop_hint" not in parse_json_tail(pu_out) and "KEEP LOOPING" not in pu_err
+    monkeypatch.setattr(ws_cli, "propose", real_propose)
+
+    # Real propose OK in TOON mode surfaces loop_hint in stdout fields AND stderr!
+    rc, pt_out, pt_err = run_both("propose", "--dir", ws, "--item", n1["item"], "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in pt_out and "[KEEP LOOPING] status=running" in pt_out, pt_out
+    assert "[KEEP LOOPING] status=running" in pt_err, pt_err
+
+    # 4. maint skip (JSON & TOON): emits loop_hint + stderr.
     rc, n2_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
     n2 = parse_json_tail(n2_out)
     rc, s_out, s_err = run_both("maint", "skip", n2["item"], "--reason", "out_of_scope", "--state-dir", st, "--json")
@@ -2237,14 +2278,17 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
     sj = parse_json_tail(s_out)
     assert "loop_hint" in sj and "[KEEP LOOPING] status=running" in sj["loop_hint"] and sj["loop_hint"] in s_err
 
-    # 5. maint park (routine model_output -> emits; after active_fault -> suppressed).
+    rc, n2b_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    n2b = parse_json_tail(n2b_out)
+    rc, st_out, st_err = run_both("maint", "skip", n2b["item"], "--reason", "out_of_scope", "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in st_out and "[KEEP LOOPING] status=running" in st_err
+
+    # 5. maint park (TOON routine model_output -> emits; after active_fault -> suppressed).
     rc, n3_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
     n3 = parse_json_tail(n3_out)
     rc, pk_out, pk_err = run_both("maint", "park", n3["item"], "--class", "model_output", "--detail", "retry",
-                                  "--state-dir", st, "--json")
-    assert rc == 0
-    pkj = parse_json_tail(pk_out)
-    assert "loop_hint" in pkj and "[KEEP LOOPING] status=running" in pkj["loop_hint"] and pkj["loop_hint"] in pk_err
+                                  "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in pk_out and "[KEEP LOOPING] status=running" in pk_err
 
     # 6. maint next tight-brief stderr fallback: when _fit_brief trims loop_hint from stdout, stderr STILL gets it!
     real_fit = maint._fit_brief
@@ -2265,8 +2309,12 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
     assert rc == 0
     assert "loop_hint" not in parse_json_tail(pkf_out) and "KEEP LOOPING" not in pkf_err
     assert wiki_json(capsys, "maint", "end", "--run", "R-LH", "--state-dir", st)[0] == 0
+    # After maint end, ended-run workspace must NOT emit loop_hint (validate/propose).
+    assert maint.loop_hint(ws, "kb-a", state_dir=st) is None
 
-    # 7. Real E2E `maint split` when last_ready == 0: splitting creates 2 ready children -> emits loop_hint + stderr!
+    # 7. Real E2E `maint split` in a 2-item batch when last_ready == 0 (R1-2):
+    #    splitting item A creates 2 ready children AND persists state['last_ready']=2 so closing item B
+    #    (open_items -> []) STILL emits loop_hint (both TOON split and JSON skip)!
     items_root = loop["gate"].writer / ".okf" / "maint" / "items"
     for p in items_root.glob("it_*/item.json"):
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -2275,27 +2323,41 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
             p.write_text(json.dumps(d, indent=2), encoding="utf-8")
     resp = loop["gate"].client.post(
         "/maint/items", params={"bundle": "kb-a"}, headers=loop["gate"].headers(), json={
-            "items": [{"origin": {"kind": "repo"}, "topic_key": "repo:split#1", "brief": "repo:split#1", "files": [
-                {"name": "a.md", "content_b64": base64.b64encode(b"File A.\n").decode(),
-                 "origin": {"kind": "git-file"}},
-                {"name": "b.md", "content_b64": base64.b64encode(b"File B.\n").decode(),
-                 "origin": {"kind": "git-file"}},
-            ]}]},
+            "items": [
+                {"origin": {"kind": "repo"}, "topic_key": "repo:split#1", "brief": "repo:split#1", "files": [
+                    {"name": "a.md", "content_b64": base64.b64encode(b"File A.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                    {"name": "b.md", "content_b64": base64.b64encode(b"File B.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                ]},
+                {"origin": {"kind": "repo"}, "topic_key": "repo:split#2", "brief": "repo:split#2", "files": [
+                    {"name": "c.md", "content_b64": base64.b64encode(b"File C.\n").decode(),
+                     "origin": {"kind": "git-file"}},
+                ]},
+            ]},
     )
     assert resp.status_code == 200, resp.text
-    two_file = resp.json()["items"][0]["id"]
+    two_file, batch_peer = resp.json()["items"][0]["id"], resp.json()["items"][1]["id"]
 
     assert wiki_json(capsys, "maint", "begin", "--run", "R-SPLIT", "--max-items", "10", "--deadline", "150m",
                      "--only", "inbox", "--state-dir", st, "--config", loop["config"])[0] == 0
-    rc, sp_n_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
-    assert rc == 0, sp_n_out
-    sp_n = parse_json_tail(sp_n_out)
-    assert sp_n["item"] == two_file and sp_n["ready"] == 0  # last_ready is 0!
+    rc, sp_n1_out, _ = run_both("maint", "next", "--state-dir", st, "--json")
+    assert rc == 0, sp_n1_out
+    rc, sp_n2_out, _ = run_both("maint", "next", "--batch", "--state-dir", st, "--json")
+    assert rc == 0, sp_n2_out
+    sp_n2 = parse_json_tail(sp_n2_out)
+    assert sp_n2["ready"] == 0  # last_ready is 0 while holding both two_file and batch_peer!
     rc, sp_out, sp_err = run_both("maint", "split", two_file, "--group", "a.md", "--group", "b.md",
-                                  "--state-dir", st, "--json")
+                                  "--state-dir", st)
+    assert rc == 0 and "loop_hint:" in sp_out and "ready=2" in sp_out and "[KEEP LOOPING]" in sp_err, (sp_out, sp_err)
+    # R1-2: state['last_ready'] was persisted as 2 -> closing batch_peer (open_items -> []) STILL emits loop_hint!
+    rf_sp = maint.run_dir(st, "R-SPLIT") / "run.json"
+    assert json.loads(rf_sp.read_text(encoding="utf-8")).get("last_ready") == 2
+    rc, peer_out, peer_err = run_both("maint", "skip", batch_peer, "--reason", "out_of_scope",
+                                      "--state-dir", st, "--json")
     assert rc == 0
-    sp_j = parse_json_tail(sp_out)
-    assert "loop_hint" in sp_j and "ready=2" in sp_j["loop_hint"] and sp_j["loop_hint"] in sp_err, (sp_j, sp_err)
+    peer_j = parse_json_tail(peer_out)
+    assert "loop_hint" in peer_j and "ready=2" in peer_j["loop_hint"] and peer_j["loop_hint"] in peer_err
     clock["now"] = clock["now"] + timedelta(minutes=145)
     assert wiki_json(capsys, "maint", "end", "--run", "R-SPLIT", "--state-dir", st)[0] == 0
 
@@ -2403,9 +2465,11 @@ def test_emit_loop_hint_posix_pipe_safety_preserves_json_on_2to1_and_mirrors_on_
     merged_toon = run_probe(as_json=False, in_stdout=True, merge_2to1=True)
     assert merged_toon.stdout.count("[KEEP LOOPING]") == 1
 
-    # D. Merged TOON when _fit_brief trimmed loop_hint from stdout: STILL emits once on stderr!
+    # D. Merged TOON when _fit_brief trimmed loop_hint from stdout: STILL emits once AND flushes stdout
+    #    first so [KEEP LOOPING] lands at the end of the tool output (R1-4).
     merged_toon_trim = run_probe(as_json=False, in_stdout=False, merge_2to1=True)
     assert merged_toon_trim.stdout.count("[KEEP LOOPING]") == 1
+    assert merged_toon_trim.stdout.rstrip().endswith(hint), merged_toon_trim.stdout
 
 
 def test_maint_begin_records_previous_unended_run_telemetry(loop, capsys, monkeypatch) -> None:
@@ -2475,3 +2539,34 @@ def test_maint_begin_records_previous_unended_run_telemetry(loop, capsys, monkey
     prev3 = b3.get("previous_unended_run")
     assert prev3 is not None and prev3["run"] == "R-AFTER-DROP", b3
     assert prev3["has_report"] is True and prev3["had_fault"] is True, prev3
+
+    # 5. R1-1: failure before pointer write (_cursor 502) MUST preserve the prior unended run's pointer
+    #    and still surface previous_unended_run on exit 4; failure after pointer write (workspace.pull)
+    #    unlinks only this run's pointer while surfacing previous_unended_run on exit 4.
+    expire_lease(loop)
+    real_cursor = maint._cursor
+    monkeypatch.setattr(maint, "_cursor", lambda *a, **k: (_ for _ in ()).throw(MaintError("cursor 502", status=502)))
+    code, b_curfail = wiki_json(capsys, "maint", "begin", "--run", "R-CURFAIL", "--max-items", "10", "--deadline",
+                                "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    monkeypatch.setattr(maint, "_cursor", real_cursor)
+    assert code == maint.PREFLIGHT and b_curfail["failed"] == "workspace", b_curfail
+    assert (b_curfail.get("previous_unended_run") or {}).get("run") == "R-AFTER-DELFAIL", b_curfail
+    assert (maint._read(maint._pointer(st, "kb-a")) or {}).get("run") == "R-AFTER-DELFAIL"
+
+    from aiwiki.cli import workspace as ws_cli
+
+    real_pull = ws_cli.pull
+    monkeypatch.setattr(ws_cli, "pull", lambda *a, **k: (_ for _ in ()).throw(ws_cli.WorkspaceError("pull boom", 1)))
+    code, b_pullfail = wiki_json(capsys, "maint", "begin", "--run", "R-PULLFAIL", "--max-items", "10", "--deadline",
+                                 "150m", "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    monkeypatch.setattr(ws_cli, "pull", real_pull)
+    assert code == maint.PREFLIGHT and b_pullfail["failed"] == "workspace", b_pullfail
+    assert (b_pullfail.get("previous_unended_run") or {}).get("run") == "R-AFTER-DELFAIL", b_pullfail
+    assert not maint._pointer(st, "kb-a").exists()
+
+    # 6. R1-5: malformed non-list `taken` in a corrupted prior run.json never raises TypeError inside begin().
+    corrupt_dir = maint.run_dir(st, "R-CORRUPT")
+    maint._write(corrupt_dir / "run.json", {"run": "R-CORRUPT", "bundle": "kb-a", "taken": 42, "max_items": 10})
+    maint._write(maint._pointer(st, "kb-a"), {"run": "R-CORRUPT", "bundle": "kb-a"})
+    prev_corrupt = maint._detect_previous_unended(st, "kb-a", "R-NEXT-OK")
+    assert prev_corrupt is not None and prev_corrupt["run"] == "R-CORRUPT" and prev_corrupt["taken"] is None

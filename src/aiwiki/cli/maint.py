@@ -710,8 +710,12 @@ def emit_loop_hint(hint: str | None, *, as_json: bool, in_stdout: bool) -> None:
     ``out=$(...)``, ``> file``) while never corrupting ``--json 2>&1`` or duplicating TOON stdout."""
     if not hint:
         return
-    if _same_stream(sys.stdout, sys.stderr) and (as_json or in_stdout):
+    same = _same_stream(sys.stdout, sys.stderr)
+    if same and (as_json or in_stdout):
         return
+    if same:
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
     print(hint, file=sys.stderr)
 
 
@@ -728,9 +732,10 @@ def _detect_previous_unended(state_dir: Path, bundle: str, run: str) -> dict | N
     prev_state = _read(prev_dir / "run.json")
     info: dict[str, object] = {"run": prev_run, "has_report": (prev_dir / "report.json").is_file()}
     if isinstance(prev_state, dict):
+        raw_taken = prev_state.get("taken")
         info.update(
             started_at=prev_state.get("started_at"),
-            taken=len(prev_state.get("taken") or ()),
+            taken=len(raw_taken) if isinstance(raw_taken, list) else None,
             max_items=prev_state.get("max_items"),
             deadline=prev_state.get("deadline"),
             stopped=prev_state.get("stopped"),
@@ -1194,8 +1199,13 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     except (MaintError, workspace.WorkspaceError, OSError) as exc:
         with contextlib.suppress(MaintError):  # let the next run take the lease at once
             _call("DELETE", "/maint/lease/maintainer", bundle=bundle, run=run)
-        _pointer(state_dir, bundle).unlink(missing_ok=True)
-        return PREFLIGHT, {"run": run, "failed": "workspace", "error": str(exc)}
+        if (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
+            with contextlib.suppress(OSError):
+                _pointer(state_dir, bundle).unlink(missing_ok=True)
+        return PREFLIGHT, {
+            "run": run, "failed": "workspace", "error": str(exc),
+            **({"previous_unended_run": state["previous_unended_run"]} if state.get("previous_unended_run") else {}),
+        }
     finally:
         started.release()
     collected = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir, config=settings, only=only,
@@ -1500,6 +1510,17 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     if isinstance(state.get("stale_items"), dict) and item_id in state["stale_items"]:
         state["stale_items"].pop(item_id, None)
         dirty = True
+    eff_ready: int | None = None
+    if body.get("outcome") == "split":
+        children = resolution.get("children")
+        child_count = len(children) if isinstance(children, list) else 0
+        last_ready = state.get("last_ready")
+        base_ready = last_ready if isinstance(last_ready, int) and not isinstance(last_ready, bool) else 0
+        if child_count > 0:
+            eff_ready = max(base_ready, child_count)
+            if state.get("last_ready") != eff_ready:
+                state["last_ready"] = eff_ready
+                dirty = True
     # Preserve active_fault across `maint park` (SKILL.md §3.4: propose exit 11/4/1 -> park -> maint end).
     if body.get("outcome") != "parked" and _clear_transient_fault(state):
         dirty = True
@@ -1510,14 +1531,6 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if held else _reset(state)
     rem_min = _remaining_minutes(state.get("deadline"))
-    eff_ready: int | None = None
-    if body.get("outcome") == "split":
-        children = resolution.get("children")
-        child_count = len(children) if isinstance(children, list) else 0
-        last_ready = state.get("last_ready")
-        base_ready = last_ready if isinstance(last_ready, int) and not isinstance(last_ready, bool) else 0
-        if child_count > 0:
-            eff_ready = max(base_ready, child_count)
     l_hint = _loop_hint_text(state, ready=eff_ready, open_count=len(open_items))
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
