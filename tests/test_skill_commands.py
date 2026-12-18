@@ -647,3 +647,22 @@ def test_installed_maintainer_skill_guards_premature_end_and_plain_text_exits(tm
     hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
     assert "plain-text" in hard_prohibitions.lower()
     assert "maint end" in hard_prohibitions
+
+
+def test_installed_maintainer_skill_documents_loop_hint_and_forbids_stderr_discard(tmp_path: Path) -> None:
+    """2026-12-18 (0.3.75): 5/38 (3/4 post-0.3.74) scheduled Maintainer runs dropped on plain-text
+    progress updates 0.8-11.1m after context compaction; 54 `maint next` calls discarded stderr via
+    `2>/dev/null`. The installed skill must point to `[KEEP LOOPING]` / `loop_hint` across loop verbs
+    and forbid silencing stderr with `2>/dev/null`."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "[KEEP LOOPING]" in loop_section and "loop_hint" in loop_section
+    assert "2>/dev/null" in loop_section and "compaction" in loop_section.lower()
+    assert "validate" in loop_section and "propose" in loop_section
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "compaction" in hard_prohibitions.lower() and "2>/dev/null" in hard_prohibitions
