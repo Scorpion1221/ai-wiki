@@ -219,3 +219,45 @@ def test_files_about_secrets_are_not_secret_stores(path: str) -> None:
 def test_a_kubernetes_secret_manifest_is_recognised_by_its_kind() -> None:
     assert planner.SECRET_MANIFEST.search("apiVersion: v1\nkind: Secret\nstringData:\n  a: b\n")
     assert not planner.SECRET_MANIFEST.search("apiVersion: v1\nkind: Deployment\n# kind: Secret lives elsewhere\n")
+
+
+def test_plan_demotes_status_only_settled_issues_to_delta_and_preserves_substantive_signals() -> None:
+    """2026-12-19 (0.3.76): pure status-only settled transitions (0 comments, 0 edits, no decision)
+    must drop from issue_signal (60) to delta (40) so bulk closes do not preempt attention/triage/doc
+    or substantive issues, while preserving 60 for decisions, comments, edits, and legacy callers."""
+    cases = [
+        # Pure status-only settled -> delta (40)
+        (candidate("issues", "issue:WAIO-101", decision=False, status_changes=1, settled=True,
+                   comments=0, member_comments=0, edits=0), 40),
+        (candidate("issues", "issue:WAIO-102", decision=False, status_changes=3, settled=True,
+                   comments=0, member_comments=0, edits=0), 40),
+        # Substantive settled issues -> stay issue_signal (60)
+        (candidate("issues", "issue:WAIO-103", decision=False, status_changes=1, settled=True,
+                   comments=1, member_comments=0, edits=0), 60),  # non-excluded agent comment
+        (candidate("issues", "issue:WAIO-104", decision=False, status_changes=1, settled=True,
+                   comments=1, member_comments=1, edits=0), 60),  # member comment
+        (candidate("issues", "issue:WAIO-105", decision=False, status_changes=1, settled=True,
+                   comments=0, member_comments=0, edits=1), 60),  # title/description edit
+        (candidate("issues", "issue:WAIO-106", decision=True, status_changes=1, settled=True,
+                   comments=0, member_comments=0, edits=0), 60),  # explicit decision always 60
+        # Unsettled / no status change -> delta (40)
+        (candidate("issues", "issue:WAIO-107", decision=False, status_changes=1, settled=False,
+                   comments=2, member_comments=1, edits=1), 40),
+        (candidate("issues", "issue:WAIO-108", decision=False, status_changes=0, settled=False,
+                   comments=3, member_comments=2, edits=0), 40),
+        # Legacy / partial signals (absent or non-int/bool) fail closed to issue_signal (60)
+        (candidate("issues", "issue:WAIO-109", decision=False, status_changes=1, settled=True), 60),
+        (candidate("issues", "issue:WAIO-110", decision=False, status_changes=1, settled=True, comments=0), 60),
+        (candidate("issues", "issue:WAIO-111", decision=False, status_changes=1, settled=True, edits=0), 60),
+        (candidate("issues", "issue:WAIO-112", decision=False, status_changes=1, settled=True,
+                   comments=None, edits=0), 60),
+        (candidate("issues", "issue:WAIO-113", decision=False, status_changes=1, settled=True,
+                   comments=False, edits=False), 60),
+        (candidate("issues", "issue:WAIO-114", decision=False, status_changes=1, settled=True,
+                   comments=0, edits=False), 60),
+        (candidate("issues", "issue:WAIO-115", decision=False, status_changes=1, settled=True,
+                   comments=-1, edits=0), 60),
+    ]
+    planned = {item["topic_key"]: item["priority"] for item in planner.plan([c for c, _ in cases])}
+    for cand, expected in cases:
+        assert planned[cand["topic_key"]] == expected, (cand["topic_key"], cand["signals"])
