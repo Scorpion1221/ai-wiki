@@ -24,7 +24,7 @@ PRIORITY = {
     "member": 100,  # member submissions (inbox)
     "memory": 80,  # shared memory and solution docs
     "task_doc": 70,  # a task root's README/status/PRD/report
-    "issue_signal": 60,  # an issue with a member's decision, or one that reached review or done
+    "issue_signal": 60,  # an issue with a member's decision, or settled with comments or edits
     "doc": 50,  # repository documentation or SQL outside the priority prefixes
     "triage": 45,  # a skip or duplicate whose triage review found missed knowledge (service.triage)
     "delta": 40,  # any other repository or issue increment
@@ -182,6 +182,10 @@ def pack(blocks: Iterable[T], limit: int, size: Callable[[T], int] = utf8_size) 
     return groups
 
 
+def _is_zero_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
 def priority_class(candidate: dict[str, Any]) -> str:
     collector = candidate["collector"]
     signals = candidate.get("signals") or {}
@@ -190,8 +194,14 @@ def priority_class(candidate: dict[str, Any]) -> str:
     if collector in ("hygiene", "refresh"):
         return collector
     if collector == "issues":
-        settled = signals.get("status_changes") and signals.get("settled", True)
-        return "issue_signal" if signals.get("decision") or settled else "delta"
+        if signals.get("decision"):
+            return "issue_signal"
+        settled = bool(signals.get("status_changes")) and signals.get("settled", True)
+        if not settled:
+            return "delta"
+        if _is_zero_int(signals.get("comments")) and _is_zero_int(signals.get("edits")):
+            return "delta"
+        return "issue_signal"
     topic = candidate["topic_key"].partition("#")[2]
     if any(topic == prefix or topic.startswith(prefix + "/") for prefix in MEMORY_PREFIXES):
         return "memory"

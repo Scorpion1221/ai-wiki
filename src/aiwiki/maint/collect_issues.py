@@ -297,6 +297,7 @@ def issue_candidates(
     events = [event for event in past if in_window(event.get("created_at"))]
     changes = [event for event in events if event["action"] == "status_changed"]
     edits = [event for event in events if event["action"] in EDITS]
+    meaningful_edits = edits
     refresh_mode = ignore_description_edits_mode(issue)
     if refresh_mode is not None:
         meaningful_edits = [
@@ -353,7 +354,8 @@ def issue_candidates(
             "brief": brief if len(parts) == 1 else f"part {number}/{len(parts)} · {brief}",
             "files": part,
             "signals": {"decision": decision, "status_changes": len(changes),
-                        "settled": bool(changes) and transition(changes[-1])[1] in planner.SETTLED_STATUSES},
+                        "settled": bool(changes) and transition(changes[-1])[1] in planner.SETTLED_STATUSES,
+                        "comments": len(kept), "member_comments": members, "edits": len(meaningful_edits)},
         }
         for number, part in enumerate(parts, 1)
     ]
