@@ -361,22 +361,28 @@ def _record_validation(root: Path, state: dict, request: dict, evidence: Evidenc
         }, separators=(",", ":")).encode("utf-8"))
 
 
-def _has_valid_cache(root: Path, state: dict, request: dict, evidence: Evidence) -> bool:
+def _cached_validation_status(root: Path, state: dict, request: dict, evidence: Evidence) -> str | None:
     if not state.get("actor"):
-        return False
+        return None
     try:
         cached = json.loads((root / META / _LAST_VALIDATED).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     if not isinstance(cached, dict) or cached.get("status") not in ("would_apply", "noop"):
-        return False
+        return None
     try:
         age = time.time() - float(cached.get("at", 0))
     except (TypeError, ValueError):
-        return False
+        return None
     if not 0 <= age <= _VALIDATION_TTL_S:
-        return False
-    return cached.get("fingerprint") == _validation_fingerprint(state, request, evidence)
+        return None
+    if cached.get("fingerprint") != _validation_fingerprint(state, request, evidence):
+        return None
+    return cached["status"]
+
+
+def _has_valid_cache(root: Path, state: dict, request: dict, evidence: Evidence) -> bool:
+    return _cached_validation_status(root, state, request, evidence) is not None
 
 
 def pull(root: Path, bundle: str) -> dict:
@@ -855,7 +861,8 @@ def _revert(root: Path, files: list[dict]) -> list[str]:
 
 
 def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = False,
-            wait: float = 1800) -> tuple[int, dict]:
+            wait: float = 1800, state_dir: Path | None = None,
+            enforce_batch: bool = False) -> tuple[int, dict]:
     """Judge locally, send, and on success pull the committed result into the workspace.
 
     ``submit`` resends the same bytes while no answer settles the changeset (design §2.7). A
@@ -875,11 +882,22 @@ def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = Fa
         if not state["actor"]:
             raise WorkspaceError("this token has no actor to stamp as generated.by, so the writer refuses its "
                                  "changesets; use a process: or human: token", PREFLIGHT)
-        if not _has_valid_cache(root, state, request, evidence):
+        local_status = _cached_validation_status(root, state, request, evidence)
+        if local_status is None:
             local = judge(root, state, request, evidence)
             if local["status"] == "rejected":
                 _clear_validation(root)
                 return verdict_code(local), local  # never sent
+            local_status = local.get("status")
+        if enforce_batch:
+            from aiwiki.cli import maint
+
+            refusal = maint.check_propose_batch_guard(
+                root, state["bundle"], request, evidence,
+                state_dir=state_dir, local_status=local_status,
+            )
+            if refusal is not None:
+                return maint.USAGE, refusal  # never sent; keep validation cache and workspace edits intact
         _clear_validation(root)
     status, result = submit(bundle, data, wait=wait)
     code, result = _propose_outcome(status, result)
@@ -1024,8 +1042,10 @@ def run(a, bundle: str | None) -> int:
                     if result.get("status") == "would_apply":
                         dep_ops = sum(1 for entry in request.get("files") or ()
                                       if isinstance(entry, dict) and entry.get("op") == "deprecate")
+                        ev_id = (request.get("evidence") or {}).get("id")
                         hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
-                                                changed_files=len(request.get("files") or ()), deprecations=dep_ops)
+                                                changed_files=len(request.get("files") or ()), deprecations=dep_ops,
+                                                source_id=ev_id if isinstance(ev_id, str) and ev_id else None)
                         if hint:
                             result = {**result, "batch_hint": hint}
                     v_loop_hint = maint.loop_hint(root, state["bundle"])
@@ -1038,7 +1058,9 @@ def run(a, bundle: str | None) -> int:
 
                     maint.emit_loop_hint(v_loop_hint, as_json=a.json, in_stdout="loop_hint" in result)
                 return verdict_code(result)
-        code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
+        st_dir = Path(a.state_dir).expanduser().resolve()
+        code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait,
+                               state_dir=st_dir, enforce_batch=not a.dry_run)
     except (WorkspaceError, OSError) as exc:
         if a.cmd == "propose" and not a.dry_run:
             from aiwiki.cli import maint
@@ -1048,29 +1070,42 @@ def run(a, bundle: str | None) -> int:
                                            root=root, bundle=state["bundle"])
         raise
     p_loop_hint: str | None = None
+    p_batch_refusal: str | None = None
     if not a.dry_run:
         from aiwiki.cli import maint
 
         st_dir = Path(a.state_dir).expanduser().resolve()
-        maint.record(st_dir, request, code, result, root=root, bundle=state["bundle"])  # for the run's report
-        if code == OK and request.get("work_items"):
-            hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="propose",
-                                    state_dir=st_dir)
-            if hint:
-                result = {**result, "batch_hint": hint}
-        if request.get("work_items"):
-            rem_min = maint.run_remaining_min(root, state["bundle"], state_dir=st_dir)
-            if rem_min is not None:
-                result = {**result, "remaining_min": rem_min}
-            if (code == OK or (code == CONFLICT and result.get("status") == "done")
-                    or result.get("quota_scope") == "deprecations_per_day"):
-                p_loop_hint = maint.loop_hint(root, state["bundle"], state_dir=st_dir)
-                if p_loop_hint:
-                    result = {**result, "loop_hint": p_loop_hint}
+        is_batch_refusal = (code == maint.USAGE and isinstance(result.get("detail"), dict)
+                            and result["detail"].get("code") == "batch_required")
+        if is_batch_refusal:
+            if isinstance(result.get("error"), str):
+                p_batch_refusal = f"[BATCH REQUIRED] {result['error']}"
+            if isinstance(result.get("loop_hint"), str):
+                p_loop_hint = result["loop_hint"]
+        else:
+            maint.record(st_dir, request, code, result, root=root, bundle=state["bundle"])  # for the run's report
+            if code == OK and request.get("work_items"):
+                hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="propose",
+                                        state_dir=st_dir)
+                if hint:
+                    result = {**result, "batch_hint": hint}
+            if request.get("work_items"):
+                rem_min = maint.run_remaining_min(root, state["bundle"], state_dir=st_dir)
+                if rem_min is not None:
+                    result = {**result, "remaining_min": rem_min}
+                if (code == OK or (code == CONFLICT and result.get("status") == "done")
+                        or result.get("quota_scope") == "deprecations_per_day"):
+                    p_loop_hint = maint.loop_hint(root, state["bundle"], state_dir=st_dir)
+                    if p_loop_hint:
+                        result = {**result, "loop_hint": p_loop_hint}
     _print(result, a.json, name="changeset", fields=(
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
         "run_should_continue", "hint", "batch_hint", "loop_hint", "remaining_min", "error", "detail", "park",
         "workspace"))
+    if p_batch_refusal:
+        from aiwiki.cli import maint
+
+        maint.emit_batch_refusal(p_batch_refusal, as_json=a.json)
     if p_loop_hint:
         from aiwiki.cli import maint
 

@@ -1092,7 +1092,8 @@ def test_batch_commands_triage_hints_and_duplicate_target_guards(loop, capsys) -
     # 1. Incremental issue item (highest priority 40): gets incremental issue triage hint + batch command.
     code, b1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
     assert code == 0 and b1["item"] == ids["issue:WAIO-999"], b1
-    assert b1["batch"] == {"open": [ids["issue:WAIO-999"]], "size": 1}
+    assert b1["batch"]["open"] == [ids["issue:WAIO-999"]] and b1["batch"]["size"] == 1
+    assert b1["batch"]["source_id"].startswith("batch-")
     assert any("maint next --batch" in cmd for cmd in b1["commands"])
     assert any("Issue item" in h for h in b1.get("triage_hints") or []), b1
     ws = Path(b1["commands"][0].split()[3])
@@ -1100,7 +1101,8 @@ def test_batch_commands_triage_hints_and_duplicate_target_guards(loop, capsys) -
     # 2. Claim a second item via --batch (multi-file repo): gets multi-file hint + both --item flags in commands.
     code, b2 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
     assert code == 0 and b2["item"] == ids["repo:multi#batch"], b2
-    assert b2["batch"] == {"open": [ids["issue:WAIO-999"], ids["repo:multi#batch"]], "size": 2}
+    assert b2["batch"]["open"] == [ids["issue:WAIO-999"], ids["repo:multi#batch"]] and b2["batch"]["size"] == 2
+    assert b2["batch"]["source_id"].startswith("batch-")
     assert f"--item {ids['issue:WAIO-999']} --item {ids['repo:multi#batch']}" in b2["commands"][0]
     assert f"--item {ids['issue:WAIO-999']} --item {ids['repo:multi#batch']}" in b2["commands"][1]
     assert any("Multi-file repo" in h for h in b2.get("triage_hints") or []), b2
@@ -2570,3 +2572,359 @@ def test_maint_begin_records_previous_unended_run_telemetry(loop, capsys, monkey
     maint._write(maint._pointer(st, "kb-a"), {"run": "R-CORRUPT", "bundle": "kb-a"})
     prev_corrupt = maint._detect_previous_unended(st, "kb-a", "R-NEXT-OK")
     assert prev_corrupt is not None and prev_corrupt["run"] == "R-CORRUPT" and prev_corrupt["taken"] is None
+
+
+def test_propose_high_backlog_batch_guard_refuses_and_recovers_cleanly(loop, capsys, monkeypatch) -> None:
+    """2026-12-19 (0.3.77): soft batch_hint failed in Mode A (0% batching, filters popping batch_hint)
+    and Mode B (post-compaction collapse to singles). Under high backlog (ready >= 100), propose must
+    deterministically refuse <3-item changesets with exit 2 (batch_required), echo the active source_id
+    and exact `maint next --batch --json` command, avoid HTTP submit / proposals.jsonl / active_fault /
+    workspace revert, and cleanly accept once batched to >=3 items."""
+    from aiwiki.cli import workspace as ws_cli
+
+    st = loop["st"]
+    r1 = enqueue(loop, "repo:hb#1", "High-backlog rule 1 is alpha=10.\n")
+    r2 = enqueue(loop, "repo:hb#2", "High-backlog rule 2 is beta=20.\n")
+    r3 = enqueue(loop, "repo:hb#3", "Transient noise to skip.\n")
+    r4 = enqueue(loop, "repo:hb#4", "High-backlog rule 4 is gamma=30.\n")
+
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-HB-GUARD", "--max-items", "20", "--deadline", "150m",
+                        "--only", "inbox", "--state-dir", st, "--config", loop["config"])
+    assert code == 0
+
+    # 1. Claim first item; verify clean-workspace suggested batch.source_id is run-unique.
+    code, n1 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == 0 and n1["item"] in {r1, r2, r3, r4}, n1
+    it1 = n1["item"]
+    assert n1["batch"].get("source_id", "").startswith("batch-"), n1["batch"]
+    ws = n1["commands"][0].split()[3]
+
+    # Simulate high backlog (ready=150) in run.json and verify _commands puts `maint next --batch` ahead of `propose`.
+    run_file = maint.run_dir(Path(st), "R-HB-GUARD") / "run.json"
+    saved = json.loads(run_file.read_text(encoding="utf-8"))
+    saved["last_ready"] = 150
+    run_file.write_text(json.dumps(saved), encoding="utf-8")
+    hb_cmds = maint._commands(saved, Path(st), it1, open_items=[it1], ready=150)
+    assert hb_cmds[0].startswith("ai-wiki validate "), hb_cmds
+    assert "maint next --batch" in hb_cmds[1], hb_cmds
+    assert any("propose" in c for c in hb_cmds[2:]), hb_cmds
+
+    # Edit concept for it1 with an arbitrary topic source-id (not batch-*), as agents do after compaction.
+    code, out = wiki(capsys, "concept", "new", PROBE, "--dir", ws, "--type", "Metric", "--title", "High backlog probe",
+                     "--description", "Tracks high-backlog batch guard", "--tags", "metric,batch",
+                     "--source-id", "topic-hb-1")
+    assert code == 0, out
+    with (Path(ws) / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("High-backlog rule 1 is alpha=10.[^topic-hb-1]\n\n[^topic-hb-1]: hb#1\n")
+
+    # 2. validate exits 0 (incremental validation still works) and names active source-id + enforcement cue.
+    code, v1 = wiki_json(capsys, "validate", "--dir", ws, "--item", it1)
+    assert code == 0 and v1["status"] == "would_apply", v1
+    assert "batch_hint" in v1 and "topic-hb-1" in v1["batch_hint"] and "maint next --batch" in v1["batch_hint"], v1
+
+    # 3. maint next WITHOUT --batch while dirty under high backlog exits 12 and points to --batch!
+    code, d12 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    assert code == maint.DIRTY and "maint next --batch" in d12.get("error", ""), d12
+
+    # 4. propose with 1 item under ready=150 MUST refuse locally with exit 2 (batch_required) & ZERO submit() calls.
+    submit_calls = 0
+    real_submit = ws_cli.submit
+
+    def spy_submit(*args, **kwargs):
+        nonlocal submit_calls
+        submit_calls += 1
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(ws_cli, "submit", spy_submit)
+    code, ref1 = wiki_json(capsys, "propose", "--dir", ws, "--item", it1, "--state-dir", st)
+    assert code == maint.USAGE and submit_calls == 0, (code, submit_calls, ref1)
+    assert ref1["status"] == "batch_required", ref1
+    assert ref1["detail"]["code"] == "batch_required", ref1
+    assert ref1["detail"]["batch_size"] == 1 and ref1["detail"]["min_batch"] == 3, ref1
+    assert ref1["detail"]["active_source_id"] == "topic-hb-1", ref1
+    assert "maint next --batch" in ref1["detail"]["next"], ref1
+    assert "remaining_min" in ref1 and "loop_hint" in ref1, ref1
+    # Workspace edits preserved, proposals.jsonl untouched, active_fault NOT set.
+    assert (Path(ws) / PROBE).is_file()
+    props_path = maint.run_dir(Path(st), "R-HB-GUARD") / "proposals.jsonl"
+    assert not props_path.exists() or props_path.read_text(encoding="utf-8").strip() == ""
+    assert "active_fault" not in json.loads(run_file.read_text(encoding="utf-8"))
+
+    # Retrying propose a second time without claiming another item MUST STILL refuse (no retry bypass).
+    code, ref1_again = wiki_json(capsys, "propose", "--dir", ws, "--item", it1, "--state-dir", st)
+    assert code == maint.USAGE and ref1_again["status"] == "batch_required" and submit_calls == 0
+
+    # TOON mode refusal also exits 2 and emits stderr mirror when stdout/stderr are distinct.
+    code, ref1_toon = wiki(capsys, "propose", "--dir", ws, "--item", it1, "--state-dir", st)
+    assert code == maint.USAGE and "batch_required" in ref1_toon and submit_calls == 0, ref1_toon
+
+    # 5. Claim second item with --batch: maint next surfaces existing workspace source_id (`topic-hb-1`).
+    code, n2 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    it2 = n2["item"]
+    assert code == 0 and it2 != it1 and n2["batch"]["size"] == 2, n2
+    assert n2["batch"].get("source_id") == "topic-hb-1", n2["batch"]
+    assert "topic-hb-1" in n2.get("batch_hint", ""), n2
+
+    # Keep high-backlog ready=150 in run.json after test queue's small ready response.
+    saved = json.loads(run_file.read_text(encoding="utf-8"))
+    saved["last_ready"] = 150
+    run_file.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Edit it2 reusing `topic-hb-1`; 2-item propose still refuses (< 3).
+    with (Path(ws) / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("High-backlog rule 2 is beta=20.[^topic-hb-1]\n")
+    code, ref2 = wiki_json(capsys, "propose", "--dir", ws, "--item", it1, "--item", it2, "--state-dir", st)
+    assert code == maint.USAGE and ref2["detail"]["code"] == "batch_required" and ref2["detail"]["batch_size"] == 2
+    assert submit_calls == 0
+
+    # 6. Claim third item with --batch, then skip it: resolve() MUST keep `maint next --batch` & open_items!
+    code, n3 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    it3 = n3["item"]
+    assert code == 0 and it3 not in {it1, it2}
+    code, sk3 = wiki_json(capsys, "maint", "skip", it3, "--reason", "no_durable_knowledge",
+                          "--note", "Transient noise skipped during batch test", "--state-dir", st)
+    assert code == 0 and "maint next --batch" in sk3.get("next", ""), sk3
+    assert sk3.get("open_items") == [it1, it2], sk3
+    assert sk3.get("batch_source_id") == "topic-hb-1", sk3
+
+    # 7. Claim fourth item with --batch, edit reusing `topic-hb-1`, propose 3-item batch -> PASSES guard & commits!
+    code, n4 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    it4 = n4["item"]
+    assert code == 0 and it4 not in {it1, it2, it3} and n4["batch"]["size"] == 3
+    saved = json.loads(run_file.read_text(encoding="utf-8"))
+    saved["last_ready"] = 150
+    run_file.write_text(json.dumps(saved), encoding="utf-8")
+    with (Path(ws) / PROBE).open("a", encoding="utf-8") as concept:
+        concept.write("High-backlog rule 4 is gamma=30.[^topic-hb-1]\n")
+    code, ok3 = wiki_json(capsys, "propose", "--dir", ws, "--item", it1, "--item", it2, "--item", it4,
+                          "--state-dir", st)
+    assert code == 0 and ok3["status"] == "done" and submit_calls == 1, (code, ok3)
+    after = json.loads(run_file.read_text(encoding="utf-8"))
+    assert after.get("batch_seq", 1) >= 2 and not after.get("batch_opened_at") and not after.get("batch_parked")
+
+    # 8. End-to-end `maint park` in a batch sets batch_parked=True, suggests proposing the rest, and allows flushing!
+    r5 = enqueue(loop, "repo:hb#5", "High-backlog rule 5 is delta=40.\n")
+    r6 = enqueue(loop, "repo:hb#6", "Bad item to park.\n")
+    code, n5 = wiki_json(capsys, "maint", "next", "--state-dir", st)
+    it5 = n5["item"]
+    assert code == 0 and it5 in {r5, r6}
+    assert n5["batch"]["source_id"].endswith("-02"), n5["batch"]
+    code, n6 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", st)
+    it6 = n6["item"]
+    assert code == 0 and it6 != it5
+    saved = json.loads(run_file.read_text(encoding="utf-8"))
+    saved["last_ready"] = 150
+    run_file.write_text(json.dumps(saved), encoding="utf-8")
+    p5_body = (Path(ws) / PROBE).read_text(encoding="utf-8").replace(
+        "sources:\n", f"sources:\n- id: {n5['batch']['source_id']}\n  resource: evidence:packet\n", 1
+    ) + f"\nRule 5 is delta=40.[^{n5['batch']['source_id']}]\n\n[^{n5['batch']['source_id']}]: hb#5\n"
+    (Path(ws) / PROBE).write_text(p5_body, encoding="utf-8")
+    code, pk6 = wiki_json(capsys, "maint", "park", it6, "--class", "model_output",
+                          "--detail", "unfixable refusal in batch", "--state-dir", st)
+    assert code == 0 and "propose" in pk6.get("next", "") and it5 in pk6.get("next", ""), pk6
+    assert json.loads(run_file.read_text(encoding="utf-8")).get("batch_parked") is True
+    code, ok_rest = wiki_json(capsys, "propose", "--dir", ws, "--item", it5, "--state-dir", st)
+    assert code == 0 and ok_rest["status"] == "done" and submit_calls == 2, (code, ok_rest)
+    assert not json.loads(run_file.read_text(encoding="utf-8")).get("batch_parked")
+
+
+def test_propose_high_backlog_batch_guard_escape_hatches(loop, capsys, monkeypatch) -> None:
+    """Every deterministic escape hatch must allow flushing cleanly with exact boundary checks,
+    and stderr mirroring on `batch_required` must never corrupt `--json 2>&1` stdout."""
+    from datetime import timedelta
+
+    from aiwiki.cli import workspace as ws_cli
+    from aiwiki.runtime import changeset
+
+    st = Path(loop["st"])
+    ws_dir = st / "runs" / "hb-escapes" / "ws"
+    (ws_dir / ".ai-wiki").mkdir(parents=True, exist_ok=True)
+    run_dir_p = ws_dir.parent
+    now = maint._now()
+    future_iso = maint._iso(now + timedelta(seconds=3600))
+    opened_iso = maint._iso(now - timedelta(seconds=60))
+
+    def write_state(**overrides) -> dict:
+        s = {
+            "run": "R-HB-ESC",
+            "bundle": "kb-a",
+            "workspace": str(ws_dir.resolve()),
+            "collect": {"inbox": {"status": "ok"}},
+            "taken": ["it_aaaaaaaaaaaa"],
+            "open_items": ["it_aaaaaaaaaaaa"],
+            "max_items": 150,
+            "deadline": future_iso,
+            "last_ready": 100,
+            "batch_opened_at": opened_iso,
+            "batch_seq": 1,
+            "quotas": {"deprecations_per_day": {"limit": 10, "used": 0, "remaining": 10}},
+        }
+        s.update(overrides)
+        maint._write(run_dir_p / "run.json", s)
+        maint._write(maint._pointer(st, "kb-a"), {"run": "R-HB-ESC", "bundle": "kb-a"})
+        return s
+
+    def make_req(items=("it_aaaaaaaaaaaa",), n_files=1, n_deps=0, close_items=True, source_id="batch-esc-01"):
+        files = [{"path": f"metrics/m{i}.md", "op": "put", "content": "x"} for i in range(n_files)]
+        files += [{"path": f"metrics/d{i}.md", "op": "deprecate", "reason": "done"} for i in range(n_deps)]
+        return {
+            "work_items": list(items),
+            "close_items": close_items,
+            "files": files,
+            "evidence": {"id": source_id, "item_files": ["it_aaaaaaaaaaaa/a.md"]},
+        }
+
+    def make_ev(n_bytes=1024):
+        return ws_cli.Evidence([changeset.EvidenceFile("it_aaaaaaaaaaaa/a.md", b"x" * n_bytes, {"kind": "issue"})])
+
+    # Baseline: ready=100 (exact boundary) refuses 1-item proposal; ready=99 allows.
+    write_state(last_ready=100)
+    res_100 = maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                              local_status="would_apply")
+    assert res_100 is not None and res_100["detail"]["code"] == "batch_required", res_100
+    assert res_100["detail"]["active_source_id"] == "batch-esc-01"
+
+    write_state(last_ready=99)
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Non-would_apply (noop / rejected), close_items=False, empty work_items -> allowed.
+    write_state(last_ready=200)
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="noop") is None
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(close_items=False), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(items=()), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Terminal stopped states -> allowed.
+    for stopped in ("queue_empty", "budget", "deadline"):
+        write_state(stopped=stopped)
+        assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                               local_status="would_apply") is None
+
+    # Budget boundary: taken == max_items -> allowed; remaining_budget == 1 lowers min_batch to 2.
+    write_state(taken=[f"it_{i:012x}" for i in range(150)], max_items=150)
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    write_state(taken=[f"it_{i:012x}" for i in range(149)], max_items=150)
+    res_b1 = maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                             local_status="would_apply")
+    assert res_b1 is not None and res_b1["detail"]["min_batch"] == 2, res_b1
+
+    # Deadline margin boundary: <= 600s allowed, >= 601s refused.
+    write_state(deadline=maint._iso(maint._now() + timedelta(seconds=600)))
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    write_state(deadline=maint._iso(maint._now() + timedelta(seconds=605)))
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+
+    # Active fault -> allowed.
+    write_state(active_fault={"kind": "service_error", "verb": "propose", "code": 1, "status": 502, "error": "502"})
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Files boundary: 15 refused, 16 allowed.
+    write_state()
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(n_files=15), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(n_files=16), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Deprecation boundaries: 3 allowed; dep_ops == dep_remaining allowed; 2 with rem=10 refused.
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(n_files=1, n_deps=2), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(n_files=1, n_deps=3), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    write_state(quotas={"deprecations_per_day": {"limit": 10, "used": 9, "remaining": 1}})
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(n_files=1, n_deps=1), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Evidence size boundary: 512 KiB - 1 refused, 512 KiB allowed.
+    write_state()
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(512 * 1024 - 1), state_dir=st,
+                                           local_status="would_apply") is not None
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(512 * 1024), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Batch parked flag -> allowed.
+    write_state(batch_parked=True)
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Batch age boundary: 895s refused, 900s allowed.
+    write_state(batch_opened_at=maint._iso(maint._now() - timedelta(seconds=895)))
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+    write_state(batch_opened_at=maint._iso(maint._now() - timedelta(seconds=905)))
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+
+    # Prior failed propose for an item in `work_items` -> allowed (retry never blocked); unrelated item -> refused.
+    write_state()
+    props_p = run_dir_p / "proposals.jsonl"
+    props_p.write_text(json.dumps({"items": ["it_other0000000"], "exit": 6, "status": "rejected"}) + "\n",
+                       encoding="utf-8")
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+    props_p.write_text(json.dumps({"items": ["it_aaaaaaaaaaaa"], "exit": 7, "status": "rejected"}) + "\n",
+                       encoding="utf-8")
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    props_p.unlink()
+
+    # Unresolved `.mine` conflict in workspace -> allowed.
+    write_state()
+    mine_f = ws_dir / "metrics" / "m0.md.mine"
+    mine_f.parent.mkdir(parents=True, exist_ok=True)
+    mine_f.write_text("mine\n", encoding="utf-8")
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is None
+    mine_f.unlink()
+
+    # Stderr stream safety: separate streams mirror `[BATCH REQUIRED]`, merged `--json 2>&1` does NOT corrupt JSON.
+    monkeypatch.setattr(maint, "_same_stream", lambda a, b: False)
+    capsys.readouterr()
+    maint.emit_batch_refusal("[BATCH REQUIRED] claim next", as_json=True)
+    assert "[BATCH REQUIRED]" in capsys.readouterr().err
+    monkeypatch.setattr(maint, "_same_stream", lambda a, b: True)
+    capsys.readouterr()
+    maint.emit_batch_refusal("[BATCH REQUIRED] claim next", as_json=True)
+    assert capsys.readouterr().err == ""
+
+    # Cached `noop` validation status must NOT be misclassified as `would_apply` by propose batch guard (kills M27),
+    # and explicit `validate --source-id` must surface in `batch_hint` even without disk auto-detection (kills M28).
+    r_np = enqueue(loop, "repo:hb-noop#1", "Noop cache probe.\n")
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-HB-NOOP", "--max-items", "20", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", str(st), "--config", loop["config"])[0] == 0
+    code, nn = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    assert code == 0 and nn["item"] == r_np
+    ws_n = Path(nn["commands"][0].split()[3])
+    rf_n = maint.run_dir(st, "R-HB-NOOP") / "run.json"
+    sn = json.loads(rf_n.read_text(encoding="utf-8"))
+    sn["last_ready"] = 150
+    rf_n.write_text(json.dumps(sn), encoding="utf-8")
+    # Write a concept edit to test explicit --source-id (M28), then cache a `noop` status to verify M27.
+    assert wiki(capsys, "concept", "new", PROBE, "--dir", str(ws_n), "--type", "Metric", "--title", "Noop probe",
+                "--description", "Tests cached noop and explicit source-id", "--tags", "metric",
+                "--source-id", "sid-disk-a")[0] == 0
+    with (ws_n / PROBE).open("a", encoding="utf-8") as cf:
+        cf.write("Claim A.[^sid-disk-a]\n\n[^sid-disk-a]: src\n")
+    # Explicit --source-id override (different from disk-detected sid-disk-a) is passed through validate -> batch_hint.
+    monkeypatch.setattr(maint, "_active_workspace_source_id", lambda _r: None)
+    code, v_sid = wiki_json(capsys, "validate", "--dir", str(ws_n), "--item", r_np, "--source-id", "sid-disk-a")
+    assert code == 0 and "sid-disk-a" in v_sid.get("batch_hint", ""), v_sid
+    # Cache a `noop` status for the exact current request fingerprint -> propose must NOT return batch_required!
+    ws_state = ws_cli.load(ws_n)
+    req_n, ev_n = ws_cli.build(ws_n, ws_state, item=[r_np])
+    ws_cli._record_validation(ws_n, ws_state, req_n, ev_n, {"status": "noop"}, cacheable=True)
+    submit_seen = []
+
+    def fake_noop_submit(*_a, **_k):
+        submit_seen.append(1)
+        return 200, {"status": "done", "noop": True}
+
+    monkeypatch.setattr(ws_cli, "submit", fake_noop_submit)
+    code, p_noop = wiki_json(capsys, "propose", "--dir", str(ws_n), "--item", r_np, "--state-dir", str(st))
+    assert code == 0 and len(submit_seen) == 1 and p_noop.get("status") != "batch_required", (code, p_noop)
