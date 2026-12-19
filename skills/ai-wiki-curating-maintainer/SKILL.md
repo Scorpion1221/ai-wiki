@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.76 -->
+<!-- ai-wiki:version 0.3.77 -->
 
 # AI Wiki Curating Maintainer
 
@@ -75,7 +75,7 @@ Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 
 - Exit `10` (queue empty) or `11` (`--max-items` or `--deadline` spent): propose any open batch first, then go to §5.
 - Exit `12`: the workspace holds edits. With an `item`, finish it (§3.4) or park it; without
   one, rerun the §2 `begin` command, which resets the workspace.
-- **Batch.** The writer's cost per changeset is fixed (~65 s/commit), so default to batching 3 to 6 items whenever `ready > 0` and budget remains: after editing an item, follow `batch_hint` from `maint next`/`validate` (even after context compaction) and run `maint next --batch --json` to claim one more while keeping your edits. Pick one shared batch `<eid>` upfront (`batch-YYYY-MM-DD-01`) across all concepts touched in the batch, then pass one `--item` per batch item. Every batch item needs evidence of its own (attention/triage needs `add-evidence` first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a batch under 20 changed files and at most 3 deprecations; on an unfixable refusal, `maint park` the named item and propose the rest. Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop: inspect each item individually.
+- **Batch.** The writer's cost per changeset is fixed (~65 s/commit), so default to batching 3 to 6 items whenever `ready > 0` and budget remains (and under high backlog `ready >= 100`, `propose` enforces `>= 3` items via exit `2` `batch_required`, keeping your edits): use `batch.source_id` from `maint next` as the one shared `<eid>` across all concepts touched in the batch, follow `batch_hint` from `maint next`/`validate` (even after context compaction), and run `maint next --batch --json` to claim the next item while keeping your edits, then pass one `--item` per batch item. Every batch item needs evidence of its own (attention/triage needs `add-evidence` first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a batch under 20 changed files and at most 3 deprecations; on an unfixable refusal, `maint park` the named item and propose the rest. Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop: inspect each item individually.
 
 ### 3.2 Triage
 
@@ -215,6 +215,7 @@ Pass the same extra flags to both, and only when true:
 |---|---|---|
 | validate exit `6` | fix by each error's `code`, `path`, `line` and `hint`; validate again | 5 rounds, then park `model_output` |
 | propose exit `0` | committed; the item is closed and the workspace re-pulled. Keep one line (item, changeset id, files) and forget the rest; back to §3.1 | - |
+| propose exit `2` (`batch_required`) | high-backlog batch guard kept your edits (no commit sent): run `ai-wiki -b "$bundle" maint next --batch --json`, reuse `detail.active_source_id` on the next concept(s), then propose all open `--item`s together | - |
 | propose exit `6` (`deprecations_per_day`) | **do not end the run**: drop `--deprecate`/`--retire` and re-propose non-deprecation edits, or park only a deprecation-only item `capacity`, then back to §3.1 | - |
 | propose exit `6` (400/413/422) | fix as above, validate, propose again | 2 re-proposals, then park `model_output` |
 | propose exit `7` (409), `conflict` or `unknown_base` | `ai-wiki -b "$bundle" workspace pull --dir "$WS"` (exit `7` lists the `<path>.mine` copies); re-apply your intent from each to the new file; validate; propose | 2, then park `conflict` |
