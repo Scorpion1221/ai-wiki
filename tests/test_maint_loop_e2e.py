@@ -2861,18 +2861,53 @@ def test_propose_high_backlog_batch_guard_escape_hatches(loop, capsys, monkeypat
     assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
                                            local_status="would_apply") is None
 
-    # Prior failed propose for an item in `work_items` -> allowed (retry never blocked); unrelated item -> refused.
+    # Prior failed propose for an item in `work_items` -> allowed ONLY for sent failures (R1-3);
+    # local pre-send rejections (`sent: False`) and unrelated items MUST still refuse!
     write_state()
     props_p = run_dir_p / "proposals.jsonl"
-    props_p.write_text(json.dumps({"items": ["it_other0000000"], "exit": 6, "status": "rejected"}) + "\n",
+    props_p.write_text(json.dumps({"items": ["it_other0000000"], "exit": 6, "status": "rejected", "sent": True}) + "\n",
                        encoding="utf-8")
     assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
                                            local_status="would_apply") is not None
-    props_p.write_text(json.dumps({"items": ["it_aaaaaaaaaaaa"], "exit": 7, "status": "rejected"}) + "\n",
+    props_p.write_text(
+        json.dumps({"items": ["it_aaaaaaaaaaaa"], "exit": 6, "status": "rejected", "sent": False}) + "\n",
+        encoding="utf-8",
+    )
+    assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                           local_status="would_apply") is not None
+    props_p.write_text(json.dumps({"items": ["it_aaaaaaaaaaaa"], "exit": 7, "status": "rejected", "sent": True}) + "\n",
                        encoding="utf-8")
     assert maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
                                            local_status="would_apply") is None
     props_p.unlink()
+
+    # R1-4: unlisted open items appear in BOTH `error` (stderr mirror) and `hint`.
+    write_state(open_items=["it_aaaaaaaaaaaa", "it_bbbbbbbbbbbb", "it_cccccccccccc"])
+    res_unlisted = maint.check_propose_batch_guard(ws_dir, "kb-a", make_req(), make_ev(), state_dir=st,
+                                                   local_status="would_apply")
+    assert res_unlisted is not None
+    assert "it_bbbbbbbbbbbb" in res_unlisted["error"] and "it_cccccccccccc" in res_unlisted["error"], res_unlisted
+    assert "--item it_aaaaaaaaaaaa --item it_bbbbbbbbbbbb --item it_cccccccccccc" in res_unlisted["error"]
+    assert "it_bbbbbbbbbbbb" in res_unlisted["hint"]
+
+    # R1-2: batch_hint(validate), _commands(), and _batch_guard_enforced() align with active escapes
+    # (batch_parked, <=10m deadline margin, >=15m batch age, and deprecation quota boundary).
+    st_parked = write_state(last_ready=150, batch_parked=True)
+    assert not maint._batch_guard_enforced(st_parked, ready=150)
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_aaaaaaaaaaaa"], phase="validate", state_dir=st) is None
+    assert maint._commands(st_parked, st, "it_aaaaaaaaaaaa", open_items=["it_aaaaaaaaaaaa"],
+                           ready=150)[1].startswith("ai-wiki propose ")
+    st_near = write_state(last_ready=150, deadline=maint._iso(maint._now() + timedelta(seconds=300)))
+    assert not maint._batch_guard_enforced(st_near, ready=150)
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_aaaaaaaaaaaa"], phase="validate", state_dir=st) is None
+    assert maint._commands(st_near, st, "it_aaaaaaaaaaaa", open_items=["it_aaaaaaaaaaaa"],
+                           ready=150)[1].startswith("ai-wiki propose ")
+    st_old = write_state(last_ready=150, batch_opened_at=maint._iso(maint._now() - timedelta(seconds=905)))
+    assert not maint._batch_guard_enforced(st_old, ready=150)
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_aaaaaaaaaaaa"], phase="validate", state_dir=st) is None
+    write_state(last_ready=150, quotas={"deprecations_per_day": {"limit": 10, "used": 9, "remaining": 1}})
+    assert maint.batch_hint(ws_dir, "kb-a", items=["it_aaaaaaaaaaaa"], phase="validate",
+                            state_dir=st, deprecations=1) is None
 
     # Unresolved `.mine` conflict in workspace -> allowed.
     write_state()

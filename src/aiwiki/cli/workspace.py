@@ -882,8 +882,9 @@ def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = Fa
         if not state["actor"]:
             raise WorkspaceError("this token has no actor to stamp as generated.by, so the writer refuses its "
                                  "changesets; use a process: or human: token", PREFLIGHT)
-        local_status = _cached_validation_status(root, state, request, evidence)
-        if local_status is None:
+        if _has_valid_cache(root, state, request, evidence):
+            local_status = _cached_validation_status(root, state, request, evidence) or "would_apply"
+        else:
             local = judge(root, state, request, evidence)
             if local["status"] == "rejected":
                 _clear_validation(root)

@@ -577,7 +577,7 @@ def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: in
     tail = _state_dir_tail(state_dir)
     cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
     eff_min = _effective_min_batch(state, open_count=open_count)
-    high_backlog = ready >= BATCH_ENFORCE_READY and eff_min > open_count
+    high_backlog = _batch_guard_enforced(state, ready=ready) and eff_min > open_count
     if phase == "next":
         if open_count < BATCH_TARGET_MIN:
             guard_note = f", min={eff_min}" if high_backlog else ""
@@ -666,9 +666,28 @@ def _batch_age_seconds(opened_iso: object) -> float | None:
     return (_now() - opened).total_seconds()
 
 
+def _batch_guard_enforced(state: dict, *, ready: int | None = None) -> bool:
+    """True when high-backlog batch enforcement is active (ready >= 100 and no run-level escape applies)."""
+    eff_ready = ready if isinstance(ready, int) and not isinstance(ready, bool) else state.get("last_ready")
+    if not isinstance(eff_ready, int) or isinstance(eff_ready, bool) or eff_ready < BATCH_ENFORCE_READY:
+        return False
+    if state.get("stopped") in STOPPED_TERMINAL:
+        return False
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return False
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return False
+    if state.get("batch_parked"):
+        return False
+    age_s = _batch_age_seconds(state.get("batch_opened_at"))
+    return not (age_s is not None and age_s >= BATCH_ENFORCE_MAX_AGE_S)
+
+
 def _has_prior_failed_propose(state_dir: Path, run: str, items: list[str], *,
                               run_folder: Path | None = None) -> bool:
-    """True when any item in ``items`` already had a non-OK ``propose`` record in this run."""
+    """True when any item in ``items`` already had a sent non-OK ``propose`` record in this run."""
     item_set = set(items)
     if not item_set:
         return False
@@ -685,7 +704,7 @@ def _has_prior_failed_propose(state_dir: Path, run: str, items: list[str], *,
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(row, dict) or row.get("exit") == OK:
+            if not isinstance(row, dict) or row.get("exit") == OK or row.get("sent") is False:
                 continue
             row_items = row.get("items")
             if isinstance(row_items, list) and any(item_id in item_set for item_id in row_items):
@@ -773,16 +792,22 @@ def check_propose_batch_guard(root: Path, bundle: str | None, request: dict, evi
     item_flags = " ".join(f"--item {item_id}" for item_id in items)
     if unlisted_open:
         extra = ", ".join(unlisted_open)
+        all_flags = " ".join(f"--item {item_id}" for item_id in open_items)
         hint = (f"Finish/include already-open batch item(s) ({extra}) or claim more with `{next_cmd}`, "
-                f"reusing source-id `{active_sid}`, then propose with all `--item` flags.")
+                f"reusing source-id `{active_sid}`, then propose with `{all_flags}`.")
+        error = (
+            f"refusing {len(items)}-item propose under high backlog (ready={ready} >= {BATCH_ENFORCE_READY}, "
+            f"need >={eff_min} items in batch): already holding open item(s) {extra}; pass all open `--item` "
+            f"flags (`{all_flags}`) or claim more with `{next_cmd}` (reuse source-id `{active_sid}`)"
+        )
     else:
         hint = (f"Run `{next_cmd}` to claim another item (keep current edits, reuse source-id `{active_sid}`), "
                 f"then propose `{item_flags} --item <next> ...` once >= {eff_min} items are ready.")
-    error = (
-        f"refusing {len(items)}-item propose under high backlog (ready={ready} >= {BATCH_ENFORCE_READY}, "
-        f"need >={eff_min} items in batch; ~65s fixed commit cost): run `{next_cmd}` and reuse "
-        f"source-id `{active_sid}`"
-    )
+        error = (
+            f"refusing {len(items)}-item propose under high backlog (ready={ready} >= {BATCH_ENFORCE_READY}, "
+            f"need >={eff_min} items in batch; ~65s fixed commit cost): run `{next_cmd}` and reuse "
+            f"source-id `{active_sid}`"
+        )
     detail = {
         "code": "batch_required",
         "batch_size": len(items),
@@ -862,6 +887,21 @@ def batch_hint(root: Path, bundle: str | None, *, items: list[str], phase: str,
     ready = state.get("last_ready")
     if not isinstance(ready, int) or ready <= 0:
         return None
+    if phase == "validate":
+        if state.get("batch_parked") or state.get("stopped") in STOPPED_TERMINAL:
+            return None
+        fault = state.get("active_fault")
+        if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+            return None
+        rem_s = _remaining_seconds(state.get("deadline"))
+        if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+            return None
+        age_s = _batch_age_seconds(state.get("batch_opened_at"))
+        if age_s is not None and age_s >= BATCH_ENFORCE_MAX_AGE_S:
+            return None
+        dep_rem = _dep_remaining(state)
+        if deprecations > 0 and dep_rem is not None and deprecations >= dep_rem:
+            return None
     active_sid = source_id if phase == "validate" else None
     if phase == "validate" and not active_sid:
         active_sid = _active_workspace_source_id(root)
@@ -1497,7 +1537,7 @@ def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[st
     skip_cmd = f"ai-wiki maint skip {item_id} --reason <reason>{tail}"
     batch_cmd = f"ai-wiki maint next --batch{tail} --json"
     can_batch = bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
-    if (can_batch and isinstance(ready, int) and ready >= BATCH_ENFORCE_READY
+    if (can_batch and _batch_guard_enforced(state, ready=ready)
             and len(items) < _effective_min_batch(state, open_count=len(items))):
         return [val_cmd, batch_cmd, prop_cmd, skip_cmd]
     cmds = [val_cmd, prop_cmd, skip_cmd]
@@ -1667,7 +1707,7 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
         loop_hint_out.append(l_hint)
     rem_min = _remaining_minutes(state.get("deadline"))
     batch_info: dict = {"open": open_items, "size": len(open_items), "source_id": batch_sid}
-    if isinstance(ready, int) and ready >= BATCH_ENFORCE_READY:
+    if _batch_guard_enforced(state, ready=ready):
         batch_info["min"] = eff_min
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
