@@ -666,3 +666,20 @@ def test_installed_maintainer_skill_documents_loop_hint_and_forbids_stderr_disca
 
     hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
     assert "compaction" in hard_prohibitions.lower() and "2>/dev/null" in hard_prohibitions
+
+
+def test_installed_maintainer_skill_documents_high_backlog_batch_guard(tmp_path: Path) -> None:
+    """2026-12-19 (0.3.77): soft batch_hint failed in 3/6 full 0.3.74/0.3.75 runs (0% batching) and
+    collapsed after compaction in 2 more. The installed skill must document the deterministic exit-2
+    `batch_required` guard on `propose` and reusing `batch.source_id` within the 310-line budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    batch_section = _section(maint_md, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch.source_id" in batch_section and "batch_required" in batch_section
+
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "propose exit `2`" in propose_section and "batch_required" in propose_section
+    assert "maint next --batch --json" in propose_section
