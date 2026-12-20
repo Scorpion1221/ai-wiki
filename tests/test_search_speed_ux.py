@@ -1312,3 +1312,333 @@ def test_camelcase_subphrase_snippet_boundaries_and_postings_edge_cases(tmp_path
     long_term = "a" * (B._MEMO_TERM_CHARS + 5)
     idx.camel_term_postings(long_term)
     assert f"\x01c:{long_term}" not in idx.memo
+
+
+# --- subphrase prefilter + bounded memo & boolean OR/AND stripping (2026-12-20, 0.3.78) ----------
+
+
+def test_subphrase_prefilter_memo_skips_unrelated_docs_and_preserves_exact_scores(tmp_path: Path) -> None:
+    """2026-12-20 (0.3.78): subphrase scoring prefilters via postings+field-mask intersection and
+    per-snapshot LRU memo without scanning unrelated docs' bodies, preserves CamelCase cross-match
+    and short-part / dated subphrases, and matches exact weight semantics (max across fields + camel)."""
+    exact_doc = "analytics/web-exp-exposure-contract.md"
+    camel_doc = "analytics/web-exp-camel-alias.md"
+    both_doc = "analytics/web-exp-body-and-camel-alias.md"
+    short_doc = "features/gpt-6-3-astra-dev-1.md"
+    single_char_doc = "references/single-char-subphrase.md"
+    dated_12 = "references/daily-spend-2026-12-12.md"
+    dated_07 = "references/daily-spend-2026-12-07.md"
+
+    _write_concept(
+        tmp_path,
+        exact_doc,
+        "Web_Exp_Exposure Spec",
+        "Logs experiment_key and variation_id on web exposure.",
+    )
+    _write_concept(
+        tmp_path,
+        camel_doc,
+        "Web Experiment Telemetry",
+        "Captures experimentKey payload on web clients.",
+        aliases=["webExpExposure"],
+    )
+    _write_concept(
+        tmp_path,
+        both_doc,
+        "Web Experiment Hybrid",
+        "Mentions web_exp_exposure in body only while alias carries CamelCase.",
+        aliases=["webExpExposure"],
+    )
+    _write_concept(
+        tmp_path,
+        short_doc,
+        "GPT-6.3-Astra Dev-1",
+        "Model patrol for gpt-6.3-astra on dev-1 environment.",
+    )
+    _write_concept(
+        tmp_path,
+        single_char_doc,
+        "Alpha Beta Connector",
+        "Alpha beta pipeline uses a-b routing.",
+    )
+    _write_concept(
+        tmp_path,
+        dated_12,
+        "Daily Spend Handoff 2026-12-12",
+        "Daily spend report for 2026-12-12 web campaigns.",
+    )
+    _write_concept(
+        tmp_path,
+        dated_07,
+        "Daily Spend Handoff 2026-12-07",
+        "Daily spend report for 2026-12-07 web campaigns.",
+    )
+    distractors = []
+    for i in range(15):
+        rel = f"notes/web-experiment-distractor-{i:02d}.md"
+        _write_concept(
+            tmp_path,
+            rel,
+            f"Web Experiment Note {i}",
+            f"Generic web experiment discussion {i} without target identifier.",
+        )
+        distractors.append(rel)
+    # Cross-field distractor: carries 'web' in title ONLY, 'exp' in tags ONLY, and 'exposure' in body ONLY,
+    # so per-field mask AND is 0 and body must NOT be scanned for ' web exp exposure '.
+    split_field_doc = "notes/split-field-distractor.md"
+    _write_concept(
+        tmp_path,
+        split_field_doc,
+        "Web Summary",
+        "Unrelated exposure overview without other tokens.",
+        tags=["exp"],
+    )
+    # Single-term twin docs: match ONLY 'alpha' in dfields (len(mterms)==1) while one also carries
+    # CamelCase webExpExposure in cfields; sub_score must stay 0.0 when len(mterms) < 2.
+    single_term_camel = "notes/single-term-camel-a.md"
+    single_term_plain = "notes/single-term-plain-b.md"
+    _write_concept(tmp_path, single_term_camel, "Alpha Marker", "Alpha marker with webExpExposure mention.")
+    _write_concept(tmp_path, single_term_plain, "Alpha Marker", "Alpha marker with plainPlaceholder mention.")
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+
+    # Guard helper: only subphrases with all parts len>=2 and parts[1:] starting with [a-z] can match camel_fields.
+    assert B._sub_can_match_camel("web exp exposure") is True
+    assert B._sub_can_match_camel("v5 dual") is True
+    assert B._sub_can_match_camel("waio 7908") is False
+    assert B._sub_can_match_camel("2026 12 12") is False
+    assert B._sub_can_match_camel("dev 1") is False
+    assert B._sub_can_match_camel("cross t") is False
+    assert B._sub_can_match_camel("a beta") is False
+    assert B._sub_can_match_camel("gpt 6 3 astra") is False
+
+    # Pre-warm base postings so only subphrase_weights / _lexical_scored body scanning is measured.
+    q = "Web_Exp_Exposure experiment_key variation_id"
+    for t in B._tokens(q):
+        idx.postings(t)
+
+    # Instrument both a missing-token distractor and the cross-field distractor on this exact snapshot:
+    # neither has all subphrase tokens in the same field, so prefilter must skip both bodies completely.
+    scans: list[str] = []
+
+    class _TrackedStr(str):
+        def __contains__(self, item: object) -> bool:
+            if isinstance(item, str) and "exposure" in item:
+                scans.append(item)
+            return super().__contains__(item)
+
+    for target_rel in (distractors[0], split_field_doc):
+        dist_i = next(i for i, rec in enumerate(idx.records) if rec[1] == target_rel)
+        orig_fields = idx.fields[dist_i]
+        idx.fields[dist_i] = (*orig_fields[:5], _TrackedStr(orig_fields[5]))
+
+    ranked_exact = B._lexical_ranking(tmp_path, q, snap)
+    assert scans == [], f"prefilter must not scan distractor body lacking co-located tokens: {scans}"
+    assert ranked_exact and ranked_exact[0][4][0] == exact_doc
+    ranked_paths = {e[4][0] for e in ranked_exact}
+    assert camel_doc in ranked_paths and both_doc in ranked_paths
+
+    # Single-matched-term doc (len(mterms)==1) must NOT receive sub_score even when camel subphrase matches.
+    single_hits = {r["path"]: r["score"] for r in B.search(tmp_path, "alpha Web_Exp_Exposure", top_k=20)}
+    assert single_hits[single_term_camel] == single_hits[single_term_plain]
+
+    # Both body-literal (w=1.0) and camel-alias (w=4.0) yield max weight 4.0 in subphrase_weights.
+    sdocs, sws = idx.subphrase_weights("web exp exposure")
+    w_by_path = {idx.records[d][1]: w for d, w in zip(sdocs, sws, strict=True)}
+    assert w_by_path[exact_doc] == 4.0
+    assert w_by_path[camel_doc] == 4.0
+    assert w_by_path[both_doc] == 4.0
+    assert distractors[0] not in w_by_path
+
+    # Repeated lookup hits _sub_memo (identical cached tuple object).
+    assert idx.subphrase_weights("web exp exposure") is idx.subphrase_weights("web exp exposure")
+    assert "web exp exposure" in idx._sub_memo
+
+    # Short-part subphrases (gpt-6.3-astra, dev-1) and all-len-1 subphrases (a-b) still score accurately.
+    short_hits = B.search(tmp_path, "gpt-6.3-astra dev-1", top_k=5)
+    assert short_hits and short_hits[0]["path"] == short_doc
+    ab_docs, ab_ws = idx.subphrase_weights("a b")
+    assert {idx.records[d][1]: w for d, w in zip(ab_docs, ab_ws, strict=True)} == {single_char_doc: 1.0}
+
+    # Pure calendar dates remain active in _subphrases() so exact-date lookups outrank wrong dates.
+    assert "2026 12 12" in B._subphrases("daily spend 2026-12-12", B._normalize_search_text("daily spend 2026-12-12"))
+    dated_hits = B.search(tmp_path, "daily spend 2026-12-12", top_k=5)
+    assert dated_hits and dated_hits[0]["path"] == dated_12
+
+
+def test_subphrase_and_camel_field_postings_memo_bounds_and_thread_safety(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.78): _sub_memo and _camel_memo enforce LRU capacity and _MEMO_TERM_CHARS
+    limits, and concurrent subphrase_weights lookups stay thread-safe and deterministic."""
+    import concurrent.futures
+
+    _write_concept(
+        tmp_path,
+        "features/alpha-beta.md",
+        "Alpha Beta",
+        "Tracks alpha_beta gamma_delta epsilon_zeta and alphaBeta gammaDelta.",
+    )
+    B.drop_snapshots()
+    idx = B._derived(B._snapshot(tmp_path), B._SearchIndex)
+
+    # camel_field_postings caches normal tokens and skips > _MEMO_TERM_CHARS.
+    c1 = idx.camel_field_postings("alpha")
+    c2 = idx.camel_field_postings("alpha")
+    assert c1 is c2 and len(c1[0]) == 1 and "alpha" in idx._camel_memo
+    long_tok = "a" * (B._MEMO_TERM_CHARS + 5)
+    idx.camel_field_postings(long_tok)
+    assert long_tok not in idx._camel_memo
+
+    # subphrase_weights skips > _MEMO_TERM_CHARS.
+    long_sub = " ".join(["longtoken"] * 10)
+    assert len(long_sub) > B._MEMO_TERM_CHARS
+    idx.subphrase_weights(long_sub)
+    assert long_sub not in idx._sub_memo
+
+    # LRU eviction honors _SUBPHRASE_MEMO and _CAMEL_POSTINGS_MEMO bounds.
+    monkeypatch.setattr(B, "_SUBPHRASE_MEMO", 2)
+    monkeypatch.setattr(B, "_CAMEL_POSTINGS_MEMO", 2)
+    idx._sub_memo.clear()
+    idx._camel_memo.clear()
+    for sub in ("alpha beta", "gamma delta", "epsilon zeta"):
+        idx.subphrase_weights(sub)
+    assert list(idx._sub_memo.keys()) == ["gamma delta", "epsilon zeta"]
+    for tok in ("alpha", "beta", "gamma"):
+        idx.camel_field_postings(tok)
+    assert list(idx._camel_memo.keys()) == ["beta", "gamma"]
+
+    # Concurrent calls on a fresh index produce identical deterministic results.
+    B.drop_snapshots()
+    idx2 = B._derived(B._snapshot(tmp_path), B._SearchIndex)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: idx2.subphrase_weights("alpha beta"), range(16)))
+    first_docs, first_ws = list(results[0][0]), list(results[0][1])
+    assert first_docs and first_ws == [4.0]
+    assert all(list(d) == first_docs and list(w) == first_ws for d, w in results)
+
+
+def test_strip_boolean_operators_tokens_lexical_and_hybrid_search(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.78): flanked standalone uppercase OR/AND operators are stripped from lexical
+    tokens and hybrid vector queries without mutating non-boolean queries, lowercase prose, single
+    operators, edge-position operators, attached identifiers, or punctuation-only flanks."""
+    # Flanked uppercase OR / AND stripped cleanly.
+    assert B._strip_boolean_operators("es_prose_sft_v9 退订 OR 留存 OR 评分") == (
+        "es_prose_sft_v9 退订 留存 评分",
+        True,
+    )
+    assert B._strip_boolean_operators("Stripe AND Klarna") == ("Stripe Klarna", True)
+    assert B._strip_boolean_operators("alpha OR OR beta AND gamma") == ("alpha beta gamma", True)
+    assert B._strip_boolean_operators("(Stripe OR Adyen)") == ("(Stripe Adyen)", True)
+    assert B._strip_boolean_operators("退订\u3000OR\u3000留存") == ("退订 留存", True)
+    assert B._strip_boolean_operators("OR alpha OR beta OR") == ("OR alpha beta OR", True)
+    assert "or" not in B._tokens("es_prose_sft_v9 退订 OR 留存 OR 评分")
+    assert "and" not in B._tokens("Stripe AND Klarna")
+
+    # Non-boolean / boundary inputs preserved verbatim (stripped=False).
+    unchanged_cases = (
+        "OR",
+        "AND",
+        "OR checkout",
+        "checkout OR",
+        "OR checkout flow",
+        "checkout flow OR",
+        "AND payment",
+        "payment AND",
+        "AND payment flow",
+        "payment flow AND",
+        "Stripe or Adyen",
+        "ORDER or payment",
+        "ANDROID and iOS",
+        "how traces are stored and kept",
+        "PayPal Or Apple Pay",
+        "This And That",
+        "test_OR_prod",
+        "flag-AND-gate",
+        "( OR )",
+        "- OR -",
+        "OR OR",
+        "免费用户每天能解几题？",
+    )
+    for raw_q in unchanged_cases:
+        cleaned, stripped = B._strip_boolean_operators(raw_q)
+        assert stripped is False and cleaned == raw_q, raw_q
+    assert "or" in B._tokens("Stripe or Adyen")
+    assert "and" in B._tokens("how traces are stored and kept")
+    assert "or" in B._tokens("test_OR_prod")
+
+    # Lexical end-to-end: high-IDF English 'or' page must NOT hijack a Chinese boolean OR query,
+    # and a literal "alpha or beta" title must NOT trigger active_phrase pinning on "alpha OR beta".
+    target = "experiments/es-prose-sft-v9-retention.md"
+    or_noise = "references/english-policy-or-notes.md"
+    literal_or_title = "references/alpha-or-beta-literal.md"
+    alpha_beta_target = "features/alpha-beta-core.md"
+
+    _write_concept(
+        tmp_path,
+        target,
+        "西语 es_prose_sft_v9 退订与留存读数",
+        "es_prose_sft_v9 实验退订率与留存评分复盘。",
+    )
+    _write_concept(
+        tmp_path,
+        or_noise,
+        "English Policy Notes",
+        "Either option A or option B or option C for es_prose_sft_v9 prose.",
+    )
+    _write_concept(
+        tmp_path,
+        literal_or_title,
+        "alpha or beta",
+        "Brief placeholder note.",
+    )
+    _write_concept(
+        tmp_path,
+        alpha_beta_target,
+        "Alpha Beta Core",
+        "Detailed alpha and beta architecture " * 5,
+    )
+    for i in range(18):
+        _write_concept(tmp_path, f"notes/cn-filler-{i:02d}.md", f"中文记录 {i}", f"业务指标与实验记录 {i}。")
+
+    lex_hits = B.search(tmp_path, "es_prose_sft_v9 退订 OR 留存 OR 评分", top_k=5)
+    assert lex_hits and lex_hits[0]["path"] == target
+    assert all("or" not in r["match"]["terms"] for r in lex_hits)
+
+    # Boolean OR query must disable exact-phrase pinning on literal "alpha or beta".
+    bool_hits = B.search(tmp_path, "alpha OR beta", top_k=5)
+    by_p = {r["path"]: r for r in bool_hits}
+    assert by_p[literal_or_title]["match"]["phrase"] is False
+
+    # Hybrid end-to-end: vstore.rank receives stripped query only when a boolean operator was stripped;
+    # non-boolean queries pass verbatim to vstore.rank.
+    seen_vec_queries: list[str] = []
+
+    class _SpyVectorStore:
+        def ensure(self, _snapshot, _inputs, restart=True):
+            return object()
+
+        def state(self, _index):
+            return {"model": "test", "chunks": 1, "embedded": 1, "ready": True}
+
+        def rank(self, _index, query: str):
+            seen_vec_queries.append(query)
+            return [target, or_noise], None
+
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _SpyVectorStore())
+    hyb_rows, _, retrieval = B.hybrid_search_page(tmp_path, "es_prose_sft_v9 退订 OR 留存", top_k=5)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert hyb_rows and hyb_rows[0]["path"] == target
+    assert all("or" not in r["match"]["terms"] for r in hyb_rows)
+    assert seen_vec_queries[-1] == "es_prose_sft_v9 退订 留存"
+
+    verbatim_q = "Stripe or Adyen？"
+    B.hybrid_search_page(tmp_path, verbatim_q, top_k=5)
+    assert seen_vec_queries[-1] == verbatim_q
+
+
+def test_ai_wiki_skill_documents_plain_keywords_no_boolean_syntax() -> None:
+    """2026-12-20 (0.3.78): skills/ai-wiki/SKILL.md tells readers to pass plain keywords instead of OR/AND."""
+    skill_path = Path(__file__).resolve().parents[1] / "skills" / "ai-wiki" / "SKILL.md"
+    text = skill_path.read_text(encoding="utf-8")
+    assert "OR" in text and "AND" in text and "plain keywords" in text.lower()
