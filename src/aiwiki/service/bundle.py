@@ -2079,10 +2079,11 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
         non_phrase_score = round(base_lex + sub_score, 4)
         raw_score = base_lex + phrase_score + sub_score
         knowledge_rank = ranks[doc]
-        # Hard exact-phrase pinning applies only to identity fields (path, title, aliases) so
-        # body backlinks (# Related concepts) and split descriptions retain BM25 phrase_score
-        # and truthful match["phrase"] without bypassing RRF/vector ranking.
-        active_phrase = has_identity_phrase and meta["status"] != "deprecated"
+        # Hard exact-phrase pinning applies only to active (mult > RRF_INACTIVE_CAP, i.e.
+        # non-deprecated, non-stale, stable) identity-field hits (path, title, aliases), so
+        # stale/draft/deprecated concepts and non-identity matches retain BM25 phrase_score
+        # and truthful match["phrase"] without bypassing RRF/vector ranking or lifecycle demotion.
+        active_phrase = has_identity_phrase and mults[doc] > _vectors.RRF_INACTIVE_CAP
         mask = matched_fields[doc]
         match = {
             "phrase": has_phrase,
