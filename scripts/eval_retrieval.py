@@ -19,9 +19,13 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+_ACTIVE_FRESHNESS = frozenset({"fresh", "unspecified"})
+_HTTP_USER_AGENT = "ai-wiki-cli/0.3.60 (+https://github.com/Scorpion1221/ai-wiki)"
 
 
 def _load_client_config() -> tuple[str | None, str | None, str | None]:
@@ -45,13 +49,60 @@ def _http_search(endpoint: str, token: str, bundle_name: str | None, query: str,
     if bundle_name:
         params["bundle"] = bundle_name
     url = f"{endpoint.rstrip('/')}/search?{urllib.parse.urlencode(params)}"
-    headers = {"User-Agent": "ai-wiki-cli/0.3.60 (+https://github.com/Scorpion1221/ai-wiki)"}
+    headers = {"User-Agent": _HTTP_USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - operator-supplied URL
         payload = json.loads(resp.read())
     return payload.get("results") or [], int(payload.get("total") or 0)
+
+
+def _normalize_meta(meta: object) -> dict[str, str] | None:
+    if not isinstance(meta, dict):
+        return None
+    status = meta.get("status")
+    freshness = meta.get("freshness")
+    if not isinstance(status, str) or not isinstance(freshness, str):
+        return None
+    return {"status": status, "freshness": freshness}
+
+
+def _is_active_meta(meta: dict[str, str] | None) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    return meta.get("status") == "stable" and meta.get("freshness") in _ACTIVE_FRESHNESS
+
+
+def _http_lookup(endpoint: str, token: str, bundle_name: str | None, path: str) -> dict[str, str] | None:
+    params: dict[str, object] = {"dir": path}
+    if bundle_name:
+        params["bundle"] = bundle_name
+    url = f"{endpoint.rstrip('/')}/ls?{urllib.parse.urlencode(params)}"
+    headers = {"User-Agent": _HTTP_USER_AGENT}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - operator-supplied URL
+            payload = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {"status": "missing", "freshness": "missing"}
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return None
+    if not items:
+        return {"status": "missing", "freshness": "missing"}
+    item = next((entry for entry in items if isinstance(entry, dict) and entry.get("path") == path), None)
+    if item is None:
+        return {"status": "missing", "freshness": "missing"}
+    if item.get("kind") != "concept":
+        return {"status": str(item.get("kind") or "invalid"), "freshness": "invalid"}
+    return _normalize_meta(item)
 
 
 def _local_search(bundle_dir: Path, query: str, top_k: int) -> tuple[list[dict], int]:
@@ -61,15 +112,61 @@ def _local_search(bundle_dir: Path, query: str, top_k: int) -> tuple[list[dict],
     return results, total
 
 
-def evaluate(cases: list[dict], searcher, *, top_k: int = 5) -> dict:
+def _local_lookup(bundle_dir: Path, path: str) -> dict[str, str] | None:
+    from aiwiki.service import bundle as B
+
+    try:
+        resolved = B.safe_resolve(bundle_dir, path)
+    except ValueError:
+        return {"status": "invalid", "freshness": "invalid"}
+    if not resolved.is_file():
+        return {"status": "missing", "freshness": "missing"}
+    meta = B.metadata_for_path(bundle_dir, resolved)
+    if meta is None:
+        return {"status": "invalid", "freshness": "invalid"}
+    return _normalize_meta(meta)
+
+
+def _all_expected_stale(
+    expect_paths: list[str],
+    meta_cache: dict[str, dict[str, str] | None],
+    lookup,
+) -> bool:
+    if not expect_paths:
+        return False
+    for path in expect_paths:
+        if _is_active_meta(meta_cache.get(path)):
+            return False
+    for path in expect_paths:
+        if path in meta_cache:
+            if meta_cache[path] is None:
+                return False
+            continue
+        if lookup is None:
+            return False
+        try:
+            raw = lookup(path)
+        except Exception:
+            raw = None
+        norm = _normalize_meta(raw)
+        meta_cache[path] = norm
+        if norm is None or _is_active_meta(norm):
+            return False
+    return True
+
+
+def evaluate(cases: list[dict], searcher, *, top_k: int = 5, lookup=None) -> dict:
     per_case = []
     latencies: list[float] = []
     hit3 = hit5 = zero_hits = dep3 = stale3 = forbidden_hits = 0
     mrr_sum = 0.0
+    meta_cache: dict[str, dict[str, str] | None] = {}
+    all_exp_stale_queries: list[str] = []
 
     for case in cases:
         query = case["query"]
-        expect = set(case.get("expect_any") or [])
+        expect_list = [p for p in (case.get("expect_any") or []) if isinstance(p, str)]
+        expect = set(expect_list)
         forbid = set(case.get("forbid_top3") or [])
         no_dep = bool(case.get("no_deprecated_top3", True))
 
@@ -77,6 +174,12 @@ def evaluate(cases: list[dict], searcher, *, top_k: int = 5) -> dict:
         results, total = searcher(query, top_k)
         ms = round((time.monotonic() - t0) * 1000, 1)
         latencies.append(ms)
+
+        for r in results:
+            if isinstance(r, dict) and isinstance(r.get("path"), str):
+                norm = _normalize_meta(r)
+                if norm is not None:
+                    meta_cache[r["path"]] = norm
 
         paths = [r.get("path", "") for r in results]
         top3 = results[:3]
@@ -103,6 +206,10 @@ def evaluate(cases: list[dict], searcher, *, top_k: int = 5) -> dict:
         if forbid_in_top3:
             forbidden_hits += 1
 
+        is_all_exp_stale = _all_expected_stale(expect_list, meta_cache, lookup)
+        if is_all_exp_stale:
+            all_exp_stale_queries.append(query)
+
         passed = (rank is not None and rank <= 3) and not forbid_in_top3 and (not no_dep or not has_dep3)
         per_case.append({
             "query": query,
@@ -115,6 +222,7 @@ def evaluate(cases: list[dict], searcher, *, top_k: int = 5) -> dict:
             "forbid_in_top3": forbid_in_top3,
             "has_deprecated_top3": has_dep3,
             "has_stale_top3": has_stale3,
+            "all_expected_stale": is_all_exp_stale,
         })
 
     n = max(1, len(cases))
@@ -130,6 +238,8 @@ def evaluate(cases: list[dict], searcher, *, top_k: int = 5) -> dict:
         "deprecated_in_top3_rate": round(dep3 / n, 4),
         "stale_in_top3_rate": round(stale3 / n, 4),
         "forbidden_hits": forbidden_hits,
+        "all_expected_stale_cases": len(all_exp_stale_queries),
+        "all_expected_stale_queries": all_exp_stale_queries,
         "p50_ms": p50,
         "p95_ms": p95,
         "cases": per_case,
@@ -154,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.bundle:
         bundle_dir = Path(args.bundle).expanduser().resolve()
         searcher = lambda q, k: _local_search(bundle_dir, q, k)  # noqa: E731
+        lookup = lambda p: _local_lookup(bundle_dir, p)  # noqa: E731
     else:
         cfg_ep, token, cfg_bundle = _load_client_config()
         endpoint = args.endpoint or cfg_ep
@@ -163,8 +274,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         bname = args.bundle_name or cfg_bundle
         searcher = lambda q, k: _http_search(endpoint, token, bname, q, k)  # noqa: E731
+        lookup = lambda p: _http_lookup(endpoint, token, bname, p)  # noqa: E731
 
-    report = evaluate(cases, searcher)
+    report = evaluate(cases, searcher, lookup=lookup)
     ok = (
         report["recall_at_3"] >= args.min_recall3
         and report["deprecated_in_top3_rate"] <= args.max_deprecated3
@@ -180,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Recall@3={report['recall_at_3']*100:.1f}% | Recall@5={report['recall_at_5']*100:.1f}% | "
             f"MRR@5={report['mrr_at_5']:.3f} | Deprecated@3={report['deprecated_in_top3_rate']*100:.1f}% | "
             f"Stale@3={report['stale_in_top3_rate']*100:.1f}% | ZeroHit={report['zero_hit_rate']*100:.1f}% | "
+            f"AllExpStale={report['all_expected_stale_cases']} | "
             f"P50={report['p50_ms']}ms P95={report['p95_ms']}ms | gate={'PASS' if ok else 'FAIL'}"
         )
         failed = [c for c in report["cases"] if not c["passed"]]
@@ -187,7 +300,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Failed ({len(failed)}):")
             for c in failed:
                 top3_s = ", ".join(f"{r['path']}({r['status']}/{r['freshness']})" for r in c["top3"])
-                print(f"  - [{c['domain']}] {c['query']} (rank={c['rank']}) -> {top3_s}")
+                tag = " [FIXTURE_STALE]" if c.get("all_expected_stale") else ""
+                print(f"  - [{c['domain']}] {c['query']} (rank={c['rank']}){tag} -> {top3_s}")
+        if report["all_expected_stale_queries"]:
+            print(f"All-expected-stale ({report['all_expected_stale_cases']}):")
+            for q in report["all_expected_stale_queries"]:
+                print(f"  - {q}")
     return 0 if ok else 1
 
 
