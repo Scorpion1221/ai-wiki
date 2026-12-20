@@ -903,8 +903,37 @@ _CAMEL_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z0-9]*(?:[a-z][A-Z]|[A-Z0-9][A-Z][a-z])[A-Za-z0-9]*(?![A-Za-z0-9])"
 )
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z0-9])(?=[A-Z][a-z])")
+_BOOLEAN_OPERATORS = frozenset(("OR", "AND"))
 _RRF_LEX_SCORE_FLOOR = 0.05  # exclude ubiquitous-prefix tail noise (<5% of top non-phrase score) from RRF lexical input
 _VECTOR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aiwiki-embed")
+
+
+def _strip_boolean_operators(query: str) -> tuple[str, bool]:
+    """Strip standalone all-caps boolean operators (``OR``/``AND``) flanked by searchable tokens.
+
+    Preserves single-token queries, leading/trailing operators, lowercase/mixed-case prose
+    (``or``/``and``), attached identifiers (``test_OR_prod``), and non-boolean queries verbatim.
+    """
+    if not query:
+        return query, False
+    raw = query if query.isascii() else unicodedata.normalize("NFKC", query)
+    if "OR" not in raw and "AND" not in raw:
+        return query, False
+    parts = raw.split()
+    if len(parts) < 3 or not any(p in _BOOLEAN_OPERATORS for p in parts):
+        return query, False
+    operands = [
+        i
+        for i, p in enumerate(parts)
+        if p not in _BOOLEAN_OPERATORS and _NORM_TOKEN_RE.search(p.lower())
+    ]
+    if len(operands) < 2:
+        return query, False
+    first_op, last_op = operands[0], operands[-1]
+    kept = [p for i, p in enumerate(parts) if not (p in _BOOLEAN_OPERATORS and first_op < i < last_op)]
+    if len(kept) == len(parts):
+        return query, False
+    return " ".join(kept), True
 
 
 def _normalize_search_text(value: object) -> str:
@@ -918,7 +947,8 @@ def _normalize_search_text(value: object) -> str:
 
 def _tokens(q: str) -> tuple[str, ...]:
     """Return ordered unique Latin tokens and CJK bigrams for explainable matching."""
-    normalized = _normalize_search_text(q)
+    cleaned, _ = _strip_boolean_operators(q)
+    normalized = _normalize_search_text(cleaned)
     toks = [w for w in re.findall(r"[a-z0-9]+", normalized) if len(w) >= 2]
     for run in re.findall(rf"[{_CJK}]+", normalized):
         if len(run) == 1:
@@ -926,6 +956,42 @@ def _tokens(q: str) -> tuple[str, ...]:
         for i in range(len(run) - 1):
             toks.append(run[i:i + 2])  # CJK bigrams — whitespace tokenization fails on Chinese
     return tuple(dict.fromkeys(toks))
+
+
+def _sub_can_match_camel(sub: str) -> bool:
+    """Whether a normalized space-separated subphrase can appear in ``camel_fields``.
+
+    ``_camel_parts`` only splits before ``[A-Z]`` and keeps parts of length >= 2, so every part
+    must be a Latin token of length >= 2 and every part after the first must start with ``[a-z]``.
+    """
+    parts = sub.split()
+    if len(parts) < 2:
+        return False
+    return (
+        all(len(p) >= 2 and bool(_LATIN_TERM_RE.fullmatch(p)) for p in parts)
+        and all("a" <= p[0] <= "z" for p in parts[1:])
+    )
+
+
+def _intersect_field_masks(entries: list[tuple[array, bytes]]) -> dict[int, int]:
+    """Intersect ``(docs, field_masks)`` postings in ascending DF order, keeping nonzero bitmasks."""
+    if not entries or any(len(e[0]) == 0 for e in entries):
+        return {}
+    ordered = sorted(entries, key=lambda e: len(e[0]))
+    docs0, masks0 = ordered[0]
+    cand = dict(zip(docs0, masks0, strict=True))
+    for docs_k, masks_k in ordered[1:]:
+        if not cand:
+            break
+        nxt: dict[int, int] = {}
+        for d, m in zip(docs_k, masks_k, strict=True):
+            prev_m = cand.get(d)
+            if prev_m is not None:
+                cm = prev_m & m
+                if cm:
+                    nxt[d] = cm
+        cand = nxt
+    return cand
 
 
 def _subphrases(q: str, full_phrase: str) -> tuple[str, ...]:
@@ -1067,6 +1133,8 @@ def _snippet(
 _SEARCH_WEIGHTS = {"path": 4.0, "title": 4.0, "aliases": 4.0, "tags": 2.0, "description": 2.0, "body": 1.0}
 _IDENTITY_PHRASE_FIELDS = frozenset(("path", "title", "aliases"))
 _POSTINGS_MEMO = 4096  # queried terms kept per snapshot, about 13 bytes per matching concept each
+_SUBPHRASE_MEMO = 1024  # compound subphrase best-weight maps kept per snapshot
+_CAMEL_POSTINGS_MEMO = 2048  # per-token camel_fields postings kept per snapshot for subphrase prefiltering
 _MEMO_TERM_CHARS = 64  # a longer term, which no word is, is scored per request: the memo's keys stay small
 
 
@@ -1342,6 +1410,8 @@ class _SearchIndex:
         self.characters = chars
         self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
         self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
+        self._sub_memo: OrderedDict[str, tuple[array, array]] = OrderedDict()
+        self._camel_memo: OrderedDict[str, tuple[array, bytes]] = OrderedDict()
         self.lock = threading.Lock()
         self._needs_persist: bool = (
             bool(self.records)
@@ -1511,6 +1581,130 @@ class _SearchIndex:
                 counts.append(row)
         return self._memo_store(key, self._score_postings(docs, counts))
 
+    def camel_field_postings(self, term: str) -> tuple[array, bytes]:
+        """Single-word Latin ``(docs, field_masks)`` across ``self.camel_fields`` only (bounded LRU)."""
+        with self.lock:
+            if term in self._camel_memo:
+                self._camel_memo.move_to_end(term)
+                return self._camel_memo[term]
+        needle = f" {term} "
+        docs, masks = array("I"), bytearray()
+        for doc, cf in enumerate(self.camel_fields):
+            mask = 0
+            for i in range(6):
+                ct = cf[i]
+                if ct and needle in ct:
+                    mask |= 1 << i
+            if mask:
+                docs.append(doc)
+                masks.append(mask)
+        entry = (docs, bytes(masks))
+        if len(term) <= _MEMO_TERM_CHARS:
+            with self.lock:
+                self._camel_memo[term] = entry
+                while len(self._camel_memo) > _CAMEL_POSTINGS_MEMO:
+                    self._camel_memo.popitem(last=False)
+        return entry
+
+    def subphrase_weights(
+        self,
+        sub: str,
+        base_postings: dict[str, tuple[array, array, bytes, float]] | None = None,
+    ) -> tuple[array, array]:
+        """Best matching field weight per concept for compound subphrase ``sub`` across
+        ``self.fields`` and ``self.camel_fields``, prefiltered by postings+field-mask intersection
+        and cached in a bounded per-snapshot LRU memo."""
+        with self.lock:
+            if sub in self._sub_memo:
+                self._sub_memo.move_to_end(sub)
+                return self._sub_memo[sub]
+        needle = _phrase_needle(sub)
+        if not needle:
+            return array("I"), array("d")
+        parts = sub.split()
+        toks = tuple(dict.fromkeys(p for p in parts if len(p) >= 2))
+        weights = tuple(_SEARCH_WEIGHTS.values())
+        fields_all = self.fields
+        camel_all = self.camel_fields
+        best: dict[int, float] = {}
+        bmap = base_postings or {}
+        tok_df: dict[str, int] = {}
+        # 1. Exact dfields match: intersect constituent postings + field bitmasks so only candidate
+        #    docs/fields carrying every len>=2 token in the same field are substring-checked.
+        if toks:
+            d_entries: list[tuple[array, bytes]] = []
+            missing = False
+            for t in toks:
+                pe = bmap.get(t)
+                if pe is None:
+                    pe = self.postings(t)
+                df = len(pe[0])
+                tok_df[t] = df
+                if df == 0:
+                    missing = True
+                    break
+                d_entries.append((pe[0], pe[2]))
+            if not missing:
+                for d, cm in _intersect_field_masks(d_entries).items():
+                    df_row = fields_all[d]
+                    for i in range(6):
+                        if (cm >> i) & 1 and needle in df_row[i]:
+                            best[d] = weights[i]
+                            break
+        else:
+            for d, df_row in enumerate(fields_all):
+                for i in range(6):
+                    if needle in df_row[i]:
+                        best[d] = weights[i]
+                        break
+        # 2. Exact cfields match: only when CamelCase splits can mathematically produce ``sub``.
+        #    Scan rarest token first (by base postings DF) and short-circuit as soon as empty.
+        if _sub_can_match_camel(sub):
+            fallback_df = len(fields_all) + 1
+            utoks = sorted(
+                dict.fromkeys(parts),
+                key=lambda t: tok_df[t] if t in tok_df else (len(bmap[t][0]) if t in bmap else fallback_df),
+            )
+            cand: dict[int, int] | None = None
+            for t in utoks:
+                cdocs, cmasks = self.camel_field_postings(t)
+                if len(cdocs) == 0:
+                    cand = {}
+                    break
+                if cand is None:
+                    cand = dict(zip(cdocs, cmasks, strict=True))
+                else:
+                    nxt: dict[int, int] = {}
+                    for d, m in zip(cdocs, cmasks, strict=True):
+                        pm = cand.get(d)
+                        if pm is not None:
+                            cm = pm & m
+                            if cm:
+                                nxt[d] = cm
+                    cand = nxt
+                    if not cand:
+                        break
+            if cand:
+                for d, cm in cand.items():
+                    cur = best.get(d, 0.0)
+                    if cur >= weights[0]:
+                        continue
+                    cf = camel_all[d]
+                    for i in range(6):
+                        w = weights[i]
+                        if w <= cur:
+                            break
+                        if (cm >> i) & 1 and needle in cf[i]:
+                            best[d] = w
+                            break
+        entry = (array("I", best.keys()), array("d", best.values()))
+        if len(sub) <= _MEMO_TERM_CHARS:
+            with self.lock:
+                self._sub_memo[sub] = entry
+                while len(self._sub_memo) > _SUBPHRASE_MEMO:
+                    self._sub_memo.popitem(last=False)
+        return entry
+
 
 def search(root: Path, query: str, top_k: int | None = 10) -> list[dict]:
     """Explainable multi-field BM25-style retrieval with identity-field exact-phrase priority.
@@ -1571,12 +1765,13 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
         rows, total = _lexical_search_page(root, query, top_k)
         return rows, total, None
     snapshot, index = _vector_view(root, vstore)
-    vec_future = _VECTOR_POOL.submit(vstore.rank, index, query) if query.strip() else None
+    effective_query, _ = _strip_boolean_operators(query)
+    vec_future = _VECTOR_POOL.submit(vstore.rank, index, effective_query) if effective_query.strip() else None
     raw_scored = _lexical_scored(root, query, snapshot)
     vector, why = vec_future.result() if vec_future is not None else ([], "empty query")
     state = _vector_state(vstore.state(index))
     if not vector:
-        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True, query=query)
+        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True, query=effective_query)
         rows = _lexical_rows(ranked[:top_k], query)
         _attach_navigation(rows, snapshot)
         for row in rows:
@@ -1611,7 +1806,7 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
             multipliers[path] = mult_by_path[path]
         elif path in records:
             multipliers[path] = _quality_multiplier(path, concept_metadata(records[path][0]))
-    fused = _vectors.fuse(rrf_lexical, phrase, vector, query, multipliers=multipliers)
+    fused = _vectors.fuse(rrf_lexical, phrase, vector, effective_query, multipliers=multipliers)
     placed = set(fused)
     order = fused + [p for p in lexical_paths if p not in placed]  # lexical matches past the fusion
     vector_rank = {path: i + 1 for i, path in enumerate(vector)}
@@ -1773,18 +1968,19 @@ _LEXICAL_ACTIVE_DAMP = 0.15  # active quality spread (~±3-4%) for pure lexical 
 
 def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
     """Raw BM25-style lexical scores and precomputed multipliers per matching concept (one postings pass)."""
-    phrase = _normalize_search_text(query)
-    terms = _tokens(query)
+    cleaned_query, stripped_bool = _strip_boolean_operators(query)
+    phrase = "" if stripped_bool else _normalize_search_text(query)
+    terms = _tokens(cleaned_query)
     if not terms:
         return []
     index = _derived(snapshot or _read_snapshot(root), _SearchIndex)
     if not index.records:
         return []
 
-    subphrases = _subphrases(query, phrase)
+    subphrases = _subphrases(cleaned_query, phrase)
     n_terms = len(terms)
     use_idf_cov = n_terms >= 9
-    raw_nfkc = unicodedata.normalize("NFKC", query)
+    raw_nfkc = unicodedata.normalize("NFKC", cleaned_query)
     camel_by_low: dict[str, tuple[str, ...]] = {}
     if _CAMEL_BOUNDARY_RE.search(raw_nfkc):
         for w in _CAMEL_WORD_RE.findall(raw_nfkc):
@@ -1795,6 +1991,7 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
     # First fetch base postings; only CamelCase tokens with 0 exact postings fall back to
     # contiguous-phrase (then individual-part) lookup across fields + camel_fields.
     base_entries = [(term, index.postings(term)) for term in terms]
+    base_postings = dict(base_entries)
     base_present = {term for term, entry in base_entries if len(entry[0]) > 0 or term not in camel_by_low}
     scored_terms: list[tuple[str, tuple[array, array, bytes, float]]] = []
     seen_keys: set[str] = set()
@@ -1844,20 +2041,26 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
     metas, ranks, mults = index.metadata_view()
     check_phrase = (not expanded_any) and n_terms > 1 and bool(phrase)
     padded_phrase = _phrase_needle(phrase) if check_phrase else ""
-    padded_subs = tuple((sub, _phrase_needle(sub)) for sub in subphrases)
     weights = tuple(_SEARCH_WEIGHTS.values())
     field_names = tuple(_SEARCH_WEIGHTS.keys())
     identity_fields = tuple(name in _IDENTITY_PHRASE_FIELDS for name in field_names)
     fields_all = index.fields
-    camel_all = index.camel_fields
     records = index.records
+
+    sub_scores: dict[int, float] = {}
+    if subphrases and lexical:
+        for sub in subphrases:
+            sdocs, sweights = index.subphrase_weights(sub, base_postings)
+            for d, bw in zip(sdocs, sweights, strict=True):
+                mterms = matched_terms.get(d)
+                if mterms is not None and len(mterms) >= 2:
+                    sub_scores[d] = sub_scores.get(d, 0.0) + bw * 0.6
 
     scored = []
     for doc in sorted(lexical):
         _path, rel, fm, body, _text = records[doc]
         mterms = matched_terms[doc]
         dfields = fields_all[doc]
-        cfields = camel_all[doc]
         phrase_score = 0.0
         has_phrase = False
         has_identity_phrase = False
@@ -1868,15 +2071,7 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
                     has_phrase = True
                     if is_identity:
                         has_identity_phrase = True
-        sub_score = 0.0
-        if padded_subs and len(mterms) >= 2:
-            for _sub, needle in padded_subs:
-                best_w = 0.0
-                for w, text, ctext in zip(weights, dfields, cfields, strict=True):
-                    if w > best_w and (needle in text or (ctext and needle in ctext)):
-                        best_w = w
-                if best_w:
-                    sub_score += best_w * 0.6
+        sub_score = sub_scores.get(doc, 0.0)
         base_lex = lexical[doc]
         if use_idf_cov and total_idf > 0.0:
             base_lex *= 0.75 + 0.25 * (matched_idf[doc] / total_idf)
@@ -1941,12 +2136,19 @@ def _lexical_ranking(root: Path, query: str, snapshot: _Snapshot | None = None) 
     """Every concept matching a query term, best first, as ``(phrase, score, rank, generated,
     (rel, fm, body, match, meta), non_phrase_score)`` without snippets: building a row's snippet
     is the costly part, so only the rows a caller returns get one (``_lexical_rows``)."""
-    return _rank_lexical_scored(_lexical_scored(root, query, snapshot), apply_active_quality=True, query=query)
+    effective_query, _ = _strip_boolean_operators(query)
+    return _rank_lexical_scored(
+        _lexical_scored(root, query, snapshot),
+        apply_active_quality=True,
+        query=effective_query,
+    )
 
 
 def _lexical_rows(ranked: list[tuple], query: str) -> list[dict]:
     """Search rows for ``ranked`` entries of ``_lexical_ranking``, each with its snippet."""
-    phrase, base_terms = _normalize_search_text(query), _tokens(query)
+    cleaned_query, stripped_bool = _strip_boolean_operators(query)
+    phrase = "" if stripped_bool else _normalize_search_text(query)
+    base_terms = _tokens(cleaned_query)
     base_term_set = set(base_terms)
     rows = []
     for _phrase, score, _rank, _generated, (rel, fm, body, match, meta), _nps in ranked:

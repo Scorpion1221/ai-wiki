@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.77 -->
+<!-- ai-wiki:version 0.3.78 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -75,8 +75,9 @@ TOON list output separates semantic `concepts` from structural `entries`; only c
 `basis`, `score`, `phrase`, `coverage` and `fields`. Paginate with `--offset <N>` instead of
 requesting huge `--top-k` / `--limit` dumps. `ls --json` returns the complete raw entry array.
 Search covers every concept at any depth and ranks active exact phrases first, then by score (rare
-terms, compound identifiers, and lifecycle/evergreen multipliers). To check 3+ exact event, field,
-or table names, use `grep --fixed` rather than cramming them into one `search`. Apply the evidence
+terms, compound identifiers, and lifecycle/evergreen multipliers). Write plain keywords rather than
+boolean `OR`/`AND` syntax — search uses hybrid matching; to check 3+ exact event, field, or table
+names, use `grep --fixed` rather than cramming them into one `search`. Apply the evidence
 gate after retrieval. When the server runs hybrid search, a row with `retrieval: vector` was found
 by meaning, not by words: it has no `score` and no `terms`, and that alone is no reason to rewrite
 the query.
