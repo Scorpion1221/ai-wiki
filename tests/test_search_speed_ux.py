@@ -989,22 +989,42 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
     assert hyb_by_path[tags_phrase]["score"] < lex_by_path[tags_phrase]["score"]
 
 
-def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monkeypatch) -> None:
-    """2026-12-07 (0.3.57): only deprecated concepts are excluded from active_phrase; stale and
-    draft concepts with exact identity-field phrase matches stay pinned (e.g. exact error-message
-    alias lookups), while deprecated identity-field hits stay excluded."""
-    stale_doc = "risks/empty-provider-output-2026-09.md"
+def test_stale_draft_and_deprecated_identity_phrase_hits_are_not_pinned(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.79): active_phrase aligns with RRF_INACTIVE_CAP (0.65), excluding
+    deprecated (0.20), stale (0.60, declared or default-expired), and draft (0.65) concepts
+    from exact-phrase pinning while keeping active stable concepts (>= 0.704) pinned and
+    preserving truthful match['phrase'] + BM25 phrase_score for inactive fallback recall."""
+    for i in range(12):
+        _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated filler note.")
+
+    declared_stale = "risks/empty-provider-output-2026-09.md"
+    default_stale = "risks/default-expired-output-2026-08.md"
     draft_doc = "features/winter-pause-draft.md"
     dep_doc = "risks/empty-provider-deprecated.md"
-    other_doc = "risks/unrelated-gemini-note.md"
+    active_other = "risks/active-gemini-retry-overview.md"
 
     _write_concept(
         tmp_path,
-        stale_doc,
+        declared_stale,
         "Provider Output Gap",
         "Semantic empty provider output details.",
         stale_after="2020-01-01",
         aliases=["gemini MAX_TOKENS"],
+    )
+    # Default-expiry stale (no stale_after, generated >90d ago -> freshness='stale', basis='default', mult=0.60)
+    default_stale_path = _write_concept(
+        tmp_path,
+        default_stale,
+        "Gemini MAX_TOKENS Legacy Gap",
+        "Legacy default-expired provider note.",
+        stale_after=None,
+    )
+    default_stale_path.write_text(
+        default_stale_path.read_text(encoding="utf-8").replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            "generated: {by: process:curator, at: '2020-01-01T00:00:00Z'}",
+        ),
+        encoding="utf-8",
     )
     _write_concept(
         tmp_path,
@@ -1023,9 +1043,10 @@ def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monk
     )
     _write_concept(
         tmp_path,
-        other_doc,
+        active_other,
         "Gemini Retry Overview",
-        "Handles gemini retries and max tokens caps across providers.",
+        "Handles gemini retries and max tokens caps across providers. " * 6,
+        description="Current gemini retry handling for max tokens caps.",
     )
 
     seen_phrase: list[set[str]] = []
@@ -1035,15 +1056,193 @@ def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monk
         seen_phrase.append(set(phrase))
         return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
 
-    vec_order = [other_doc, dep_doc, draft_doc, stale_doc]
+    # Even with all inactive docs present in vector, none may enter fuse()'s phrase set or beat active_other.
+    vec_order = [active_other, declared_stale, default_stale, draft_doc, dep_doc]
     monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
     monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
 
-    rows, _, retrieval = B.hybrid_search_page(tmp_path, "gemini MAX_TOKENS", top_k=5)
+    rows, _, retrieval = B.hybrid_search_page(tmp_path, "gemini MAX_TOKENS", top_k=10)
     assert retrieval and retrieval["mode"] == "hybrid"
-    assert seen_phrase == [{stale_doc, draft_doc}]
-    assert set(r["path"] for r in rows[:2]) == {stale_doc, draft_doc}
+    assert seen_phrase == [set()]
+    assert rows[0]["path"] == active_other
     assert rows[-1]["path"] == dep_doc
+    by_path = {r["path"]: r for r in rows}
+    assert by_path[declared_stale]["freshness"] == "stale"
+    assert by_path[default_stale]["freshness"] == "stale"
+    assert by_path[default_stale]["freshness_basis"] == "default"
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert by_path[p]["match"]["phrase"] is True
+
+    # Pure lexical mode also demotes stale/draft/deprecated below a stronger active match
+    # instead of promoting them via active_phrase=True.
+    lex_rows, _ = B._lexical_search_page(tmp_path, "gemini MAX_TOKENS", top_k=10)
+    lex_by_path = {r["path"]: r for r in lex_rows}
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert lex_by_path[p]["match"]["phrase"] is True
+    assert lex_rows[-1]["path"] == dep_doc
+    # Verify scored active_phrase flag is strictly False for every inactive concept (mult <= 0.65).
+    scored = B._lexical_scored(tmp_path, "gemini MAX_TOKENS")
+    scored_by_path = {entry[5][0]: entry for entry in scored}
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert scored_by_path[p][2] <= V.RRF_INACTIVE_CAP
+        assert scored_by_path[p][0] is False
+
+
+def test_inactive_phrase_keeps_fallback_recall_and_lowest_active_stable_stays_pinned(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """2026-12-20 (0.3.79): (a) stale concepts retain BM25 phrase_score + fallback recall when
+    no active competitor matches a unique identifier; (b) a stale concept with high raw BM25
+    loses #1 to a fresh active identity-phrase match; (c) the lowest-multiplier active stable
+    concept (dated unverified unspecified, mult=0.704 > RRF_INACTIVE_CAP=0.65) stays pinned."""
+    for i in range(12):
+        _write_concept(tmp_path, f"references/filler-{i}.md", f"Filler {i}", "Unrelated background text.")
+
+    # (a) Unique stale identifier: stale phrase hit still beats split stale hit via preserved phrase_score
+    #     and stays #1 when no active doc matches the identifier.
+    stale_exact = "risks/unique-waio-2678-stale.md"
+    stale_split = "risks/unique-2678-split-stale.md"
+    _write_concept(
+        tmp_path,
+        stale_exact,
+        "Legacy Incident",
+        "Details for ticket.",
+        stale_after="2020-01-01",
+        aliases=["WAIO-2678"],
+    )
+    _write_concept(
+        tmp_path,
+        stale_split,
+        "Legacy 2678 Note",
+        "Details for WAIO ticket 2678 split.",
+        stale_after="2020-01-01",
+    )
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store([stale_exact, stale_split]))
+    rows_id, _, _ = B.hybrid_search_page(tmp_path, "WAIO-2678", top_k=5)
+    assert rows_id[0]["path"] == stale_exact
+    assert rows_id[0]["match"]["phrase"] is True
+    assert rows_id[0]["score"] > rows_id[1]["score"]
+
+    # (b) Stale doc with higher damped score (matches exact phrase across path+title+aliases+description+body)
+    #     vs fresh active doc matching exact phrase only in aliases (reproducing the 'Humanizer paywall'
+    #     production hijack where stale score*0.60 > fresh score): fresh active MUST win #1 in both modes.
+    stale_pw = "risks/humanizer-paywall-gap-2026-08.md"
+    fresh_pw = "experiments/humanizer-tg-ab-2026-11.md"
+    _write_concept(
+        tmp_path,
+        stale_pw,
+        "Humanizer Paywall Old Gap",
+        "Humanizer paywall funnel gap observation. " * 12,
+        description="Humanizer paywall old gap description.",
+        stale_after="2020-01-01",
+        aliases=["Humanizer Paywall funnel gap"],
+        tags=["humanizer paywall"],
+    )
+    _write_concept(
+        tmp_path,
+        fresh_pw,
+        "Humanizer TG Style Experiment",
+        "Current checkout experiment with humanizer and paywall metrics. " + ("Unrelated note. " * 20),
+        description="Current experiment.",
+        stale_after="2099-01-01",
+        aliases=["Humanizer Paywall"],
+    )
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store([fresh_pw, stale_pw]))
+    hyb_pw, _, _ = B.hybrid_search_page(tmp_path, "Humanizer paywall", top_k=5)
+    assert hyb_pw[0]["path"] == fresh_pw
+    lex_pw, _ = B._lexical_search_page(tmp_path, "Humanizer paywall", top_k=5)
+    assert lex_pw[0]["path"] == fresh_pw
+    # Also confirm stale doc really has a higher lexical score than fresh_pw (proving active_phrase separation matters)
+    lex_pw_by_path = {r["path"]: r for r in lex_pw}
+    assert lex_pw_by_path[stale_pw]["score"] > lex_pw_by_path[fresh_pw]["score"]
+
+    # (c) Boundary check: lowest active stable concept (dated >=90d ago, unverified, unspecified freshness,
+    #     mult = 0.80 * 0.88 = 0.704 > RRF_INACTIVE_CAP = 0.65) MUST stay pinned, while draft (mult = 0.65)
+    #     must NOT be pinned (kills >= and over-strict threshold mutants).
+    # Use a 60d-old dated slug (not 90d+ which would trigger default-stale) with verified=False, stale_after=None.
+    old_active_date = (date.today() - timedelta(days=60)).isoformat()
+    low_active = f"experiments/canary-edge-{old_active_date}.md"
+    draft_edge = "experiments/canary-edge-draft.md"
+    high_vec = "features/canary-overview.md"
+    low_active_path = _write_concept(
+        tmp_path,
+        low_active,
+        "Canary Edge Token",
+        "Short note.",
+        status="stable",
+        stale_after=None,
+        verified=False,
+    )
+    # Ensure generated_at is recent (not default-stale >90d) so freshness='unspecified' and mult ≈ 0.736 (0.80 * 0.92)
+    recent_iso = f"{date.today().isoformat()}T00:00:00Z"
+    low_active_path.write_text(
+        low_active_path.read_text(encoding="utf-8").replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            f"generated: {{by: process:curator, at: '{recent_iso}'}}",
+        ),
+        encoding="utf-8",
+    )
+    _write_concept(
+        tmp_path,
+        draft_edge,
+        "Canary Edge Token Draft",
+        "Draft note with canary edge token repeated. " * 6,
+        status="draft",
+    )
+    _write_concept(
+        tmp_path,
+        high_vec,
+        "Canary System Overview",
+        "Discusses canary and edge and token separately.",
+    )
+    # Also construct a Decision (180d default TTL) dated 100d ago -> recency floor 0.88, base 0.80 -> exact 0.704!
+    floor_date = (date.today() - timedelta(days=100)).isoformat()
+    floor_active = f"decisions/canary-edge-floor-{floor_date}.md"
+    floor_path = _write_concept(
+        tmp_path,
+        floor_active,
+        "Canary Edge Token Floor",
+        "Short decision note.",
+        status="stable",
+        stale_after=None,
+        verified=False,
+    )
+    floor_path.write_text(
+        floor_path.read_text(encoding="utf-8")
+        .replace("type: Reference", "type: Decision")
+        .replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            f"generated: {{by: process:curator, at: '{recent_iso}'}}",
+        ),
+        encoding="utf-8",
+    )
+
+    seen_edge: list[set[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_edge(lexical, phrase, vector, query, multipliers=None):
+        seen_edge.append(set(phrase))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(
+        B._vectors,
+        "store",
+        lambda _root: _make_fake_vector_store([high_vec, draft_edge, low_active, floor_active]),
+    )
+    monkeypatch.setattr(B._vectors, "fuse", spy_edge)
+
+    edge_scored = {e[5][0]: e for e in B._lexical_scored(tmp_path, "canary edge token")}
+    assert edge_scored[floor_active][2] == pytest.approx(0.704, abs=1e-4)
+    assert edge_scored[draft_edge][2] == pytest.approx(V.RRF_INACTIVE_CAP, abs=1e-4)
+    assert edge_scored[floor_active][0] is True
+    assert edge_scored[low_active][0] is True
+    assert edge_scored[draft_edge][0] is False
+
+    edge_rows, _, _ = B.hybrid_search_page(tmp_path, "canary edge token", top_k=5)
+    assert seen_edge == [{low_active, floor_active}]
+    assert set(r["path"] for r in edge_rows[:2]) == {low_active, floor_active}
+    assert draft_edge not in {r["path"] for r in edge_rows[:2]}
 
 
 # --- lexical RRF noise floor & zero-pollution CamelCase retrieval (2026-12-13, 0.3.66) ------------
