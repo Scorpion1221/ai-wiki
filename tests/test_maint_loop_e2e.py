@@ -2370,10 +2370,11 @@ def test_post_compaction_loop_hint_across_verbs_stderr_mirror_and_boundaries(
         "deadline": maint._iso(clock["now"] + timedelta(seconds=601)),
         "stopped": None, "last_ready": 10, "open_items": [],
     }
-    # 601s > 600s -> emitted; 600s <= 600s -> suppressed!
+    # 601s > 600s -> [KEEP LOOPING] with <=10m exit path; 600s <= 600s -> [WRAP UP] (never [KEEP LOOPING])!
     h601 = maint._loop_hint_text(base_state)
-    assert h601 and "[KEEP LOOPING] status=running" in h601 and "10m left" in h601
-    assert maint._loop_hint_text({**base_state, "deadline": maint._iso(clock["now"] + timedelta(seconds=600))}) is None
+    assert h601 and "[KEEP LOOPING] status=running" in h601 and "10m left" in h601 and "<=10m left" in h601
+    h600 = maint._loop_hint_text({**base_state, "deadline": maint._iso(clock["now"] + timedelta(seconds=600))})
+    assert h600 and h600.startswith("[WRAP UP]") and "[KEEP LOOPING]" not in h600 and "maint end" in h600
     # Missing collect / stopped / active_fault -> suppressed.
     no_collect = {k: v for k, v in base_state.items() if k != "collect"}
     assert maint._loop_hint_text(no_collect) is None
@@ -2963,3 +2964,257 @@ def test_propose_high_backlog_batch_guard_escape_hatches(loop, capsys, monkeypat
     monkeypatch.setattr(ws_cli, "submit", fake_noop_submit)
     code, p_noop = wiki_json(capsys, "propose", "--dir", str(ws_n), "--item", r_np, "--state-dir", str(st))
     assert code == 0 and len(submit_seen) == 1 and p_noop.get("status") != "batch_required", (code, p_noop)
+
+
+def test_maint_tail_wrapup_hint_and_park_burn_loop_guard(loop, capsys, monkeypatch) -> None:
+    """2026-12-20 (0.3.80): in <=MAINT_END_MARGIN_S (10m) tail window, emit [WRAP UP] instead of
+    returning None, point maint park (timeout/context) next directly to maint end, and exit 11
+    (stopped='deadline', reason='tail_park_limit') from maint next once TAIL_PARK_STOP_LIMIT (2)
+    unique items are parked as timeout/context without an intervening committed propose."""
+    from datetime import UTC, datetime, timedelta
+
+    from aiwiki.cli import main as cli
+    from aiwiki.cli import maint
+    from aiwiki.cli import workspace as ws_cli
+
+    clock = {"now": datetime(2026, 12, 21, 5, 0, 0, tzinfo=UTC)}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+    monkeypatch.setattr(maint, "_same_stream", lambda a, b: False)
+
+    def run_both(*argv: str) -> tuple[int, str, str]:
+        capsys.readouterr()
+        rc = cli.main(["-b", "kb-a", *argv])
+        io_ = capsys.readouterr()
+        return rc, io_.out, io_.err
+
+    def parse_json_tail(text: str) -> dict:
+        idx = text.rfind("\n{")
+        raw = text[idx + 1:] if idx != -1 else text[text.find("{"):]
+        return json.loads(raw)
+
+    # --- 1. Unit boundary checks on _loop_hint_text ---
+    base_state = {
+        "run": "R-TAIL-UNIT", "bundle": "kb-a", "collect": {"inbox": {"status": "ok"}},
+        "taken": ["it_1", "it_2"], "max_items": 150,
+        "deadline": maint._iso(clock["now"] + timedelta(seconds=601)),
+        "stopped": None, "last_ready": 500, "open_items": [],
+    }
+    h601 = maint._loop_hint_text(base_state)
+    assert h601 and "[KEEP LOOPING] status=running" in h601 and "or <=10m left" in h601
+
+    # Tail window (600s, 300s, 0s, -15s): [WRAP UP] tailored by open_count, never [KEEP LOOPING].
+    for secs in (600, 300, 0, -15):
+        s_tail = {**base_state, "deadline": maint._iso(clock["now"] + timedelta(seconds=secs))}
+        h_open = maint._loop_hint_text(s_tail, open_count=1)
+        assert h_open and h_open.startswith("[WRAP UP]") and "[KEEP LOOPING]" not in h_open
+        assert "finish/propose or park" in h_open and "maint end" in h_open and "maint park+next" in h_open
+        assert "NEVER emit text without a tool call" in h_open
+        h_empty = maint._loop_hint_text(s_tail, open_count=0)
+        assert h_empty and h_empty.startswith("[WRAP UP]") and "[KEEP LOOPING]" not in h_empty
+        assert "call maint end directly now" in h_empty and "maint park+next" in h_empty
+        assert "NEVER emit text without a tool call" in h_empty
+
+    # Even in tail window, missing collect / terminal stopped / active_fault still suppress loop_hint.
+    s_300 = {**base_state, "deadline": maint._iso(clock["now"] + timedelta(seconds=300))}
+    assert maint._loop_hint_text({k: v for k, v in s_300.items() if k != "collect"}) is None
+    for stp in ("queue_empty", "budget", "deadline"):
+        assert maint._loop_hint_text({**s_300, "stopped": stp}) is None
+    for fk in ("quota_exhausted", "auth_failed", "service_error"):
+        assert maint._loop_hint_text({**s_300, "active_fault": {"kind": fk}}) is None
+
+    # --- 2. End-to-end tail burn-loop block (01a28cac / 01a288d0 / 01a26a8e replay) ---
+    ids = [enqueue(loop, f"repo:tb#{i}", f"Tail burn {i}.\n") for i in range(1, 9)]
+    st = Path(loop["st"])
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-TB", "--max-items", "150", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", str(st), "--config", loop["config"])[0] == 0
+
+    # Mid-run (rem_s > 600): timeout park MUST NOT increment tail_parked_items or block next!
+    clock["now"] = clock["now"] + timedelta(minutes=60)  # 90m left (>600s)
+    rc, n0_out, n0_err = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    n0 = parse_json_tail(n0_out)
+    assert "[KEEP LOOPING]" in n0["loop_hint"] and "or <=10m left" in n0["loop_hint"] and n0["loop_hint"] in n0_err
+    rc, pk0_out, _ = run_both("maint", "park", n0["item"], "--class", "timeout", "--detail", "propose cut off",
+                              "--state-dir", str(st), "--json")
+    assert rc == 0
+    pk0 = parse_json_tail(pk0_out)
+    assert pk0["next"] == "ai-wiki maint next --json"
+    st_json = json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))
+    assert not st_json.get("tail_parked_items")
+
+    # Enter tail window: 145m elapsed -> 5m (300s <= 600s) left.
+    clock["now"] = clock["now"] + timedelta(minutes=85)  # total 145m -> 300s left
+
+    # Capacity parks in tail window MUST NEVER increment tail_parked_items (01a2931c non-regression).
+    for _ in range(3):
+        rc, nc_out, nc_err = run_both("maint", "next", "--state-dir", str(st), "--json")
+        assert rc == 0
+        nc = parse_json_tail(nc_out)
+        assert nc["loop_hint"].startswith("[WRAP UP]") and nc["loop_hint"] in nc_err
+        rc, pkc_out, pkc_err = run_both("maint", "park", nc["item"], "--class", "capacity",
+                                        "--detail", "huge archive", "--state-dir", str(st), "--json")
+        assert rc == 0
+        pkc = parse_json_tail(pkc_out)
+        assert pkc["loop_hint"].startswith("[WRAP UP]") and pkc["loop_hint"] in pkc_err
+    st_json = json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))
+    assert not st_json.get("tail_parked_items")
+
+    # Tail timeout park #1: points next directly to maint end and records item id (idempotent on retry).
+    rc, n1_out, n1_err = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    n1 = parse_json_tail(n1_out)
+    rc, pk1_out, pk1_err = run_both("maint", "park", n1["item"], "--class", "timeout",
+                                    "--detail", "run budget nearly exhausted", "--state-dir", str(st), "--json")
+    assert rc == 0
+    pk1 = parse_json_tail(pk1_out)
+    assert "maint end --run R-TB" in pk1["next"], pk1
+    assert pk1["loop_hint"].startswith("[WRAP UP]") and "call maint end directly now" in pk1["loop_hint"]
+    assert pk1["loop_hint"] in pk1_err
+    # Retry same park idempotently: must NOT double-count into tail_parked_items!
+    rc, pk1_dup_out, _ = run_both("maint", "park", n1["item"], "--class", "timeout",
+                                  "--detail", "run budget nearly exhausted", "--state-dir", str(st), "--json")
+    assert rc == 0
+    st_json = json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))
+    assert st_json.get("tail_parked_items") == [n1["item"]]
+
+    # Intervening maint skip MUST NOT reset tail_parked_items (defeats 01a288d0 alternating skip+park loop).
+    rc, n_skip_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    n_skip = parse_json_tail(n_skip_out)
+    rc, sk_out, sk_err = run_both("maint", "skip", n_skip["item"], "--reason", "no_durable_knowledge",
+                                  "--state-dir", str(st), "--json")
+    assert rc == 0
+    sk = parse_json_tail(sk_out)
+    assert sk["loop_hint"].startswith("[WRAP UP]") and sk["loop_hint"] in sk_err
+    st_json = json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))
+    assert st_json.get("tail_parked_items") == [n1["item"]]
+
+    # Tail context park #2 reaches TAIL_PARK_STOP_LIMIT (2): next `maint next` MUST exit 11 without claiming!
+    rc, n2_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    n2 = parse_json_tail(n2_out)
+    rc, pk2_out, _ = run_both("maint", "park", n2["item"], "--class", "context",
+                              "--detail", "claimed near deadline", "--state-dir", str(st), "--json")
+    assert rc == 0
+    pk2 = parse_json_tail(pk2_out)
+    assert "maint end --run R-TB" in pk2["next"], pk2
+    taken_before_block = len(json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))["taken"])
+
+    # Next claim hits deterministic exit 11 (BUDGET / stopped='deadline' / reason='tail_park_limit')!
+    rc, stop_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == maint.BUDGET
+    stop_j = parse_json_tail(stop_out)
+    assert stop_j["stopped"] == "deadline" and stop_j["reason"] == "tail_park_limit", stop_j
+    assert stop_j["tail_parked"] == [n1["item"], n2["item"]]
+    assert "maint end --run R-TB" in stop_j["next"]
+    taken_after_block = len(json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))["taken"])
+    assert taken_after_block == taken_before_block
+
+    # Calling maint next again in a broken bash loop STILL returns exit 11 and claims 0 items!
+    rc2, stop_out2, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc2 == maint.BUDGET and parse_json_tail(stop_out2)["stopped"] == "deadline"
+    tb_state = json.loads((maint.run_dir(st, "R-TB") / "run.json").read_text(encoding="utf-8"))
+    assert len(tb_state["taken"]) == taken_before_block
+
+    # Once real deadline actually elapses (past_deadline=True), maint next reports plain deadline (not tail_park_limit).
+    clock["now"] = clock["now"] + timedelta(minutes=10)
+    rc3, stop_out3, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    stop_j3 = parse_json_tail(stop_out3)
+    assert rc3 == maint.BUDGET and stop_j3["stopped"] == "deadline" and "reason" not in stop_j3, stop_j3
+
+    # maint end finishes cleanly with exit 0 and `(deadline)` in the deterministic report.
+    rc_end, rep_out, _ = run_both("maint", "end", "--run", "R-TB", "--state-dir", str(st), "--format", "md")
+    assert rc_end == 0 and "(deadline)" in rep_out, rep_out
+
+    # --- 3. Committed propose resets tail_parked_items AND open batch preserves propose_first ---
+    ids2 = [enqueue(loop, f"repo:tr#{i}", f"Tail reset {i}.\n") for i in range(1, 7)]
+    clock["now"] = datetime(2026, 12, 21, 9, 0, 0, tzinfo=UTC)
+    assert wiki_json(capsys, "maint", "begin", "--run", "R-TR", "--max-items", "150", "--deadline", "150m",
+                     "--only", "inbox", "--state-dir", str(st), "--config", loop["config"])[0] == 0
+    clock["now"] = clock["now"] + timedelta(minutes=144)  # 6m (360s <= 600s) left
+
+    # Park 1 (timeout) -> streak = 1 -> next -> commit via propose -> streak resets to 0!
+    rc, r1_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    r1 = parse_json_tail(r1_out)
+    assert run_both("maint", "park", r1["item"], "--class", "timeout", "--detail", "skip giant",
+                    "--state-dir", str(st), "--json")[0] == 0
+    rc, r2_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    r2 = parse_json_tail(r2_out)
+    ws_r = Path(r2["commands"][0].split()[3])
+    probe_rel = "metrics/tail-reset-probe.md"
+    assert wiki(capsys, "concept", "new", probe_rel, "--dir", str(ws_r), "--type", "Metric",
+                "--title", "Tail reset probe", "--description", "Verifies propose resets tail park streak",
+                "--tags", "metric", "--source-id", "tail-reset-1")[0] == 0
+    with (ws_r / probe_rel).open("a", encoding="utf-8") as cf:
+        cf.write("Claim.[^tail-reset-1]\n\n[^tail-reset-1]: src\n")
+    # validate in tail window emits [WRAP UP] (open_items=1)
+    rc_v, v_out, v_err = run_both("validate", "--dir", str(ws_r), "--item", r2["item"], "--json")
+    assert rc_v == 0
+    vj = parse_json_tail(v_out)
+    assert vj["loop_hint"].startswith("[WRAP UP]") and "finish/propose or park" in vj["loop_hint"]
+    assert vj["loop_hint"] in v_err
+    # propose commit emits [WRAP UP] (open_items=0) AND resets tail_parked_items!
+    rc_p, p_out, p_err = run_both("propose", "--dir", str(ws_r), "--item", r2["item"], "--state-dir", str(st), "--json")
+    assert rc_p == 0
+    pj = parse_json_tail(p_out)
+    assert pj["loop_hint"].startswith("[WRAP UP]") and "call maint end directly now" in pj["loop_hint"]
+    assert pj["loop_hint"] in p_err
+    st_r = json.loads((maint.run_dir(st, "R-TR") / "run.json").read_text(encoding="utf-8"))
+    assert not st_r.get("tail_parked_items")
+
+    # Open batch [A, B, C]: park A (timeout) and B (timeout) -> C stays open -> next --batch returns propose_first!
+    rc, ba_out, _ = run_both("maint", "next", "--state-dir", str(st), "--json")
+    assert rc == 0
+    ba = parse_json_tail(ba_out)["item"]
+    rc, bb_out, _ = run_both("maint", "next", "--batch", "--state-dir", str(st), "--json")
+    assert rc == 0
+    bb = parse_json_tail(bb_out)["item"]
+    rc, bc_out, _ = run_both("maint", "next", "--batch", "--state-dir", str(st), "--json")
+    assert rc == 0
+    bc = parse_json_tail(bc_out)["item"]
+    rc, pka_out, _ = run_both("maint", "park", ba, "--class", "timeout", "--detail", "drop A",
+                              "--state-dir", str(st), "--json")
+    assert rc == 0 and "propose --dir" in parse_json_tail(pka_out)["next"]
+    rc, pkb_out, _ = run_both("maint", "park", bb, "--class", "timeout", "--detail", "drop B",
+                              "--state-dir", str(st), "--json")
+    assert rc == 0 and "propose --dir" in parse_json_tail(pkb_out)["next"]
+    # Now tail_parked_items has [ba, bb] (len 2) and bc is still open!
+    rc, bstop_out, _ = run_both("maint", "next", "--batch", "--state-dir", str(st), "--json")
+    assert rc == maint.BUDGET
+    bstop = parse_json_tail(bstop_out)
+    assert bstop["stopped"] == "deadline" and bstop["reason"] == "tail_park_limit"
+    assert bstop["propose_first"] is True and bstop["open_items"] == [bc]
+    assert f"--item {bc}" in bstop["next"] and "maint end --run R-TR" in bstop["then"]
+
+    # Skipping the last open item (bc) while tail_parked_items >= 2 and rem_s > 0 points next directly to maint end!
+    rc_skc, skc_out, _ = run_both("maint", "skip", bc, "--reason", "out_of_scope", "--state-dir", str(st), "--json")
+    assert rc_skc == 0 and "maint end --run R-TR" in parse_json_tail(skc_out)["next"]
+
+    # Tight brief stderr fallback still mirrors [WRAP UP] when _fit_brief trims loop_hint.
+    real_fit = maint._fit_brief
+    monkeypatch.setattr(maint, "_fit_brief", lambda b: {k: v for k, v in real_fit(b).items() if k != "loop_hint"})
+    # Clear tail_parked_items & stopped momentarily to verify next_item tight-brief stderr fallback in tail window.
+    rf_r = maint.run_dir(st, "R-TR") / "run.json"
+    sr = json.loads(rf_r.read_text(encoding="utf-8"))
+    sr["stopped"] = None
+    sr.pop("tail_parked_items", None)
+    rf_r.write_text(json.dumps(sr), encoding="utf-8")
+    rc, nt_out, nt_err = run_both("maint", "next", "--state-dir", str(st), "--json")
+    monkeypatch.setattr(maint, "_fit_brief", real_fit)
+    assert rc == 0
+    nt = parse_json_tail(nt_out)
+    assert "loop_hint" not in nt and "[WRAP UP]" in nt_err, (nt, nt_err)
+
+    # Past deadline (rem_s <= 0): skip with empty open_items points next directly to maint end.
+    clock["now"] = clock["now"] + timedelta(minutes=10)  # past deadline
+    rc, sk_late_out, sk_late_err = run_both("maint", "skip", nt["item"], "--reason", "out_of_scope",
+                                            "--state-dir", str(st), "--json")
+    assert rc == 0
+    sk_late = parse_json_tail(sk_late_out)
+    assert "maint end --run R-TR" in sk_late["next"], sk_late
+    assert sk_late["loop_hint"].startswith("[WRAP UP]") and sk_late["loop_hint"] in sk_late_err
+
+    assert run_both("maint", "end", "--run", "R-TR", "--state-dir", str(st), "--format", "md")[0] == 0
+    del ids, ids2, ws_cli
