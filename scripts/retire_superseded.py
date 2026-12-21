@@ -3,9 +3,11 @@
 
 Runs with stdlib only (no LLM). Scans a bundle's ``experiments/``, ``references/``, ``risks/``,
 and ``metrics/`` for dated chains of:
-  1. Cumulative experiment readouts (``experiments/*readout*`` with optional pre-/post-readout
-     ``-Nh``/``-Nd``/``-dayN``/``-first-day`` durations; same-day readouts compare extracted hours
-     so e.g. ``20h`` supersedes ``12h`` and ``day2`` supersedes ``day1`` while equal or durationless
+  1. Cumulative experiment readouts and production patrols (``experiments/*readout*`` and
+     ``experiments/*-production-patrol*`` with optional pre-/post-anchor
+     ``-Nh``/``-Nd``/``-dayN``/``-dayN-dayM``/``-first-day`` durations; same-day siblings compare
+     extracted hours — using end-day ``M * 24h`` for ascending ``-dayN-dayM`` ranges — so e.g.
+     ``20h`` supersedes ``12h`` and ``day2-day3`` supersedes ``day2`` while equal or durationless
      siblings — including ``-first-day`` — stay untouched),
   2. Rolling operational / cumulative status snapshots (``keep_latest=1``), and
   3. Configured periodic daily/weekly business reports with explicit retention windows
@@ -53,8 +55,15 @@ WAIO_TAIL_RE = re.compile(r"-waio-\d+$")
 TRAILING_DUR_RE = re.compile(r"-\d+[hd]$")
 TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
 TRAILING_RANGE_RE = re.compile(r"(?:^|-)(?:(?:\d+[hd]?|day\d+|first-day)-to|day\d+|first-day)$")
-POST_READOUT_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:(\d+)([hd])|day(\d+)|(first-day))$")
-PRE_READOUT_DUR_RE = re.compile(r"-(?:(\d+)([hd])|day(\d+)|(first-day))(?=-readout(?:$|-))")
+PRODUCTION_PATROL_RE = re.compile(r"(?:^|-)production-patrol(?:$|-)")
+POST_READOUT_DUR_RE = re.compile(
+    r"^(.+-(?:readout|production-patrol)|readout|production-patrol)"
+    r"-(?:(\d+)([hd])|day(\d+)-day(\d+)|day(\d+)|(first-day))$"
+)
+PRE_READOUT_DUR_RE = re.compile(
+    r"-(?:(\d+)([hd])|day(\d+)-day(\d+)|day(\d+)|(first-day))"
+    r"(?=-(?:readout|production-patrol)(?:$|-))"
+)
 SHA_TAIL_RE = re.compile(r"-([0-9a-f]{7})$")
 
 # A-class rolling/cumulative status chains: keep latest 1 stable snapshot.
@@ -153,16 +162,25 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
     base_norm = WAIO_TAIL_RE.sub("", base + (cohort_tail or ""))
     duration_hours: int | None = None
 
-    if directory == "experiments" and "readout" in base_norm:
+    is_exp_series = directory == "experiments" and (
+        "readout" in base_norm or bool(PRODUCTION_PATROL_RE.search(base_norm))
+    )
+    if is_exp_series:
         post = POST_READOUT_DUR_RE.match(base_norm)
         if post:
-            base_norm = post.group(1)
-            if post.group(2) is not None:
-                val, unit = int(post.group(2)), post.group(3)
-                duration_hours = val * 24 if unit == "d" else val
-            elif post.group(4) is not None:
-                duration_hours = int(post.group(4)) * 24
-            # -first-day (post.group(5)) keeps duration_hours=None conservatively for same-day ties.
+            if post.group(4) is not None:
+                d_start, d_end = int(post.group(4)), int(post.group(5))
+                if d_end >= d_start:
+                    base_norm = post.group(1)
+                    duration_hours = d_end * 24
+            else:
+                base_norm = post.group(1)
+                if post.group(2) is not None:
+                    val, unit = int(post.group(2)), post.group(3)
+                    duration_hours = val * 24 if unit == "d" else val
+                elif post.group(6) is not None:
+                    duration_hours = int(post.group(6)) * 24
+                # -first-day (post.group(7)) keeps duration_hours=None conservatively for same-day ties.
         else:
             pre = PRE_READOUT_DUR_RE.search(base_norm)
             if pre:
@@ -171,12 +189,18 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
                     pre.group(1) is not None and bool(TRAILING_INT_RE.search(head))
                 )
                 if not blocked:
-                    base_norm = head + base_norm[pre.end():]
-                    if pre.group(1) is not None:
-                        val, unit = int(pre.group(1)), pre.group(2)
-                        duration_hours = val * 24 if unit == "d" else val
-                    elif pre.group(3) is not None:
-                        duration_hours = int(pre.group(3)) * 24
+                    if pre.group(3) is not None:
+                        d_start, d_end = int(pre.group(3)), int(pre.group(4))
+                        if d_end >= d_start:
+                            base_norm = head + base_norm[pre.end():]
+                            duration_hours = d_end * 24
+                    else:
+                        base_norm = head + base_norm[pre.end():]
+                        if pre.group(1) is not None:
+                            val, unit = int(pre.group(1)), pre.group(2)
+                            duration_hours = val * 24 if unit == "d" else val
+                        elif pre.group(5) is not None:
+                            duration_hours = int(pre.group(5)) * 24
     else:
         base_norm = TRAILING_DUR_RE.sub("", base_norm)
         base_norm = WAIO_TAIL_RE.sub("", base_norm)
@@ -192,7 +216,7 @@ def _parse_chain(directory: str, stem: str) -> _ChainEntry | None:
     if base_norm in PERIODIC_REPORT_KEEP:
         keep = PERIODIC_REPORT_KEEP[base_norm]
         return _ChainEntry(directory, base_norm, end_date, duration_hours, time_minutes, keep)
-    if directory == "experiments" and "readout" in base_norm:
+    if is_exp_series:
         return _ChainEntry(directory, base_norm, end_date, duration_hours, time_minutes, 1)
     return None
 

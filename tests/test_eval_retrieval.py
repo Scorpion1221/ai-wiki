@@ -324,9 +324,21 @@ def test_local_lookup_and_cli_bundle_mode_end_to_end(tmp_path: Path, capsys) -> 
     )
     (bundle / "risks" / "bad.md").write_text("not frontmatter\n", encoding="utf-8")
 
-    assert MOD._local_lookup(bundle, "risks/fresh-pdf-timeout.md") == {"status": "stable", "freshness": "fresh"}
-    assert MOD._local_lookup(bundle, "risks/stale-legacy.md") == {"status": "stable", "freshness": "stale"}
-    assert MOD._local_lookup(bundle, "risks/retired.md") == {"status": "deprecated", "freshness": "fresh"}
+    assert MOD._local_lookup(bundle, "risks/fresh-pdf-timeout.md") == {
+        "status": "stable",
+        "freshness": "fresh",
+        "stale_on": "2099-01-01",
+    }
+    assert MOD._local_lookup(bundle, "risks/stale-legacy.md") == {
+        "status": "stable",
+        "freshness": "stale",
+        "stale_on": "2020-01-01",
+    }
+    assert MOD._local_lookup(bundle, "risks/retired.md") == {
+        "status": "deprecated",
+        "freshness": "fresh",
+        "stale_on": "2099-01-01",
+    }
     assert MOD._local_lookup(bundle, "risks/missing.md") == {"status": "missing", "freshness": "missing"}
     assert MOD._local_lookup(bundle, "risks/bad.md") == {"status": "invalid", "freshness": "invalid"}
     assert MOD._local_lookup(bundle, "../outside.md") == {"status": "invalid", "freshness": "invalid"}
@@ -352,6 +364,7 @@ def test_local_lookup_and_cli_bundle_mode_end_to_end(tmp_path: Path, capsys) -> 
     assert payload["gate_passed"] is True
     assert payload["all_expected_stale_cases"] == 1
     assert payload["all_expected_stale_queries"] == ["nonexistent topic"]
+    assert payload["expiring_soon_14d"] == []
     assert payload["cases"][0]["all_expected_stale"] is False
     assert payload["cases"][1]["all_expected_stale"] is True
 
@@ -359,6 +372,7 @@ def test_local_lookup_and_cli_bundle_mode_end_to_end(tmp_path: Path, capsys) -> 
     assert rc_text == 0
     out = capsys.readouterr().out
     assert "AllExpStale=1" in out
+    assert "Expiring14d=0" in out
     assert "[FIXTURE_STALE]" in out
     assert "All-expected-stale (1):" in out
     assert "nonexistent topic" in out
@@ -434,4 +448,250 @@ def test_cli_http_mode_wires_lookup_end_to_end(tmp_path: Path, monkeypatch, caps
     assert payload["recall_at_3"] == 0.5
     assert payload["all_expected_stale_cases"] == 1
     assert payload["all_expected_stale_queries"] == ["pdf timeout"]
+    assert payload["expiring_soon_14d"] == []
     assert ls_calls == ["risks/old.md"]
+
+
+def test_evaluate_expiring_soon_14d_covers_expect_and_top3_without_changing_gate(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """2026-12-21 (0.3.82): read-only expiring_soon_14d surfaces active expect_any and top3 pages
+    with stale_on <= today + 14d (including default-TTL unspecified), deduplicated per (query, path),
+    sorted chronologically, ignoring inactive/out-of-window/invalid dates, and leaving gate_passed intact."""
+    import datetime
+
+    ref_today = datetime.date(2026, 12, 21)
+    cases = [
+        {
+            "domain": "monetization",
+            "query": "q_both_and_top3_only",
+            "expect_any": [
+                "metrics/both-expiring.md",
+                "metrics/both-expiring.md",  # duplicate in fixture must deduplicate
+                "risks/expect-only-unseen.md",
+                "decisions/safe-15d.md",
+            ],
+        },
+        {
+            "domain": "plugin",
+            "query": "q_edge_boundaries",
+            "expect_any": [
+                "features/default-ttl-7d.md",
+                "features/today-0d-still-active.md",
+                "features/skew-neg1d-still-active.md",
+                "features/already-stale.md",
+                "features/deprecated-soon.md",
+                "features/draft-soon.md",
+                "features/bad-date.md",
+                "features/no-stale-on.md",
+            ],
+        },
+    ]
+
+    def searcher(query: str, _k: int) -> tuple[list[dict], int]:
+        if query == "q_both_and_top3_only":
+            return [
+                {
+                    "path": "metrics/both-expiring.md",
+                    "status": "stable",
+                    "freshness": "fresh",
+                    "stale_on": "2026-12-23",
+                },
+                {
+                    "path": "risks/top3-only-6d.md",
+                    "status": "stable",
+                    "freshness": "fresh",
+                    "stale_on": "2026-12-27",
+                },
+                {
+                    "path": "risks/top3-stale-ignored.md",
+                    "status": "stable",
+                    "freshness": "stale",
+                    "stale_on": "2026-12-20",
+                },
+                # Rank 4 (outside top3) and not in expect_any -> must NOT appear
+                {
+                    "path": "risks/rank4-expiring.md",
+                    "status": "stable",
+                    "freshness": "fresh",
+                    "stale_on": "2026-12-22",
+                },
+            ], 4
+        return [
+            {
+                "path": "features/default-ttl-7d.md",
+                "status": "stable",
+                "freshness": "unspecified",
+                "stale_on": "2026-12-28",
+            },
+        ], 1
+
+    lookup_data = {
+        # +14d exact boundary
+        "risks/expect-only-unseen.md": {"status": "stable", "freshness": "fresh", "stale_on": "2027-01-04"},
+        # +15d excluded
+        "decisions/safe-15d.md": {"status": "stable", "freshness": "fresh", "stale_on": "2027-01-05"},
+        "features/today-0d-still-active.md": {"status": "stable", "freshness": "fresh", "stale_on": "2026-12-21"},
+        "features/skew-neg1d-still-active.md": {"status": "stable", "freshness": "fresh", "stale_on": "2026-12-20"},
+        "features/already-stale.md": {"status": "stable", "freshness": "stale", "stale_on": "2026-12-21"},
+        "features/deprecated-soon.md": {"status": "deprecated", "freshness": "fresh", "stale_on": "2026-12-25"},
+        "features/draft-soon.md": {"status": "draft", "freshness": "fresh", "stale_on": "2026-12-25"},
+        "features/bad-date.md": {"status": "stable", "freshness": "fresh", "stale_on": "2026-02-30"},
+        "features/no-stale-on.md": {"status": "stable", "freshness": "unspecified", "stale_on": ""},
+    }
+    lookup_calls: list[str] = []
+
+    def lookup(path: str) -> dict | None:
+        lookup_calls.append(path)
+        return lookup_data.get(path)
+
+    report = MOD.evaluate(cases, searcher, lookup=lookup, today=ref_today)
+    assert report["recall_at_3"] == 1.0
+    assert report["expiring_soon_14d"] == [
+        {
+            "query": "q_edge_boundaries",
+            "domain": "plugin",
+            "path": "features/skew-neg1d-still-active.md",
+            "stale_on": "2026-12-20",
+            "days_remaining": -1,
+            "freshness": "fresh",
+            "roles": ["expect_any"],
+            "rank": None,
+        },
+        {
+            "query": "q_edge_boundaries",
+            "domain": "plugin",
+            "path": "features/today-0d-still-active.md",
+            "stale_on": "2026-12-21",
+            "days_remaining": 0,
+            "freshness": "fresh",
+            "roles": ["expect_any"],
+            "rank": None,
+        },
+        {
+            "query": "q_both_and_top3_only",
+            "domain": "monetization",
+            "path": "metrics/both-expiring.md",
+            "stale_on": "2026-12-23",
+            "days_remaining": 2,
+            "freshness": "fresh",
+            "roles": ["expect_any", "top3"],
+            "rank": 1,
+        },
+        {
+            "query": "q_both_and_top3_only",
+            "domain": "monetization",
+            "path": "risks/top3-only-6d.md",
+            "stale_on": "2026-12-27",
+            "days_remaining": 6,
+            "freshness": "fresh",
+            "roles": ["top3"],
+            "rank": 2,
+        },
+        {
+            "query": "q_edge_boundaries",
+            "domain": "plugin",
+            "path": "features/default-ttl-7d.md",
+            "stale_on": "2026-12-28",
+            "days_remaining": 7,
+            "freshness": "unspecified",
+            "roles": ["expect_any", "top3"],
+            "rank": 1,
+        },
+        {
+            "query": "q_both_and_top3_only",
+            "domain": "monetization",
+            "path": "risks/expect-only-unseen.md",
+            "stale_on": "2027-01-04",
+            "days_remaining": 14,
+            "freshness": "fresh",
+            "roles": ["expect_any"],
+            "rank": None,
+        },
+    ]
+    # Paths already observed in search results must not trigger redundant lookup calls
+    assert "metrics/both-expiring.md" not in lookup_calls
+    assert "features/default-ttl-7d.md" not in lookup_calls
+
+    # Verify HTTP CLI mode preserves stale_on, keeps gate_passed=True / rc=0, and renders text summary
+    suite_path = tmp_path / "expiring_suite.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "domain": "monetization",
+                        "query": "q_live",
+                        "expect_any": ["metrics/soon.md", "metrics/unseen-soon.md"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+    soon_str = (datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(days=5)).isoformat()
+    unseen_str = (datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(days=10)).isoformat()
+
+    def fake_urlopen(req, timeout=30):
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(req.full_url)
+        if parsed.path == "/search":
+            body = {
+                "results": [
+                    {"path": "metrics/soon.md", "status": "stable", "freshness": "fresh", "stale_on": soon_str}
+                ],
+                "total": 1,
+            }
+            return _FakeResp(json.dumps(body).encode("utf-8"))
+        if parsed.path == "/ls":
+            target = parse_qs(parsed.query)["dir"][0]
+            body = {
+                "items": [
+                    {
+                        "kind": "concept",
+                        "path": target,
+                        "status": "stable",
+                        "freshness": "fresh",
+                        "stale_on": unseen_str,
+                    }
+                ]
+            }
+            return _FakeResp(json.dumps(body).encode("utf-8"))
+        raise AssertionError(f"unexpected URL: {req.full_url}")
+
+    monkeypatch.setenv("AIWIKI_TOKEN", "test-token")
+    monkeypatch.setattr(MOD.urllib.request, "urlopen", fake_urlopen)
+
+    rc_json = MOD.main(
+        ["--suite", str(suite_path), "--endpoint", "http://127.0.0.1:8787", "--json"]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["gate_passed"] is True
+    assert [(e["path"], e["roles"], e["rank"]) for e in payload["expiring_soon_14d"]] == [
+        ("metrics/soon.md", ["expect_any", "top3"], 1),
+        ("metrics/unseen-soon.md", ["expect_any"], None),
+    ]
+
+    rc_text = MOD.main(["--suite", str(suite_path), "--endpoint", "http://127.0.0.1:8787"])
+    assert rc_text == 0
+    out = capsys.readouterr().out
+    assert "Expiring14d=2" in out
+    assert "Expiring within 14d (2):" in out
+    assert "metrics/soon.md" in out and "expect_any+top3#1" in out
+    assert "metrics/unseen-soon.md" in out and "expect_any)" in out
