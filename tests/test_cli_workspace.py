@@ -790,3 +790,83 @@ def test_retire_refuses_the_deprecate_syntax(capsys) -> None:
     """--retire a.md:b/c.md:merged would retire a.md with the reason "b/c.md:merged" and drop its successor."""
     code, out = wiki(capsys, "validate", "--retire", "experiments/a.md:metrics/b.md:merged into it")
     assert code == 2 and 'kind: "usage"' in out and "opens with the concept path metrics/b.md" in out
+
+
+def test_concept_new_echoes_evergreen_stale_after_hint_only_for_evergreen_types(gate, ws, capsys) -> None:
+    hint = "evergreen 180d default: omit stale_after unless genuinely short-lived"
+    for idx, concept_type in enumerate(("Decision", "Contract", "Data Source", "Hub")):
+        rel = f"decisions/eg-{idx}.md"
+        code, out = wiki(
+            capsys, "concept", "new", rel, "--dir", ws, "--type", concept_type,
+            "--title", f"Evergreen {idx}", "--description", "Durable policy", "--tags", "policy",
+            "--source-id", EVIDENCE_ID,
+        )
+        assert code == 0, out
+        assert f'stale_after_hint: "{hint}"' in out, (concept_type, out)
+
+    code, out = wiki(
+        capsys, "concept", "new", "features/non-eg.md", "--dir", ws, "--type", "Feature",
+        "--title", "Regular feature", "--description", "Standard feature", "--tags", "feature",
+        "--source-id", EVIDENCE_ID,
+    )
+    assert code == 0, out
+    assert "stale_after_hint" not in out
+
+
+def test_validate_and_propose_surface_evergreen_short_stale_warning_without_blocking(
+    gate, operator, ws, capsys, tmp_path, monkeypatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from aiwiki.cli import maint
+
+    short_date = (datetime.now(UTC).date() + timedelta(days=90)).isoformat()
+    rel = "decisions/short-stale-cli.md"
+    (ws / "decisions").mkdir(exist_ok=True)
+    (ws / rel).write_text(
+        f"---\ntype: Decision\ntitle: Short stale CLI decision\ndescription: CLI warning test\n"
+        f"tags: [decision]\nstale_after: {short_date}\n"
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+        f"Durable policy.[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: status file\n",
+        encoding="utf-8",
+    )
+
+    # Distinct stdout/stderr streams (piped/redirected): mirrors warning to stderr without corrupting JSON stdout.
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+    capsys.readouterr()
+    code = cli.main(["validate", *map(str, upload(ws)), "--json"])
+    cap = capsys.readouterr()
+    assert code == 0
+    verdict = json.loads(cap.out)
+    assert verdict["status"] == "would_apply"
+    assert [(w["code"], w["path"]) for w in verdict["warnings"]] == [("evergreen_short_stale_after", rel)]
+    assert f"[WARNING evergreen_short_stale_after] {rel}:" in cap.err
+
+    # Same stream (--json 2>&1 or unpiped TOON): never mirrors to stderr so JSON stays valid and TOON isn't duplicated.
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: True)
+    capsys.readouterr()
+    code_json = cli.main(["validate", *map(str, upload(ws)), "--json"])
+    cap_json = capsys.readouterr()
+    assert code_json == 0 and json.loads(cap_json.out)["status"] == "would_apply"
+    assert cap_json.err == ""
+
+    capsys.readouterr()
+    code_toon = cli.main(["validate", *map(str, upload(ws))])
+    cap_toon = capsys.readouterr()
+    assert code_toon == 0
+    assert 'status: "would_apply"' in cap_toon.out
+    assert "warnings[1]{code,path,message}:" in cap_toon.out
+    assert f'"evergreen_short_stale_after","{rel}"' in cap_toon.out
+    assert cap_toon.err == ""
+
+    # Propose also commits cleanly (exit 0) and preserves/surfaces the warning on the writer receipt + distinct stderr.
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+    capsys.readouterr()
+    prop_code = cli.main(["propose", *map(str, upload(ws)), "--state-dir", str(tmp_path / "st"), "--json"])
+    prop_cap = capsys.readouterr()
+    assert prop_code == 0
+    raw_out = prop_cap.out
+    receipt = json.loads(raw_out[raw_out.rfind("\n{\n") + 1:] if not raw_out.startswith("{") else raw_out)
+    assert receipt["status"] == "done"
+    assert [(w["code"], w["path"]) for w in receipt["warnings"]] == [("evergreen_short_stale_after", rel)]
+    assert f"[WARNING evergreen_short_stale_after] {rel}:" in prop_cap.err

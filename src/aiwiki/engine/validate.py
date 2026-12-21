@@ -15,13 +15,24 @@ import re
 import sys
 import threading
 from collections import OrderedDict
-from datetime import date, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .document import OKFDocumentError, load_document, parse_document
+from .document import (
+    EVERGREEN_STALE_TYPES,
+    OKFDocumentError,
+    _instant,
+    declared_stale_date,
+    generated_fields,
+    has_symlink_component,
+    load_document,
+    parse_document,
+)
 
 OKF_VERSION = "0.2"
+EVERGREEN_SHORT_STALE_WARN_DAYS = 95
 OKF_RESERVED = {"index.md", "log.md"}
 PROFILE_STRUCTURAL = {"SCHEMA.md", "purpose.md"}
 PROFILE_REQUIRED = ("type", "title", "description", "tags", "status", "generated", "sources")
@@ -625,6 +636,82 @@ def spill_warnings(root: Path) -> list[str]:
     )
 
 
+def evergreen_short_stale_after_warning(
+    frontmatter: Mapping[str, Any],
+    *,
+    reference_date: date | None = None,
+    before_frontmatter: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return a non-blocking warning when an evergreen concept declares a short ``stale_after``.
+
+    Evergreen types (``Decision``, ``Contract``, ``Data Source``, ``Hub``) default to 180 days.
+    When ``before_frontmatter`` is supplied, edits that leave a pre-existing legacy ``stale_after``
+    untouched on an already-evergreen concept stay silent so legacy pages and ``bundle-source``
+    attention fixes are never spammed.
+    """
+    raw_type = frontmatter.get("type")
+    if not isinstance(raw_type, str) or raw_type.strip() not in EVERGREEN_STALE_TYPES:
+        return None
+    if frontmatter.get("status") == "deprecated":
+        return None
+    raw_stale = frontmatter.get("stale_after")
+    if not _valid_iso_date(raw_stale):
+        return None
+    after_stale = declared_stale_date(frontmatter)  # type: ignore[arg-type]
+    if after_stale is None:
+        return None
+    if before_frontmatter is not None:
+        before_type = before_frontmatter.get("type")
+        was_evergreen = isinstance(before_type, str) and before_type.strip() in EVERGREEN_STALE_TYPES
+        before_raw = before_frontmatter.get("stale_after")
+        before_stale = declared_stale_date(before_frontmatter) if _valid_iso_date(before_raw) else None  # type: ignore[arg-type]
+        if was_evergreen and after_stale == before_stale:
+            return None
+    if reference_date is not None:
+        ref = reference_date
+    else:
+        _gen_by, gen_at = generated_fields(frontmatter)  # type: ignore[arg-type]
+        instant = _instant(gen_at)
+        if instant is None:
+            return None
+        ref = instant.astimezone(UTC).date()
+    delta_days = (after_stale - ref).days
+    if delta_days > EVERGREEN_SHORT_STALE_WARN_DAYS:
+        return None
+    concept_type = raw_type.strip()
+    return (
+        f"{concept_type} declares stale_after {after_stale.isoformat()} "
+        f"({delta_days}d from {ref.isoformat()}, <={EVERGREEN_SHORT_STALE_WARN_DAYS}d); "
+        "evergreen 180d default: omit stale_after unless genuinely short-lived, or use +180d"
+    )
+
+
+def evergreen_stale_warnings(root: Path, rels) -> list[str]:
+    """Non-blocking short-``stale_after`` warnings for changed evergreen concepts only."""
+    warnings: list[str] = []
+    root_resolved = root.resolve()
+    for rel in sorted(set(rels)):
+        path = root / rel
+        if path.is_symlink() or has_symlink_component(root, path):
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+            continue
+        if not should_check(resolved, root_resolved):
+            continue
+        try:
+            document = load_document(resolved)
+        except (OSError, UnicodeError, OKFDocumentError):
+            continue
+        warning = evergreen_short_stale_after_warning(document.frontmatter)
+        if warning:
+            warnings.append(f"{rel}: {warning}")
+    return warnings
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Validate an OKF v0.2 bundle.")
     parser.add_argument("bundle", type=Path)
@@ -653,7 +740,7 @@ def main(argv=None) -> int:
     errors = validate_okf_conformance(root) if args.conformance_only else validate(root)
     if not args.conformance_only:
         errors.extend(validate_changed(root, args.changed))
-        for warning in spill_warnings(root):
+        for warning in spill_warnings(root) + evergreen_stale_warnings(root, args.changed):
             if warning not in errors:
                 print(f"WARNING: {warning}", file=sys.stderr)
     if errors:

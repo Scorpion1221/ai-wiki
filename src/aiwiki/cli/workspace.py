@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import stat as stat_mod
+import sys
 import tarfile
 import threading
 import time
@@ -35,11 +36,12 @@ import yaml
 
 from aiwiki.cli import main as cli
 from aiwiki.cli.toon import emit, object_lines, table_lines
-from aiwiki.engine.document import OKFDocumentError, parse_document
+from aiwiki.engine.document import EVERGREEN_STALE_TYPES, OKFDocumentError, parse_document
 from aiwiki.runtime import changeset
 
 META = ".ai-wiki"
 MINE = ".mine"
+EVERGREEN_CONCEPT_NEW_HINT = "evergreen 180d default: omit stale_after unless genuinely short-lived"
 _STAT_CACHE = "stat-cache.json"
 _LAST_VALIDATED = "last-validated.json"
 _RACY_NS = 2_000_000_000  # 2 s racy-clean guard, like Git: recently written files are always re-hashed
@@ -976,6 +978,28 @@ def _print(result: dict, as_json: bool, *, name: str, fields: tuple[str, ...]) -
          if result.get("warnings") else [])
 
 
+def _emit_evergreen_warnings(result: dict, *, as_json: bool) -> None:
+    """Mirror ``evergreen_short_stale_after`` warnings to stderr only when stdout and stderr
+    are distinct streams (e.g. ``validate | head`` or ``propose --json > p.json``), so piped
+    or redirected commands still surface them without corrupting ``--json 2>&1`` or duplicating
+    unpiped TOON output."""
+    del as_json
+    warnings = [
+        warning for warning in (result.get("warnings") or ())
+        if isinstance(warning, dict) and warning.get("code") == "evergreen_short_stale_after"
+    ]
+    if not warnings:
+        return
+    from aiwiki.cli import maint
+
+    if maint._same_stream(sys.stdout, sys.stderr):
+        return
+    for warning in warnings:
+        path = warning.get("path") or ""
+        message = warning.get("message") or ""
+        print(f"[WARNING evergreen_short_stale_after] {path}: {message}", file=sys.stderr)
+
+
 def run(a, bundle: str | None) -> int:
     """Dispatch a parsed workspace, concept, validate or propose command; ``bundle`` is ``-b``."""
     root = Path(a.dir).expanduser()
@@ -998,7 +1022,10 @@ def run(a, bundle: str | None) -> int:
     if a.cmd == "concept":
         target = concept_new(root, a.path, type_=a.type, title=a.title, description=a.description,
                              tags=[tag.strip() for tag in a.tags.split(",")], source_id=a.source_id)
-        emit(object_lines("concept", {"path": target.relative_to(root).as_posix(), "created": True}))
+        payload: dict[str, object] = {"path": target.relative_to(root).as_posix(), "created": True}
+        if a.type.strip() in EVERGREEN_STALE_TYPES:
+            payload["stale_after_hint"] = EVERGREEN_CONCEPT_NEW_HINT
+        emit(object_lines("concept", payload))
         return OK
     if a.cmd == "workspace" and a.action == "status":
         changed, _local = changes(root, state)
@@ -1054,6 +1081,7 @@ def run(a, bundle: str | None) -> int:
                         result = {**result, "loop_hint": v_loop_hint}
                 _print(result, a.json, name="validation",
                        fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint", "loop_hint"))
+                _emit_evergreen_warnings(result, as_json=a.json)
                 if v_loop_hint:
                     from aiwiki.cli import maint
 
@@ -1103,6 +1131,7 @@ def run(a, bundle: str | None) -> int:
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
         "run_should_continue", "hint", "batch_hint", "loop_hint", "remaining_min", "error", "detail", "park",
         "workspace"))
+    _emit_evergreen_warnings(result, as_json=a.json)
     if p_batch_refusal:
         from aiwiki.cli import maint
 
