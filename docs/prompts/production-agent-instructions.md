@@ -8,7 +8,7 @@ a model or a runtime: any agent that meets the requirements below can run it
 
 | Setting | Value |
 |---|---|
-| Agent | `AI Wiki Maintainer` (`1dcccd34`), today on runtime `df0fb673` (ip-10-2-192-225) with model `claude-opus-5-5-combos`; swap either per docs/external-agents.md §6 |
+| Agent | `AI Wiki Maintainer` (`1dcccd34`), today on runtime `df0fb673` (ip-10-2-192-225) with model `claude-opus-5-5-combos[1m]`; swap either per docs/external-agents.md §6 |
 | Host | `ai-wiki` from GitHub `main`, the release channel (agents keep it current with `ai-wiki update`; no pinned release), `git`, `uv` and `multica` on PATH; the reference repositories under `/home/ubuntu/git/reference-repos/solvely-web-control/`; optionally `lark-cli` configured as the wiki's read-only Feishu app, so `maint next` can read a Feishu link a member sent alone (runbook step 2c; without it such items close `needs_access`) |
 | Skills | `ai-wiki-curating-maintainer`, `okf-knowledge-curator` (the legacy `ai-wiki-maintainer` skill is retired since 0.3.5; `ai-wiki update` removes an installed copy) |
 | Concurrency | `max_concurrent_tasks=1`, `max_attempts=2`, task timeout 3 h |

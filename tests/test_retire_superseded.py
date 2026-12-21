@@ -427,8 +427,10 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
     _doc(tmp_path / "experiments" / "post-first-day-exp-readout-first-day-2026-12-01.md")
     _doc(tmp_path / "experiments" / "post-first-day-exp-readout-day3-2026-12-03.md")
 
-    # 6. Negative guards: multi-day/cross-unit ranges (-day2-day3, -day1-to-day3, -12h-to-24h,
-    #    -24h-to-day2, -1d-to-day3, -day1-to-48h, -day2-48h) and non-adjacent tokens must NEVER collapse
+    # 6. Negative guards: -to- ranges (-day1-to-day3, -12h-to-24h, -24h-to-day2, -1d-to-day3,
+    #    -day1-to-48h), cross-unit (-day2-48h), and non-adjacent tokens must NEVER collapse.
+    #    Ascending -dayN-dayM ranges (-day2-day3) now normalize cleanly (covered below and in
+    #    test_retires_day_range_readouts_and_production_patrol_chains).
     _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md")
     _doc(tmp_path / "experiments" / "humanizer-en-flywheel-v2-day2-readout-2026-12-08.md")
     _doc(tmp_path / "experiments" / "range-to-exp-day1-to-day3-readout-2026-12-09.md")
@@ -465,7 +467,7 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
         _doc(tmp_path / "metrics" / f"meta-ios-012-auto-campaigns-readout-2026-12-{day:02d}.md")
 
     assert MOD.chain_key("experiments", "humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09") == (
-        "experiments", "humanizer-en-flywheel-v2-day2-day3-readout", "2026-12-09"
+        "experiments", "humanizer-en-flywheel-v2-readout", "2026-12-09"
     )
     assert MOD.chain_key("experiments", "meta-ios-012-day3-readout-2026-12-05") == (
         "experiments", "meta-ios-012-readout", "2026-12-05"
@@ -473,6 +475,8 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
 
     plan = MOD.find_superseded(tmp_path)
     assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/humanizer-en-flywheel-v2-day2-readout-2026-12-08.md",
+         "experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md"),
         ("experiments/ios-weekly-price-test-17h-readout-waio-7078-2026-12-11.md",
          "experiments/ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md"),
         ("experiments/ios-weekly-price-test-day3-readout-waio-7436-2026-12-13.md",
@@ -505,4 +509,93 @@ def test_retires_dayn_first_day_readouts_and_new_a_class_rolling_chains(tmp_path
          "risks/stripe-dispute-daily-batch-reading-2026-12-01.md"),
         ("risks/stripe-dispute-daily-batch-reading-2026-11-29.md",
          "risks/stripe-dispute-daily-batch-reading-2026-12-01.md"),
+    ]
+
+
+def test_retires_day_range_readouts_and_production_patrol_chains(tmp_path: Path) -> None:
+    """2026-12-21 (0.3.82): normalize ascending -dayN-dayM ranges (end-day M*24h) and
+    experiments/*-production-patrol* chains while keeping descending/triple/non-experiment guards."""
+    # 1. Production patrol chain (writing-topup-v4-and-limit-retention): 4 -> 1 (retire 11h, day2, day3)
+    for stem in (
+        "writing-topup-v4-and-limit-retention-11h-production-patrol-waio-7268-2026-12-11",
+        "writing-topup-v4-and-limit-retention-day2-production-patrol-waio-7268-2026-12-12",
+        "writing-topup-v4-and-limit-retention-day3-production-patrol-waio-7268-2026-12-13",
+        "writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15",
+    ):
+        _doc(tmp_path / "experiments" / f"{stem}.md")
+
+    # 2. Pre-readout -dayN-dayM chain with topical suffix (detector-v84-prod-ab)
+    _doc(tmp_path / "experiments" / "detector-v84-prod-ab-day4-day6-readout-fallback-guardrail-waio-7783-2026-12-16.md")
+    _doc(tmp_path / "experiments" / "detector-v84-prod-ab-day8-readout-fallback-guardrail-waio-7783-2026-12-18.md")
+
+    # 3. Post-readout and post-production-patrol -dayN-dayM
+    _doc(tmp_path / "experiments" / "post-range-readout-day2-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "post-range-readout-day3-day4-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "post-patrol-production-patrol-12h-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "post-patrol-production-patrol-day2-day3-2026-12-12.md")
+
+    # 4. Same-day duration ordering for -dayN-dayM: day2 (48h) < day2-day3 (72h) retires day2;
+    #    day3 (72h) == day2-day3 (72h) stays untouched (conservative tie).
+    _doc(tmp_path / "experiments" / "same-day-range-day2-readout-2026-12-15.md")
+    _doc(tmp_path / "experiments" / "same-day-range-day2-day3-readout-2026-12-15.md")
+    _doc(tmp_path / "experiments" / "same-day-tie-day3-production-patrol-2026-12-15.md")
+    _doc(tmp_path / "experiments" / "same-day-tie-day2-day3-production-patrol-2026-12-15.md")
+    _doc(tmp_path / "experiments" / "same-day-post-readout-day4-2026-12-15.md")
+    _doc(tmp_path / "experiments" / "same-day-post-readout-day4-day5-2026-12-15.md")
+
+    # 5. Negative guards: descending -day5-day2, triple -day1-day2-day3, -day1-to-day2-day3,
+    #    substring trap reproduction-patrol, non-production-patrol exp patrols, risks/*production-patrol*,
+    #    and non-readout metrics/*day0-day7* must NEVER collapse or auto-retire.
+    _doc(tmp_path / "experiments" / "desc-pre-day5-day2-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "desc-pre-day3-readout-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "desc-post-readout-day5-day2-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "desc-post-readout-day3-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "triple-day1-day2-day3-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "triple-day1-readout-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "to-triple-day1-to-day2-day3-readout-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "to-triple-day1-to-readout-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "bug-reproduction-patrol-2026-12-10.md")
+    _doc(tmp_path / "experiments" / "bug-reproduction-patrol-2026-12-12.md")
+    _doc(tmp_path / "experiments" / "writing-cancel-retention-v2-prod-first-patrol-2026-11-21.md")
+    _doc(tmp_path / "experiments" / "writing-cancel-retention-v2-prod-patrol-recheck-2026-11-23.md")
+    _doc(tmp_path / "risks" / "foo-11h-production-patrol-2026-12-11.md")
+    _doc(tmp_path / "risks" / "foo-day2-production-patrol-2026-12-12.md")
+    _doc(tmp_path / "metrics" / "ios-new-user-orders-day0-day7-pay-rate-2026-12-10.md")
+    _doc(tmp_path / "metrics" / "ios-new-user-orders-day0-day7-pay-rate-2026-12-12.md")
+
+    assert MOD.chain_key(
+        "experiments",
+        "writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15",
+    ) == ("experiments", "writing-topup-v4-and-limit-retention-production-patrol", "2026-12-15")
+    assert MOD.chain_key(
+        "experiments",
+        "detector-v84-prod-ab-day4-day6-readout-fallback-guardrail-waio-7783-2026-12-16",
+    ) == ("experiments", "detector-v84-prod-ab-readout-fallback-guardrail", "2026-12-16")
+    assert MOD.chain_key("experiments", "desc-pre-day5-day2-readout-2026-12-10") == (
+        "experiments", "desc-pre-day5-day2-readout", "2026-12-10"
+    )
+    assert MOD.chain_key("experiments", "desc-post-readout-day5-day2-2026-12-10") == (
+        "experiments", "desc-post-readout-day5-day2", "2026-12-10"
+    )
+    assert MOD.chain_key("experiments", "bug-reproduction-patrol-2026-12-10") is None
+    assert MOD.chain_key("risks", "foo-day2-production-patrol-2026-12-12") is None
+
+    plan = MOD.find_superseded(tmp_path)
+    assert [(p["path"], p["superseded_by"]) for p in plan] == [
+        ("experiments/detector-v84-prod-ab-day4-day6-readout-fallback-guardrail-waio-7783-2026-12-16.md",
+         "experiments/detector-v84-prod-ab-day8-readout-fallback-guardrail-waio-7783-2026-12-18.md"),
+        ("experiments/post-patrol-production-patrol-12h-2026-12-10.md",
+         "experiments/post-patrol-production-patrol-day2-day3-2026-12-12.md"),
+        ("experiments/post-range-readout-day2-2026-12-10.md",
+         "experiments/post-range-readout-day3-day4-2026-12-12.md"),
+        ("experiments/same-day-post-readout-day4-2026-12-15.md",
+         "experiments/same-day-post-readout-day4-day5-2026-12-15.md"),
+        ("experiments/same-day-range-day2-readout-2026-12-15.md",
+         "experiments/same-day-range-day2-day3-readout-2026-12-15.md"),
+        ("experiments/writing-topup-v4-and-limit-retention-11h-production-patrol-waio-7268-2026-12-11.md",
+         "experiments/writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15.md"),
+        ("experiments/writing-topup-v4-and-limit-retention-day2-production-patrol-waio-7268-2026-12-12.md",
+         "experiments/writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15.md"),
+        ("experiments/writing-topup-v4-and-limit-retention-day3-production-patrol-waio-7268-2026-12-13.md",
+         "experiments/writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15.md"),
     ]

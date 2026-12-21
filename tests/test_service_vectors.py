@@ -1026,14 +1026,55 @@ def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safel
         ("experiments", "meta-ios-012-readout"), ()
     )
 
-    # Negative guards: fractional -2-2d, multi-day/cross-unit ranges (-day2-day3, -day1-to-day3,
-    # -12h-to-24h, -24h-to-day2, -1d-to-day3, -day1-to-48h, -day2-48h), non-adjacent tokens,
-    # and non-readout metric windows MUST NOT collapse.
+    # Ascending -dayN-dayM ranges normalize cleanly (0.3.82)
+    assert V.dated_series_info("experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "humanizer-en-flywheel-v2-readout"), ()
+    )
+    assert V.dated_series_info(
+        "experiments/detector-v84-prod-ab-day4-day6-readout-fallback-guardrail-waio-7783-2026-12-16.md"
+    ) == (("experiments", "detector-v84-prod-ab-readout-fallback-guardrail"), ("waio-7783",))
+    assert V.dated_series_info("experiments/foo-readout-day2-day3-2026-12-09.md") == (
+        ("experiments", "foo-readout"), ()
+    )
+
+    # Production patrol chains normalize -Nh/-dayN/-dayN-dayM alongside readout (0.3.82)
+    pp1 = "experiments/writing-topup-v4-and-limit-retention-11h-production-patrol-waio-7268-2026-12-11.md"
+    pp2 = "experiments/writing-topup-v4-and-limit-retention-day2-production-patrol-waio-7268-2026-12-12.md"
+    pp3 = "experiments/writing-topup-v4-and-limit-retention-day3-production-patrol-waio-7268-2026-12-13.md"
+    pp4 = "experiments/writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15.md"
+    for pp in (pp1, pp2, pp3, pp4):
+        assert V.dated_series_info(pp) == (
+            ("experiments", "writing-topup-v4-and-limit-retention-production-patrol"), ("waio-7268",)
+        )
+    assert V.dated_series_info("experiments/foo-production-patrol-day2-day3-2026-12-12.md") == (
+        ("experiments", "foo-production-patrol"), ()
+    )
+
+    # Negative guards: fractional -2-2d, -to-/cross-unit/descending/triple ranges,
+    # non-adjacent tokens, substring trap reproduction-patrol, and non-readout metric windows MUST NOT collapse.
     assert V.dated_series_info("experiments/web-checkout-2-2d-readout-2026-11-16.md") == (
         ("experiments", "web-checkout-2-2d-readout"), ()
     )
-    assert V.dated_series_info("experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md") == (
-        ("experiments", "humanizer-en-flywheel-v2-day2-day3-readout"), ()
+    assert V.dated_series_info("experiments/foo-day5-day2-readout-2026-12-09.md") == (
+        ("experiments", "foo-day5-day2-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-readout-day5-day2-2026-12-09.md") == (
+        ("experiments", "foo-readout-day5-day2"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-day2-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-day2-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-reproduction-patrol-2026-12-09.md") == (
+        ("experiments", "foo-day2-reproduction-patrol"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-extra-production-patrol-2026-12-09.md") == (
+        ("experiments", "foo-day2-extra-production-patrol"), ()
+    )
+    assert V.dated_series_info("metrics/ios-new-user-orders-day0-day7-pay-rate-waio-7839-2026-12-12.md") == (
+        ("metrics", "ios-new-user-orders-day0-day7-pay-rate"), ("waio-7839",)
     )
     assert V.dated_series_info("experiments/foo-day1-to-day3-readout-2026-12-09.md") == (
         ("experiments", "foo-day1-to-day3-readout"), ()
@@ -1066,8 +1107,16 @@ def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safel
         V.dated_series_info("metrics/retention-30d-2026-12-01.md")
     )
 
-    # End-to-end fuse de-crowding across -dayN/-first-day siblings
+    # End-to-end fuse de-crowding across -dayN/-first-day siblings and production-patrol siblings
     overview = "features/whiteboard-tutor-review-invite-overview.md"
     ranked = V.fuse([s3, s2, s1, overview], set(), [s3, s2, s1, overview], "tutor review invite")
     assert ranked[0] == s3
     assert ranked.index(overview) < ranked.index(s2) < ranked.index(s1)
+
+    launch = "experiments/writing-topup-v4-and-limit-retention-production-launch-waio-7268-2026-12-10.md"
+    ranked_pp = V.fuse([pp4, pp3, pp2, pp1, launch], set(), [pp4, pp3, pp2, pp1, launch], "writing topup v4")
+    assert ranked_pp[0] == pp4
+    assert ranked_pp.index(launch) < ranked_pp.index(pp3) < ranked_pp.index(pp2)
+    # Explicit ticket query bypasses de-crowding on the matching waio-7268 patrol snapshots
+    ranked_ticket = V.fuse([pp4, pp3, pp2, launch], set(), [pp4, pp3, pp2, launch], "WAIO-7268 patrol")
+    assert ranked_ticket[:3] == [pp4, pp3, pp2]
