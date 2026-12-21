@@ -708,6 +708,7 @@ def test_installed_maintainer_skill_and_prompt_docs_document_tail_wrapup_and_for
 
     agent_doc = (ROOT / "docs" / "prompts" / "production-agent-instructions.md").read_text(encoding="utf-8")
     assert "[WRAP UP]" in agent_doc and "<=10m" in agent_doc and "maint park" in agent_doc
+    assert "claude-opus-5-5-combos[1m]" in agent_doc
     autopilot_doc = (ROOT / "docs" / "prompts" / "production-autopilot-prompt.md").read_text(encoding="utf-8")
     assert "[WRAP UP]" in autopilot_doc and "<=10m" in autopilot_doc and "maint park" in autopilot_doc
 

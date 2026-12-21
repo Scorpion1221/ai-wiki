@@ -63,8 +63,15 @@ _SERIES_DATE_RE = re.compile(
     r"(?:-([a-z]{2,6}-\d{1,6}))?$"
 )
 _PRE_DATE_TICKET_RE = re.compile(r"-([a-z]{2,5}-\d{4,6})$")
-_READOUT_POST_DUR_RE = re.compile(r"^(.+-readout|readout)-(?:\d+[hd]|day\d+|first-day)$")
-_READOUT_PRE_DUR_RE = re.compile(r"-(?:(\d+[hd])|(?:day\d+|first-day))(?=-readout(?:$|-))")
+_PRODUCTION_PATROL_RE = re.compile(r"(?:^|-)production-patrol(?:$|-)")
+_READOUT_POST_DUR_RE = re.compile(
+    r"^(.+-(?:readout|production-patrol)|readout|production-patrol)"
+    r"-(?:\d+[hd]|day(\d+)-day(\d+)|day\d+|first-day)$"
+)
+_READOUT_PRE_DUR_RE = re.compile(
+    r"-(?:(\d+[hd])|day(\d+)-day(\d+)|day\d+|first-day)"
+    r"(?=-(?:readout|production-patrol)(?:$|-))"
+)
 _READOUT_TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
 _READOUT_TRAILING_RANGE_RE = re.compile(r"(?:^|-)(?:(?:\d+[hd]?|day\d+|first-day)-to|day\d+|first-day)$")
 _QUERY_DATE_RE = re.compile(
@@ -666,9 +673,11 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
     """Return ``((directory, normalized_base), stripped_ticket_tokens)`` for a dated snapshot path.
 
     Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``),
-    surrounding issue-ticket suffixes, and readout-adjacent ``-Nh``/``-Nd``/``-dayN``/``-first-day``
-    elapsed-duration tokens while preserving ``-cohort`` and leaving non-readout windows, ranges,
-    HTTP status, or non-ticket slugs untouched. Returns ``None`` for non-dated or invalid-date paths.
+    surrounding issue-ticket suffixes, and readout/production-patrol-adjacent
+    ``-Nh``/``-Nd``/``-dayN``/``-dayN-dayM`` (ascending)/``-first-day`` elapsed-duration tokens
+    while preserving ``-cohort`` and leaving non-readout windows, ``-to-``/cross-unit/descending
+    ranges, HTTP status, or non-ticket slugs untouched. Returns ``None`` for non-dated or
+    invalid-date paths.
     """
     if not path.endswith(".md"):
         return None
@@ -689,10 +698,11 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
     if pre_match:
         tickets.append(pre_match.group(1))
         prefix = prefix[: pre_match.start()]
-    if "readout" in prefix:
+    if "readout" in prefix or _PRODUCTION_PATROL_RE.search(prefix):
         post = _READOUT_POST_DUR_RE.match(prefix)
         if post:
-            prefix = post.group(1)
+            if post.group(2) is None or int(post.group(3)) >= int(post.group(2)):
+                prefix = post.group(1)
         else:
             pre = _READOUT_PRE_DUR_RE.search(prefix)
             if pre:
@@ -700,7 +710,7 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
                 blocked = bool(_READOUT_TRAILING_RANGE_RE.search(head)) or (
                     pre.group(1) is not None and bool(_READOUT_TRAILING_INT_RE.search(head))
                 )
-                if not blocked:
+                if not blocked and (pre.group(2) is None or int(pre.group(3)) >= int(pre.group(2))):
                     prefix = head + prefix[pre.end() :]
     if not prefix:
         return None
