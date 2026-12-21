@@ -968,6 +968,95 @@ def test_audit_changesets_are_schema_checked_but_not_evaluated_here(bundle: Path
     assert _evaluate(bundle, audit)["http_status"] == 400
 
 
+def test_evergreen_short_stale_after_warns_without_blocking_and_skips_unchanged_legacy(bundle: Path) -> None:
+    def _evergreen(
+        concept_type: str,
+        title: str,
+        *,
+        stale_after: str | None = None,
+        body: str = "Durable decision.",
+    ) -> str:
+        stale_line = f"stale_after: {stale_after}\n" if stale_after else ""
+        return (
+            f"---\ntype: {concept_type}\ntitle: {title}\ndescription: Evergreen concept\n"
+            f"tags: [decision]\n{stale_line}"
+            f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+            f"{body}[^{EVIDENCE_ID}]\n"
+        )
+
+    # STAMP is 2026-09-25T10:00:00Z -> +90d is 2026-12-24 (<=95d), +180d is 2027-03-24 (>95d).
+    short_rel = "decisions/habitual-90d.md"
+    short_doc = _evergreen("Decision", "Habitual 90d decision", stale_after="2026-12-24")
+    short_res = _evaluate(bundle, _request(_put(bundle, short_rel, short_doc, base=None)))
+    assert short_res["status"] == "would_apply", short_res["errors"]
+    assert short_res["http_status"] == 200 and short_res["validation"]["status"] == "passed"
+    eg_warnings = [w for w in short_res["warnings"] if w["code"] == "evergreen_short_stale_after"]
+    assert len(eg_warnings) == 1 and eg_warnings[0]["path"] == short_rel
+    assert "2026-12-24" in eg_warnings[0]["message"] and "180d" in eg_warnings[0]["message"]
+
+    # Omitted and +180d new evergreen concepts emit zero warnings.
+    omitted_res = _evaluate(
+        bundle,
+        _request(_put(bundle, "decisions/omitted.md", _evergreen("Decision", "Omitted stale_after"), base=None)),
+    )
+    assert omitted_res["status"] == "would_apply" and omitted_res["warnings"] == []
+    long_doc = _evergreen("Data Source", "Long TTL", stale_after="2027-03-24")
+    long_res = _evaluate(bundle, _request(_put(bundle, "decisions/long-180d.md", long_doc, base=None)))
+    assert long_res["status"] == "would_apply" and long_res["warnings"] == []
+
+    # Seed an existing legacy Decision with 89d stale_after into the bundle.
+    legacy_rel = "decisions/legacy-90d.md"
+    (bundle / "decisions").mkdir(exist_ok=True)
+    seed_src = "/sources/evidence-95498733626bce82b436b819c0181bd0a55e99db8c6305c977168b6d16764900.md.source"
+    legacy_text = (
+        "---\ntype: Decision\ntitle: Legacy short decision\ndescription: Pre-existing decision\n"
+        "tags: [decision]\nstatus: stable\nstale_after: 2026-12-20\n"
+        "generated: {by: 'process:ai-wiki-curator', at: '2026-09-22T00:00:00Z'}\n"
+        f"sources:\n  - id: old-src\n    resource: {seed_src}\n"
+        "---\n# Summary\n\nExisting durable rule.[^old-src]\n"
+    )
+    (bundle / legacy_rel).write_text(legacy_text, encoding="utf-8")
+
+    # 1) Unrelated Metric edit sees 0 evergreen warnings from the untouched legacy Decision.
+    unrelated = _evaluate(bundle, _request(_put(bundle, METRIC, _cite(_read(bundle, METRIC)))))
+    assert unrelated["status"] == "would_apply" and unrelated["warnings"] == []
+
+    # 2) Editing the legacy Decision without changing its legacy stale_after emits 0 evergreen warnings.
+    kept_edit = _cite(legacy_text)
+    kept_res = _evaluate(bundle, _request(_put(bundle, legacy_rel, kept_edit)))
+    assert kept_res["status"] == "would_apply", kept_res["errors"]
+    assert kept_res["warnings"] == []
+
+    # 3) Actively changing stale_after on the legacy Decision to another <=95d date emits the warning.
+    shortened_edit = kept_edit.replace("stale_after: 2026-12-20", "stale_after: 2026-11-24")
+    shortened_res = _evaluate(bundle, _request(_put(bundle, legacy_rel, shortened_edit)))
+    assert shortened_res["status"] == "would_apply", shortened_res["errors"]
+    assert [(w["code"], w["path"]) for w in shortened_res["warnings"]] == [("evergreen_short_stale_after", legacy_rel)]
+
+    # 4) Deprecating the legacy Decision emits 0 evergreen warnings.
+    dep_res = _evaluate(
+        bundle,
+        _request({
+            "path": legacy_rel, "op": "deprecate", "base": changeset.content_hash(legacy_text),
+            "superseded_by": METRIC, "reason": "replaced by metric",
+        }),
+    )
+    assert dep_res["status"] == "would_apply", dep_res["errors"]
+    assert dep_res["warnings"] == []
+
+    # 5) Retyping an existing non-evergreen concept to Decision while keeping its <=95d stale_after warns.
+    exp_with_short = _read(bundle, AI_STUDY).replace("status: stable\n", "status: stable\nstale_after: 2026-12-20\n", 1)
+    (bundle / AI_STUDY).write_text(exp_with_short, encoding="utf-8")
+    retyped = _cite(exp_with_short).replace("type: Experiment", "type: Decision", 1)
+    retype_req = {
+        **_request(_put(bundle, AI_STUDY, retyped)),
+        "allow": {"retype": [{"path": AI_STUDY, "reason": "recorded as architectural decision"}]},
+    }
+    retype_res = _evaluate(bundle, retype_req)
+    assert retype_res["status"] == "would_apply", retype_res["errors"]
+    assert [(w["code"], w["path"]) for w in retype_res["warnings"]] == [("evergreen_short_stale_after", AI_STUDY)]
+
+
 # --- whole production bundle -------------------------------------------------------------
 
 LIVE_GIT = os.environ.get("AIWIKI_TEST_BUNDLE_GIT")

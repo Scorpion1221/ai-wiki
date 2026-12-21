@@ -494,3 +494,88 @@ def test_body_spill_is_an_error_only_for_changed_files(tmp_path: Path, capsys) -
     assert f"WARNING: {finding}" in captured.err
     assert validate.main([str(tmp_path), "--changed", ORPHAN_REL]) == 1
     assert f"ERROR: {finding}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("concept_type", ["Decision", "Contract", "Data Source", "Hub", " Decision "])
+def test_evergreen_short_stale_after_warning_covers_all_evergreen_types_and_boundaries(concept_type: str) -> None:
+    assert validate.EVERGREEN_SHORT_STALE_WARN_DAYS == 95
+    base_fm = {
+        "type": concept_type,
+        "status": "stable",
+        "generated": {"by": "process:test-curator", "at": "2026-12-21T08:00:00Z"},
+    }
+    # Boundary: <= 95d warns (including 95d, 90d, 30d, and already-past dates); >= 96d and omitted stay silent.
+    for stale_val in ("2027-03-26", "2027-03-21", "2027-01-20", "2026-12-10"):
+        msg = validate.evergreen_short_stale_after_warning({**base_fm, "stale_after": stale_val})
+        assert msg is not None and stale_val in msg and "180d" in msg, (concept_type, stale_val, msg)
+    assert validate.evergreen_short_stale_after_warning({**base_fm, "stale_after": "2027-03-27"}) is None
+    assert validate.evergreen_short_stale_after_warning({**base_fm, "stale_after": "2027-06-19"}) is None
+    assert validate.evergreen_short_stale_after_warning(base_fm) is None
+    # Deprecated evergreen concepts never warn.
+    assert validate.evergreen_short_stale_after_warning(
+        {**base_fm, "status": "deprecated", "stale_after": "2027-03-21"}
+    ) is None
+
+
+def test_evergreen_short_stale_after_warning_skips_non_evergreen_and_unchanged_legacy() -> None:
+    gen = {"by": "process:test-curator", "at": "2026-12-21T08:00:00Z"}
+    for non_evergreen in ("Metric", "Feature", "Experiment", "Risk", "Playbook", "Reference"):
+        fm = {"type": non_evergreen, "status": "stable", "generated": gen, "stale_after": "2027-03-21"}
+        assert validate.evergreen_short_stale_after_warning(fm) is None
+
+    # Unchanged pre-existing legacy stale_after on an evergreen edit does not warn.
+    before_eg = {"type": "Decision", "status": "stable", "generated": gen, "stale_after": "2027-03-10"}
+    after_same = {"type": "Decision", "status": "stable", "generated": gen, "stale_after": "2027-03-10"}
+    assert validate.evergreen_short_stale_after_warning(after_same, before_frontmatter=before_eg) is None
+
+    # Actively setting or modifying stale_after to <=95d warns.
+    after_changed = {"type": "Decision", "status": "stable", "generated": gen, "stale_after": "2027-03-15"}
+    assert validate.evergreen_short_stale_after_warning(after_changed, before_frontmatter=before_eg) is not None
+    before_omitted = {"type": "Decision", "status": "stable", "generated": gen}
+    assert validate.evergreen_short_stale_after_warning(after_same, before_frontmatter=before_omitted) is not None
+
+    # Retyping a non-evergreen concept into an evergreen type while keeping <=95d warns.
+    before_feat = {"type": "Feature", "status": "stable", "generated": gen, "stale_after": "2027-03-10"}
+    assert validate.evergreen_short_stale_after_warning(after_same, before_frontmatter=before_feat) is not None
+
+    # Missing generated.at without reference_date fails closed to None (no crash); explicit reference_date works.
+    no_gen = {"type": "Decision", "status": "draft", "stale_after": "2027-03-21"}
+    assert validate.evergreen_short_stale_after_warning(no_gen) is None
+    assert validate.evergreen_short_stale_after_warning(no_gen, reference_date=date(2026, 12, 21)) is not None
+
+
+def test_validate_cli_emits_evergreen_short_stale_warning_only_for_changed_files(tmp_path: Path, capsys) -> None:
+    root = _bundle(tmp_path)
+    _write(root / "decisions" / "legacy-short.md", """
+        ---
+        type: Decision
+        title: Legacy short decision
+        description: Existing decision with 90d stale_after.
+        tags: [decision]
+        status: stable
+        stale_after: 2026-11-11
+        generated:
+          by: process:test-curator
+          at: 2026-08-13T01:02:03Z
+        sources:
+          - id: s1
+            resource: /sources/s1.md
+        ---
+        # Summary
+
+        Legacy decision.
+    """)
+    assert validate.evergreen_stale_warnings(root, ["decisions/legacy-short.md"])
+    assert validate.evergreen_stale_warnings(root, ["concepts/cache.md"]) == []
+
+    # Without --changed, untouched legacy evergreen concepts produce zero warnings and exit 0.
+    assert validate.main([str(root)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("OK:")
+    assert "legacy-short.md" not in captured.err
+
+    # With --changed, emits a non-blocking WARNING on stderr and still exits 0.
+    assert validate.main([str(root), "--changed", "decisions/legacy-short.md"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("OK:")
+    assert "WARNING: decisions/legacy-short.md: Decision declares stale_after 2026-11-11" in captured.err

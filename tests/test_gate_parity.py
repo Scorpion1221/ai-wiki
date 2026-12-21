@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,14 @@ CASES = [
     ("binary packet", "would_apply", lambda ws: edit(ws, METRIC, cite) or evidence(
         "chart.png", b"\x89PNG\r\n\x00")(ws)),
     ("work item evidence", "would_apply", lambda ws: edit(ws, METRIC, cite) or ["--item", ITEM]),
+    ("new evergreen short stale_after warning", "would_apply", lambda ws: put(
+        ws,
+        "decisions/parity-short-stale.md",
+        concept(
+            "Parity short stale decision",
+            f"stale_after: {(datetime.now(UTC).date() + timedelta(days=90)).isoformat()}\n",
+        ).replace("type: Metric", "type: Decision", 1),
+    )),
     ("whitespace only", "noop", lambda ws: edit(ws, METRIC, lambda t: t.replace("# Summary\n", "# Summary  \n"))),
     # YAML and the profile
     ("list item at column zero", "yaml_parse", lambda ws: edit(ws, AI_STUDY, column_zero_citation)),

@@ -710,3 +710,17 @@ def test_installed_maintainer_skill_and_prompt_docs_document_tail_wrapup_and_for
     assert "[WRAP UP]" in agent_doc and "<=10m" in agent_doc and "maint park" in agent_doc
     autopilot_doc = (ROOT / "docs" / "prompts" / "production-autopilot-prompt.md").read_text(encoding="utf-8")
     assert "[WRAP UP]" in autopilot_doc and "<=10m" in autopilot_doc and "maint park" in autopilot_doc
+
+
+def test_installed_maintainer_skill_documents_evergreen_short_stale_after_warning(tmp_path: Path) -> None:
+    """2026-12-21 (0.3.81): 30/53 (56.6%) post-0.3.73 evergreen concepts still declared <=90d stale_after.
+    The installed maintainer skill must document acting on `evergreen_short_stale_after` warnings from
+    `validate` and not stripping `warnings`, within the 310-line budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "evergreen_short_stale_after" in propose_section
+    assert "+180d" in propose_section and "warnings" in propose_section
