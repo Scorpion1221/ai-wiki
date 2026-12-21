@@ -67,6 +67,8 @@ BATCH = 20  # items per POST /maint/items
 LIST_LIMIT = 1000  # the most items GET /maint/items returns at once
 BRIEF_BYTES = 2048
 MAINT_END_MARGIN_S = 600  # allow maint end within 10 minutes of deadline without exit 10/11
+TAIL_PARK_STOP_CLASSES = frozenset({"timeout", "context"})
+TAIL_PARK_STOP_LIMIT = 2  # consecutive timeout/context parks in <=MAINT_END_MARGIN_S stop maint next
 STOPPED_TERMINAL = frozenset({"queue_empty", "budget", "deadline"})
 FAULT_KINDS = frozenset({"quota_exhausted", "auth_failed", "service_error"})
 TRANSIENT_FAULT_KINDS = frozenset({"auth_failed", "service_error"})
@@ -570,7 +572,8 @@ def _state_dir_tail(state_dir: Path) -> str:
 def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str,
                      source_id: str | None = None, reuse_source_id: bool = False) -> str | None:
     """Concise, context-compaction-resistant batching cue emitted by maint next, validate, and propose."""
-    if ready <= 0 or not _has_budget(state):
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if ready <= 0 or not _has_budget(state) or rem_s is None or rem_s <= MAINT_END_MARGIN_S:
         return None
     bundle = state.get("bundle")
     bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
@@ -917,8 +920,15 @@ def run_remaining_min(root: Path, bundle: str | None, *, state_dir: Path | None 
     return _remaining_minutes(found[0].get("deadline"))
 
 
+def _tail_parked_items(state: dict) -> list[str]:
+    raw = state.get("tail_parked_items")
+    if not isinstance(raw, list):
+        return []
+    return [item_id for item_id in raw if isinstance(item_id, str) and item_id]
+
+
 def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | None = None) -> str | None:
-    """Concise, context-compaction-resistant anti-text-drop guard while work, budget and >10m remain."""
+    """Concise, context-compaction-resistant anti-text-drop guard (and <=10m wrap-up cue)."""
     if "collect" not in state or state.get("stopped") in STOPPED_TERMINAL:
         return None
     fault = state.get("active_fault")
@@ -928,20 +938,32 @@ def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | 
     if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
         return None
     rem_s = _remaining_seconds(state.get("deadline"))
-    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+    if rem_s is None:
         return None
     taken = len(state.get("taken") or ())
     eff_open = open_count if open_count is not None else len(state.get("open_items") or ())
+    rem_min = max(0, rem_s // 60)
+    if rem_s <= MAINT_END_MARGIN_S:
+        if eff_open > 0:
+            return (
+                f"[WRAP UP] <=10m left ({rem_min}m, {taken}/{max_items} taken): "
+                "finish/propose or park current item, then call maint end directly; "
+                "NEVER emit text without a tool call or loop maint park+next."
+            )
+        return (
+            f"[WRAP UP] <=10m left ({rem_min}m, {taken}/{max_items} taken): "
+            "call maint end directly now (no exit 10/11 needed); "
+            "NEVER emit text without a tool call or loop maint park+next."
+        )
     eff_ready = ready if isinstance(ready, int) and not isinstance(ready, bool) else state.get("last_ready")
     has_ready = isinstance(eff_ready, int) and not isinstance(eff_ready, bool) and eff_ready > 0
     if eff_open <= 0 and (taken >= max_items or not has_ready):
         return None
-    rem_min = max(0, rem_s // 60)
     ready_part = f", ready={eff_ready}" if isinstance(eff_ready, int) and not isinstance(eff_ready, bool) else ""
     return (
         f"[KEEP LOOPING] status=running ({rem_min}m left, {taken}/{max_items} taken{ready_part}): "
-        "NEVER emit text without a tool call (ends run & locks Auditor 6h); "
-        "invoke next tool now, maint end only after exit 10/11."
+        "NEVER emit text without a tool call (locks Auditor 6h); "
+        "call next tool; maint end at exit 10/11 or [WRAP UP] (<=10m left)."
     )
 
 
@@ -1129,6 +1151,8 @@ def record(state_dir: Path, request: dict, code: int, result: dict, *,
     committed = code == OK or (code == workspace.CONFLICT and result.get("status") == "done")
     if committed:
         if state.pop("active_fault", None) is not None:
+            dirty = True
+        if state.pop("tail_parked_items", None) is not None:
             dirty = True
         if isinstance(result.get("closed_items"), list):
             closed = set(result["closed_items"])
@@ -1536,7 +1560,9 @@ def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[st
     prop_cmd = f"ai-wiki propose --dir {ws} {flags}{tail}"
     skip_cmd = f"ai-wiki maint skip {item_id} --reason <reason>{tail}"
     batch_cmd = f"ai-wiki maint next --batch{tail} --json"
-    can_batch = bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
+    rem_s = _remaining_seconds(state.get("deadline"))
+    can_batch = (bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
+                 and rem_s is not None and rem_s > MAINT_END_MARGIN_S)
     if (can_batch and _batch_guard_enforced(state, ready=ready)
             and len(items) < _effective_min_batch(state, open_count=len(items))):
         return [val_cmd, batch_cmd, prop_cmd, skip_cmd]
@@ -1598,9 +1624,11 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
         held = _held(state["bundle"], state["run"])
         if held:
             last_ready = state.get("last_ready")
+            rem_s_dirty = _remaining_seconds(state.get("deadline"))
             batch_add = ""
             if (isinstance(last_ready, int) and not isinstance(last_ready, bool)
-                    and last_ready > 0 and _has_budget(state)):
+                    and last_ready > 0 and _has_budget(state)
+                    and rem_s_dirty is not None and rem_s_dirty > MAINT_END_MARGIN_S):
                 bname = state.get("bundle")
                 bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
                 tail = _state_dir_tail(state_dir)
@@ -1612,21 +1640,31 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
         return DIRTY, {"error": err, "item": held, "changes": sorted(changed), "conflicts": pending}
     closed = []  # member links this host could not read, closed (or parked) on the way
     while True:
+        rem_s = _remaining_seconds(state.get("deadline"))
+        tail_parked = _tail_parked_items(state)
+        tail_park_stop = (
+            rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+            and len(tail_parked) >= TAIL_PARK_STOP_LIMIT
+        )
+        past_deadline = _iso(_now()) >= state["deadline"]
         stop = ("budget" if len(state["taken"]) >= state["max_items"]
-                else "deadline" if _iso(_now()) >= state["deadline"] else None)
+                else "deadline" if past_deadline or tail_park_stop else None)
         if stop:
             state["stopped"] = stop
             _save_run(state_dir, state)
             open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
                           if batch else [])
             end_cmd = "ai-wiki maint end --run " + state["run"]
+            stop_extra = ({"reason": "tail_park_limit", "tail_parked": tail_parked}
+                          if stop == "deadline" and not past_deadline and tail_park_stop else {})
             if open_batch:
                 propose_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[1]
-                return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
-                                "deadline": state["deadline"], "open_items": open_batch, "propose_first": True,
+                return BUDGET, {"stopped": stop, **stop_extra, "taken": len(state["taken"]),
+                                "max_items": state["max_items"], "deadline": state["deadline"],
+                                "open_items": open_batch, "propose_first": True,
                                 "next": propose_cmd, "then": end_cmd, **({"closed": closed} if closed else {})}
-            return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
-                            "deadline": state["deadline"], "next": end_cmd,
+            return BUDGET, {"stopped": stop, **stop_extra, "taken": len(state["taken"]),
+                            "max_items": state["max_items"], "deadline": state["deadline"], "next": end_cmd,
                             **({"closed": closed} if closed else {})}
         answer = _call("POST", "/maint/items/next", bundle=state["bundle"], run=state["run"],
                        params={"more": "true"} if batch else None)[1]
@@ -1842,6 +1880,15 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
             if state.get("last_ready") != eff_ready:
                 state["last_ready"] = eff_ready
                 dirty = True
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if (body.get("outcome") == "parked"
+            and body.get("class") in TAIL_PARK_STOP_CLASSES
+            and rem_s is not None and rem_s <= MAINT_END_MARGIN_S):
+        tail_parked = _tail_parked_items(state)
+        if item["id"] not in tail_parked:
+            tail_parked.append(item["id"])
+            state["tail_parked_items"] = tail_parked
+            dirty = True
     # Preserve active_fault across `maint park` (SKILL.md §3.4: propose exit 11/4/1 -> park -> maint end).
     if body.get("outcome") != "parked" and _clear_transient_fault(state):
         dirty = True
@@ -1851,20 +1898,35 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
         _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if held else _reset(state)
-    rem_min = _remaining_minutes(state.get("deadline"))
+    rem_min = None if rem_s is None else max(0, rem_s // 60)
     l_hint = _loop_hint_text(state, ready=eff_ready, open_count=len(open_items))
+    bname = state.get("bundle")
+    bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
+    tail = _state_dir_tail(state_dir)
     if open_items:
-        bname = state.get("bundle")
-        bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
-        tail = _state_dir_tail(state_dir)
-        if body.get("outcome") == "parked" and isinstance(state.get("workspace"), str) and state["workspace"]:
+        in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+        if ((body.get("outcome") == "parked" or in_tail)
+                and isinstance(state.get("workspace"), str) and state["workspace"]):
             flags = " ".join(f"--item {oid}" for oid in open_items)
             next_cmd = f"ai-wiki {bundle_flag}propose --dir {state['workspace']} {flags}{tail}"
         else:
             next_cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
         active_sid = _active_workspace_source_id(Path(state["workspace"]))
     else:
-        next_cmd = "ai-wiki maint next --json"
+        should_end = (
+            rem_s is not None and (
+                rem_s <= 0
+                or (rem_s <= MAINT_END_MARGIN_S
+                    and body.get("outcome") == "parked"
+                    and body.get("class") in TAIL_PARK_STOP_CLASSES)
+                or (rem_s <= MAINT_END_MARGIN_S
+                    and len(_tail_parked_items(state)) >= TAIL_PARK_STOP_LIMIT)
+            )
+        )
+        if should_end:
+            next_cmd = f"ai-wiki {bundle_flag}maint end --run {state['run']}{tail} --format md"
+        else:
+            next_cmd = "ai-wiki maint next --json"
         active_sid = None
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},

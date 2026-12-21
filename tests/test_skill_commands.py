@@ -683,3 +683,30 @@ def test_installed_maintainer_skill_documents_high_backlog_batch_guard(tmp_path:
     propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
     assert "propose exit `2`" in propose_section and "batch_required" in propose_section
     assert "maint next --batch --json" in propose_section
+
+
+def test_installed_maintainer_skill_and_prompt_docs_document_tail_wrapup_and_forbid_park_loop(tmp_path: Path) -> None:
+    """2026-12-20 (0.3.80): 0.3.75's [KEEP LOOPING] omitted the <=10m exit path and returned None
+    in the tail window, causing 01a28cac to loop maint park --class timeout + maint next 68 times.
+    The installed skill and repo prompt docs must document [WRAP UP], <=10m direct maint end, and
+    forbid maint park+next burn loops within the 310-line skill budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "[WRAP UP]" in loop_section and "maint end" in loop_section
+    assert "maint park" in loop_section or "park+next" in loop_section
+
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "<=10" in propose_section or "10 min" in propose_section
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint park" in hard_prohibitions
+    assert "for`/`while" in hard_prohibitions or "loop" in hard_prohibitions.lower()
+
+    agent_doc = (ROOT / "docs" / "prompts" / "production-agent-instructions.md").read_text(encoding="utf-8")
+    assert "[WRAP UP]" in agent_doc and "<=10m" in agent_doc and "maint park" in agent_doc
+    autopilot_doc = (ROOT / "docs" / "prompts" / "production-autopilot-prompt.md").read_text(encoding="utf-8")
+    assert "[WRAP UP]" in autopilot_doc and "<=10m" in autopilot_doc and "maint park" in autopilot_doc
