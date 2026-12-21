@@ -37,7 +37,15 @@ from ..engine.document import (
 )
 from ..engine.lint import lint_high_for_paths
 from ..engine.update_concept import SHRINK_RATIO
-from ..engine.validate import OKF_RESERVED, PROFILE_STRUCTURAL, parse_doc, should_check, validate, validate_changed
+from ..engine.validate import (
+    OKF_RESERVED,
+    PROFILE_STRUCTURAL,
+    evergreen_short_stale_after_warning,
+    parse_doc,
+    should_check,
+    validate,
+    validate_changed,
+)
 from ..service.ingest import MAX_BYTES, source_name, write_source
 from . import policy, secrets
 from .failure import failure
@@ -1085,6 +1093,16 @@ def _evaluate_in(
                 {"code": "service_owned_key_ignored", "path": rel, "key": key}
                 for key in sorted(mine) if mine[key] != theirs.get(key) and mine[key] != ours.get(key)
             )
+            short_stale = evergreen_short_stale_after_warning(
+                after,
+                before_frontmatter=head if before is not None else None,
+            )
+            if short_stale:
+                result["warnings"].append({
+                    "code": "evergreen_short_stale_after",
+                    "path": rel,
+                    "message": short_stale,
+                })
         if before is not None and not deprecate:
             locked = [key for key in ("type", "title") if after.get(key) != head.get(key)]
             if locked and rel not in allowed["retype"]:

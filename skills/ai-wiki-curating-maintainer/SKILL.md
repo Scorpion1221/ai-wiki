@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.80 -->
+<!-- ai-wiki:version 0.3.81 -->
 
 # AI Wiki Curating Maintainer
 
@@ -233,7 +233,7 @@ with a true reason; `path_forbidden`, `service_owned_path`, `delete_forbidden` d
 change; `too_large` shorten the concept or split the item; `notice_not_evidence` add evidence
 (§3.2) and cite it; `stale_after_needs_new_evidence` keep `stale_after` as it was, or add a Git file
 or an issue. `secret_detected` never echoes the value: remove it from your text; if the rule matched
-the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning.
+the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning. `evergreen_short_stale_after`: non-blocking warning on `Decision`/`Contract`/`Data Source`/`Hub` with `stale_after <= generated + 95d`—unless genuinely short-lived, omit `stale_after` (180d default) or extend to `+180d` and re-validate before `propose` (do not strip `warnings` when checking `validate`).
 
 ```sh
 ai-wiki -b "$bundle" maint park <item> --class model_output --detail "<codes, what failed>"
