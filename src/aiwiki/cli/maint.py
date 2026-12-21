@@ -572,7 +572,8 @@ def _state_dir_tail(state_dir: Path) -> str:
 def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str,
                      source_id: str | None = None, reuse_source_id: bool = False) -> str | None:
     """Concise, context-compaction-resistant batching cue emitted by maint next, validate, and propose."""
-    if ready <= 0 or not _has_budget(state):
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if ready <= 0 or not _has_budget(state) or rem_s is None or rem_s <= MAINT_END_MARGIN_S:
         return None
     bundle = state.get("bundle")
     bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
@@ -961,8 +962,8 @@ def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | 
     ready_part = f", ready={eff_ready}" if isinstance(eff_ready, int) and not isinstance(eff_ready, bool) else ""
     return (
         f"[KEEP LOOPING] status=running ({rem_min}m left, {taken}/{max_items} taken{ready_part}): "
-        "NEVER emit text without a tool call (ends run/locks Auditor 6h); "
-        "call next tool, maint end at exit 10/11 or <=10m left."
+        "NEVER emit text without a tool call (locks Auditor 6h); "
+        "call next tool; maint end at exit 10/11 or [WRAP UP] (<=10m left)."
     )
 
 
@@ -1559,7 +1560,9 @@ def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[st
     prop_cmd = f"ai-wiki propose --dir {ws} {flags}{tail}"
     skip_cmd = f"ai-wiki maint skip {item_id} --reason <reason>{tail}"
     batch_cmd = f"ai-wiki maint next --batch{tail} --json"
-    can_batch = bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
+    rem_s = _remaining_seconds(state.get("deadline"))
+    can_batch = (bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
+                 and rem_s is not None and rem_s > MAINT_END_MARGIN_S)
     if (can_batch and _batch_guard_enforced(state, ready=ready)
             and len(items) < _effective_min_batch(state, open_count=len(items))):
         return [val_cmd, batch_cmd, prop_cmd, skip_cmd]
@@ -1621,9 +1624,11 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
         held = _held(state["bundle"], state["run"])
         if held:
             last_ready = state.get("last_ready")
+            rem_s_dirty = _remaining_seconds(state.get("deadline"))
             batch_add = ""
             if (isinstance(last_ready, int) and not isinstance(last_ready, bool)
-                    and last_ready > 0 and _has_budget(state)):
+                    and last_ready > 0 and _has_budget(state)
+                    and rem_s_dirty is not None and rem_s_dirty > MAINT_END_MARGIN_S):
                 bname = state.get("bundle")
                 bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
                 tail = _state_dir_tail(state_dir)
@@ -1899,7 +1904,9 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
     tail = _state_dir_tail(state_dir)
     if open_items:
-        if body.get("outcome") == "parked" and isinstance(state.get("workspace"), str) and state["workspace"]:
+        in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+        if ((body.get("outcome") == "parked" or in_tail)
+                and isinstance(state.get("workspace"), str) and state["workspace"]):
             flags = " ".join(f"--item {oid}" for oid in open_items)
             next_cmd = f"ai-wiki {bundle_flag}propose --dir {state['workspace']} {flags}{tail}"
         else:
