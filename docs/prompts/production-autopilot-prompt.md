@@ -47,6 +47,7 @@ cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见�
 
 ## 结项
 
+- **严禁在循环中途发送不带工具调用的纯文本进度汇报（尤其在上下文压缩后）**：无工具调用的回复会立刻终止 Multica 运行、跳过 `maint end`、把 issue 留在 `in_progress` 并让配对审计员白等 6 小时；必须持续调工具并遵守 `[KEEP LOOPING]` / `[WRAP UP]` 提示，直到 `maint next` 退出 `10`/`11`、距 deadline `<=10m` 尾窗（按 `[WRAP UP]` 结束/park 当前条目后直接调 `maint end`，严禁循环 `maint park`+`maint next` 烧预算）或遇到致命故障，且 `maint end` + 关单完成。
 - **评论第一行必须是 `maint end` 报告的第一行（`AI Wiki maintenance <run> … status=…`）。** 按 Skill §5 把 `maint end --format md` 的输出直接重定向进评论文件：报告原样（英文，不翻译、不改写、不摘要、不重排）在最前面，之后只允许在文件末尾追加最多 5 行中文知识变化。不要先写总结再贴报告，也不要只贴总结。
 - 按报告第一行的 `status=` 设置 issue（`--no-start`）：`blocked` 只出现在预检或 begin 退出 4、采集失败，或 `maint end` 两次失败（文件以 `error:` 开头，见 Skill §5）时，写明原因；其他情况都是 `done`。
 - parked、needs_human、被拒的条目只写进报告，不影响结项，watchdog 负责告警。
