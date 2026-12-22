@@ -43,6 +43,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -122,19 +123,34 @@ _STALE_BOILERPLATE_WORDS = frozenset({
 })
 # Maintainer time/deadline/budget/deferral excuses on `maint skip` (2026-12-22 backtest across all 8,789
 # historical skipped+duplicate items: 31/31 recall, 0/8,758 FP; 10/10 WAIO-10040 caught, 9 parked pages).
-_DEADLINE_EXCUSE_NOUN = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?"
+_QUOTED_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])'[^'\n]{1,60}'(?![A-Za-z0-9])"
+    r'|"[^"\n]{1,60}"'
+    r"|“[^”\n]{1,60}”"
+    r"|‘[^’\n]{1,60}’"
+    r"|「[^」\n]{1,60}」"
+    r"|『[^』\n]{1,60}』"
+    r"|`[^`\n]{1,60}`"
+)
+_EXPLICIT_RUN_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+deadline(?:\s+guard)?|deadline\s+guard)"
+_BARE_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?(?!\s+(?:exceeded|timeout|\d{4}-\d{2}))"
 _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_no_time",
         re.compile(
             r"\b(?:"
-            r"(?:not|wasn['’]?t|isn['’]?t|aren['’]?t|weren['’]?t|hadn['’]?t|hasn['’]?t|haven['’]?t|without)\s+enough\s+time"
+            r"(?:(?:don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t)|(?:do|does|did|will|would|could|may|might)\s+not)"
+            r"\s+have\s+enough\s+time"
+            r"|(?:not|wasn['’]?t|isn['’]?t|aren['’]?t|weren['’]?t|hadn['’]?t|hasn['’]?t|haven['’]?t|without)"
+            r"\s+enough\s+time"
             r"|insufficient\s+time"
             r"|too\s+little\s+time"
             r"|(?:short|low)\s+on\s+time"
-            r"|(?:there\s+(?:is|was|were)\s+|have\s+|had\s+|with\s+)?no\s+time\s+(?:left|remaining|before|to|for|in\s+this\s+run|this\s+run)"
+            r"|(?:there\s+(?:is|was|were)\s+|have\s+|had\s+|with\s+)?no\s+time\s+"
+            r"(?:left|remaining|before|to|for|in\s+this\s+run|this\s+run)"
             r"|running\s+(?:out\s+of|low\s+on)\s+time"
-            rf"|out\s+of\s+time\s+(?:in\s+this\s+run|before\s+{_DEADLINE_EXCUSE_NOUN}|to\s+)"
+            r"|(?:i|we|maintainer|this\s+run)\s+ran\s+out\s+of\s+time"
+            rf"|(?<!ran )out\s+of\s+time\s+(?:in\s+this\s+run|before\s+{_BARE_DEADLINE}|to)"
             r"|(?:can['’]?t|cannot|won['’]?t|unable\s+to)\s+(?!be\b)[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s+in\s+time"
             r")\b",
             re.IGNORECASE,
@@ -144,8 +160,10 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "en_deadline_excuse",
         re.compile(
             r"\b(?:"
-            rf"(?:hit|hitting|reached|reaching|triggered|tripped|blocked\s+by)\s+{_DEADLINE_EXCUSE_NOUN}"
-            rf"|(?:before|near|nearing|approaching|(?:too\s+)?close\s+to|at|past|due\s+to|because\s+of|against)\s+{_DEADLINE_EXCUSE_NOUN}"
+            rf"(?:hit|hitting|reached|reaching|triggered|tripped|blocked\s+by|at|past|before)\s+{_EXPLICIT_RUN_DEADLINE}"
+            rf"|(?:near|nearing|approaching|(?:too\s+)?close\s+to|due\s+to|because\s+of|against)\s+{_BARE_DEADLINE}"
+            r"|(?:skipped|deferred|unfinished|unverified|not\s+(?:feasible|checked|verified|researched|re-?cited)|"
+            rf"cannot|can['’]?t|won['’]?t|unable\s+to)[^.;,\n]{{0,40}}\bbefore\s+{_BARE_DEADLINE}"
             r"|deadline\s+(?:is\s+)?(?:near|approaching|imminent|reached|hit|pressure)"
             r"|(?:hit|hitting|blocked\s+by|refused\s+by)\s+premature[_\s]end"
             r")\b",
@@ -156,8 +174,9 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "en_run_budget_excuse",
         re.compile(
             r"\b(?:"
-            r"(?:within|in|beyond|outside|exceed(?:s|ed|ing)?|out\s+of)\s+(?:this\s+|the\s+)?(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget"
-            r"|(?:run|item)\s+(?:time\s+)?budget\s+(?:exhausted|spent|reached|near|tight)"
+            r"(?:within|in|beyond|outside|exceed(?:s|ed|ing)?|out\s+of)\s+"
+            r"(?:this\s+|the\s+)?(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget"
+            r"|(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget\s+(?:is\s+|was\s+)?(?:exhausted|spent|reached|near|tight)"
             r")\b",
             re.IGNORECASE,
         ),
@@ -165,9 +184,13 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_defer_later_run",
         re.compile(
-            r"(?:(?:^|[.;,!?\n]\s*)|(?:\b(?:this|it|item|task|work|page|concept|fix|check|update)\s+(?:is\s+|was\s+)?)|\bso\s+(?:this|it)\s+(?:is\s+|was\s+)?)"
-            r"(?:left|leave|leaving|defer(?:red|ring)?|push(?:ed|ing)?|postpone[ds]?)\s+"
-            r"(?:(?:this|it|them|item|unchanged)\s+)?(?:for|to|until)\s+(?:a\s+|the\s+)?(?:later|next|future|another|subsequent)\s+run\b"
+            r"(?:(?:^|[.;,!?:—–(\n][ \t]*)"
+            r"|(?:\b(?:this|it|item|task|work|page|concept|fix|check|update)\s+(?:is\s+|was\s+)?)"
+            r"|\bso\s+(?:this|it)\s+(?:is\s+|was\s+)?)"
+            r"(?:left|leave|leaving|defer(?:red|ring)?|push(?:ed|ing)?|postpon(?:e[ds]?|ing))\s+"
+            r"(?:(?:(?:(?:this|the|that)\s+)?(?:item|page|concept|task|work|fix|check|update)|this|it|them|unchanged)"
+            r"(?:\s+unchanged)?\s+)?"
+            r"(?:for|to|until)\s+(?:a\s+|the\s+)?(?:later|next|future|another|subsequent)\s+run\b"
             r"(?!\s+(?:with|that\s+can)\s+(?:new|fresh|primary|current|newer))",
             re.IGNORECASE,
         ),
@@ -176,13 +199,17 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "zh_time_deadline_defer",
         re.compile(
             r"时间不够|时间不足|没时间|没有时间|时间来不及|本轮来不及|时间紧张|时间所剩无几|剩余时间不足|"
-            r"(?:没)?来得及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
-            r"(?:来不及)(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
-            r"(?:快到|临近|接近|已到|撞上?|触发|因|由于)[^，。；;\n]{0,6}(?:截止|deadline|时间上限|时间限制)|"
-            r"截止(?:时间|前)?(?:没时间|无法|来不及)|"
+            r"(?:还?没|未(?:能)?)来得及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            r"来不及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            r"(?:快到|临近|接近|已到|撞上?|触发)[^，。；;\n]{0,6}"
+            r"(?:截止(?!日期)|deadline(?:\s*guard)?|premature[_\s]end|(?:本轮|运行)时间(?:上限|限制))|"
+            r"(?:因|由于)[^，。；;\n]{0,6}"
+            r"(?:截止(?!日期)|deadline(?:\s*guard)?|premature[_\s]end|本轮(?:时间|预算)|时间(?:不够|不足|紧张|上限))|"
+            r"截止(?:时间|前)(?:没时间|无法|来不及)|"
             r"(?:本轮|单条)(?:时间)?预算(?:不足|不够|用尽|超限)|超出本轮时间|"
             r"(?:留给|留到|推给|推迟到|延后到|交由)(?:下一轮|下轮|后续轮次)|"
-            r"(?:下一轮|下轮)(?:再处理|再做|再修|再看|再核)"
+            r"(?:下一轮|下轮)(?:再处理|再做|再修|再看|再核)",
+            re.IGNORECASE,
         ),
     ),
 )
@@ -569,11 +596,23 @@ def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
     return specific
 
 
+def _prepare_skip_note(note: str) -> str:
+    """Normalize whitespace and strip short quoted user snippets when unquoted context remains."""
+    collapsed = re.sub(r"[ \t\r\f\v]+", " ", note)
+    collapsed = re.sub(r"\n+", "\n", collapsed)
+    unquoted = _QUOTED_SPAN_RE.sub(" ", collapsed)
+    unquoted_norm = re.sub(r"[ \t]+", " ", unquoted).strip()
+    if len(re.sub(r"[\s.,;:!?()（）—–\-]", "", unquoted_norm)) >= 8:
+        return unquoted_norm
+    return collapsed.strip()
+
+
 def _skip_time_excuse_matches(note: object) -> list[str]:
     """Return rule names matched when ``note`` cites lack of time, deadline pressure, or deferral to a later run."""
     if not isinstance(note, str) or not note.strip():
         return []
-    return [name for name, pattern in _SKIP_TIME_EXCUSE_PATTERNS if pattern.search(note)]
+    prepared = _prepare_skip_note(note)
+    return [name for name, pattern in _SKIP_TIME_EXCUSE_PATTERNS if pattern.search(prepared)]
 
 
 def _validate_skip_no_time_excuse(state: dict, state_dir: Path, item_id: str, note: object) -> None:
@@ -589,24 +628,40 @@ def _validate_skip_no_time_excuse(state: dict, state_dir: Path, item_id: str, no
     rem_s = _remaining_seconds(state.get("deadline"))
     in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
     bname = state.get("bundle")
-    bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
+    bundle_flag = f"-b {shlex.quote(bname)} " if isinstance(bname, str) and bname else ""
     tail = _state_dir_tail(state_dir)
-    park_cmd = f"ai-wiki {bundle_flag}maint park {item_id} --class timeout --detail 'deferred near deadline'{tail}"
-    end_cmd = f"ai-wiki {bundle_flag}maint end --run {state['run']}{tail} --format md"
+    park_detail = "deferred near deadline" if in_tail else "deferred for next run"
+    park_cmd = (
+        f"ai-wiki {bundle_flag}maint park {shlex.quote(item_id)} "
+        f"--class timeout --detail {shlex.quote(park_detail)}{tail}"
+    )
+    end_cmd = f"ai-wiki {bundle_flag}maint end --run {shlex.quote(str(state['run']))}{tail} --format md"
+    other_open = [oid for oid in (state.get("open_items") or ()) if isinstance(oid, str) and oid and oid != item_id]
+    ws = state.get("workspace")
+    if in_tail and other_open and isinstance(ws, str) and ws:
+        flags = " ".join(f"--item {shlex.quote(oid)}" for oid in other_open)
+        then_cmd = f"ai-wiki {bundle_flag}propose --dir {shlex.quote(ws)} {flags}{tail}"
+        tail_note = (
+            f" <=10m remain ([WRAP UP]): park {item_id} with `{park_cmd}`, then propose the remaining open "
+            f"batch item(s) with `{then_cmd}` before calling `{end_cmd}`."
+        )
+    elif in_tail:
+        then_cmd = end_cmd
+        tail_note = f" <=10m remain ([WRAP UP]): park it with `{park_cmd}` and then call `{end_cmd}` directly."
+    else:
+        then_cmd = None
+        tail_note = (
+            f" To defer an item when short on time, park it with `{park_cmd}` (or `--class context`), "
+            "or wait for the <=10m [WRAP UP] window to call `maint end` directly."
+        )
     detail: dict = {
         "code": "skip_time_excuse",
         "item": item_id,
         "matched_rules": matched,
         "in_tail_window": in_tail,
         "next": park_cmd,
-        **({"then": end_cmd} if in_tail else {}),
+        **({"then": then_cmd} if then_cmd else {}),
     }
-    tail_note = (
-        f" <=10m remain ([WRAP UP]): park it with `{park_cmd}` and then call `{end_cmd}` directly."
-        if in_tail
-        else f" To defer an item when short on time, park it with `{park_cmd}` (or `--class context`), "
-             "or wait for the <=10m [WRAP UP] window to call `maint end` directly."
-    )
     raise MaintError(
         f"refusing skip for {item_id}: --note cites time/deadline/later-run deferral ({', '.join(matched)}). "
         "`maint skip` permanently closes this item (for audit_unverified/audit_held attention items, it "
@@ -679,7 +734,8 @@ def _has_budget(state: dict) -> bool:
 
 def _state_dir_tail(state_dir: Path) -> str:
     default_dir = cli._STATE_DIR.expanduser().resolve()
-    return "" if state_dir.expanduser().resolve() == default_dir else f" --state-dir {state_dir}"
+    resolved = state_dir.expanduser().resolve()
+    return "" if resolved == default_dir else f" --state-dir {shlex.quote(str(resolved))}"
 
 
 def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str,

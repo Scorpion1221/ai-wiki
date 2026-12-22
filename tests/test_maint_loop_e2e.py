@@ -3308,17 +3308,37 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
         ("en_no_time", "Short on time in this run."),
         ("en_no_time", "Cannot verify all six sources in time."),
         ("en_no_time", "Out of time before the deadline."),
+        ("en_no_time", 'Out of time to "freeze" the evidence.'),
+        ("en_no_time", "Out of time to (re-)check all six files."),
+        ("en_no_time", "Do not have enough time to freeze and verify sources."),
+        ("en_no_time", "Didn't have enough time to check all files."),
+        ("en_no_time", "We don't have enough time left."),
+        ("en_no_time", "I ran out of time before checking the comments."),
         ("en_deadline_excuse", "Hit the deadline guard; no new evidence frozen."),
         ("en_deadline_excuse", "Not feasible before this run's deadline; a new version will re-queue it."),
+        ("en_deadline_excuse", "Not feasible before the deadline."),
         ("en_deadline_excuse", "Blocked by premature_end while waiting for wrap-up."),
         ("en_run_budget_excuse", "Not resolvable within this item's budget near the run deadline."),
         ("en_run_budget_excuse", "Beyond this item's budget to freeze all 11 historical comments."),
+        ("en_run_budget_excuse", "This run's budget is exhausted."),
+        ("en_run_budget_excuse", "Item budget was tight."),
         ("en_defer_later_run", "Left for a later run."),
         ("en_defer_later_run", "This is deferred to the next run."),
+        ("en_defer_later_run", "Postponing to the next run."),
+        ("en_defer_later_run", "Deferring this item to the next run."),
+        ("en_defer_later_run", "Deferred this page to the next run."),
+        ("en_defer_later_run", "Left this unchanged for a later run."),
+        ("en_defer_later_run", "Skipped: deferred to the next run."),
+        ("en_defer_later_run", "Too complex — left for a later run."),
+        ("en_no_time", '"Not enough time before the deadline"'),
         ("zh_time_deadline_defer", "时间不够，留给下一轮处理"),
         ("zh_time_deadline_defer", "临近截止时间，本轮来不及冻结和核对证据"),
         ("zh_time_deadline_defer", "撞截止门禁，下轮再处理"),
         ("zh_time_deadline_defer", "本轮时间预算不足"),
+        ("zh_time_deadline_defer", "临近 Deadline，本条跳过"),
+        ("zh_time_deadline_defer", "因 DEADLINE 压力跳过"),
+        ("zh_time_deadline_defer", "没来得及冻结和核对证据"),
+        ("zh_time_deadline_defer", "未能来得及核验引用来源"),
     ]
     for expected_rule, bad_note in excuses:
         code, err = wiki_json(capsys, "maint", "skip", unv_id, "--reason", "insufficient_evidence",
@@ -3328,7 +3348,8 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
         assert det["code"] == "skip_time_excuse" and det["item"] == unv_id, det
         assert expected_rule in det["matched_rules"], (expected_rule, det)
         assert det["in_tail_window"] is False
-        assert f"maint park {unv_id} --class timeout" in det["next"], det
+        assert f"maint park {unv_id} --class timeout --detail 'deferred for next run'" in det["next"], det
+        assert "then" not in det
         assert "permanently closes" in err["error"].lower()
         assert item(loop, unv_id)["status"] == "in_progress"
         assert probe.is_file()
@@ -3358,11 +3379,11 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
     code, prem2 = wiki_json(capsys, "maint", "end", "--run", "R-SKIPGUARD", "--state-dir", str(st))
     assert code == 2 and prem2["detail"]["code"] == "premature_end"
 
-    # Parking unv_id with --class timeout succeeds cleanly and reverts the probe file.
-    probe.unlink(missing_ok=True)
+    # Parking unv_id with --class timeout succeeds cleanly and reverts the probe file itself.
     code, pk = wiki_json(capsys, "maint", "park", unv_id, "--class", "timeout",
                          "--detail", "deferred near deadline", "--state-dir", str(st))
     assert code == 0 and pk["status"] == "parked", pk
+    assert not probe.exists() and "metrics/skip-guard-intact.md" in pk["reverted"], pk
 
     # 3. Stale attention item with time/budget excuse gets skip_time_excuse BEFORE stale-skip check.
     code, c_held = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
@@ -3380,15 +3401,23 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
     )
     assert code == 2 and tail_err["detail"]["code"] == "skip_time_excuse"
     assert tail_err["detail"]["in_tail_window"] is True
-    assert f"maint park {held_id} --class timeout" in tail_err["detail"]["next"]
+    assert f"maint park {held_id} --class timeout --detail 'deferred near deadline'" in tail_err["detail"]["next"]
     assert "maint end --run R-SKIPGUARD" in tail_err["detail"]["then"]
     assert item(loop, held_id)["status"] == "in_progress"
-    assert wiki_json(capsys, "maint", "park", held_id, "--class", "timeout",
-                     "--detail", "tail wrap-up", "--state-dir", str(st))[0] == 0
 
-    # Claim stale item (in tail window, only 1 tail park so far so next succeeds) and test stale time/budget excuses.
-    code, c_stale = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    # R1-5: In <=10m tail window with a multi-item batch [held_id, stale_id], skipping stale_id with a time
+    # excuse routes detail.then to `propose --dir ... --item held_id` (not straight to `maint end`).
+    code, c_stale = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", str(st))
     assert code == 0 and c_stale["item"] == stale_id
+    code, batch_err = wiki_json(
+        capsys, "maint", "skip", stale_id, "--reason", "insufficient_evidence",
+        "--note", "Hit the deadline guard; no new evidence frozen.", "--state-dir", str(st),
+    )
+    assert code == 2 and batch_err["detail"]["code"] == "skip_time_excuse"
+    assert batch_err["detail"]["in_tail_window"] is True
+    assert f"propose --dir {ws} --item {held_id}" in batch_err["detail"]["then"], batch_err["detail"]
+    assert f"maint park {stale_id} --class timeout" in batch_err["detail"]["next"]
+    # Test stale time/budget excuses on stale_id, then skip stale_id cleanly and park held_id.
     for stale_excuse in (
         "stale_after passed; no newer evidence on hand within run budget",
         "Checked WAIO-3265 digest: not re-cited this run due to deadline",
@@ -3401,6 +3430,8 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
                      "--note", "Checked WAIO-3265 paid-but-locked digest (10-20..11-16) and WAIO-9003/1255: "
                                "later past_due remediation pages do not contradict this dated digest.",
                      "--state-dir", str(st))[0] == 0
+    assert wiki_json(capsys, "maint", "park", held_id, "--class", "timeout",
+                     "--detail", "tail wrap-up", "--state-dir", str(st))[0] == 0
 
     # 4. Negative controls (0 false positives across real production patterns, back in mid-run window).
     clock["now"] = start + timedelta(minutes=60)
@@ -3443,3 +3474,62 @@ def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidanc
 
     clock["now"] = start + timedelta(minutes=145)
     assert wiki_json(capsys, "maint", "end", "--run", "R-SKIPGUARD", "--state-dir", str(st))[0] == 0
+
+
+def test_skip_time_excuse_regex_boundaries_performance_and_rem_label(monkeypatch) -> None:
+    """Unit coverage for R1-1..R1-6: Chinese positive polarity, O(N) newline non-backtracking,
+    product/infra deadline & quoted-reply negative controls, empty/non-string notes, and
+    _check_end_guard rem_label boundaries (601s, 659s vs 660s)."""
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    # Non-string / empty / whitespace notes never match.
+    for empty_val in (None, "", "   ", "\n\t\n", 123, ["deadline"]):
+        assert maint._skip_time_excuse_matches(empty_val) == []
+
+    # R1-2: O(N) performance on long repeated-newline input (must not exhibit quadratic backtracking).
+    t0 = time.monotonic()
+    assert maint._skip_time_excuse_matches("\n" * 8000 + "x") == []
+    assert (time.monotonic() - t0) < 0.1
+
+    # R1-1 & R1-4 negative controls (0 false positives).
+    zero_fp_notes = [
+        "已来得及更新到主页面，本条重复。",
+        "发布前来得及完成了检查，无新持久知识。",
+        "Context timeout triggered deadline exceeded in BigQuery worker; transient error.",
+        "WAIO-3049 daily model watch: tts-1 deprecation before deadline 2026-12-15 already in inventory.",
+        "Canvas assignment submitted past the deadline; support ticket.",
+        "Exam prep promo banner shows countdown before the deadline; cosmetic copy only.",
+        "由于活动截止日期已过，临时公告无持久知识。",
+        "临近模型下线截止日期，已在清单记录。",
+        "因服务触发超时时间限制导致临时报错，无持久知识。",
+        '回复仅说"没时间"，无决策。',
+        "回复仅说'没时间'，无决策。",
+        "回复仅说「没时间」，无决策。",
+        "Auditor ran out of time to check all 29 sources; no defect named.",
+        "We do have enough time; no durable knowledge in this commit.",
+    ]
+    for note in zero_fp_notes:
+        assert maint._skip_time_excuse_matches(note) == [], note
+
+    # R1-6: _check_end_guard rem_label precision across 601s / 659s / 660s boundaries.
+    base_now = datetime(2026, 12, 22, 10, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(maint, "_now", lambda: base_now)
+    snapshot = {
+        "leases": {"maintainer": {"active": True, "run": "R-REM"}},
+        "items": {"ready": {"count": 5}},
+        "quotas": {},
+    }
+    for rem_s, expected_label in ((601, "10m01s"), (659, "10m59s"), (660, "~11m")):
+        st = {
+            "collect": {},
+            "max_items": 10,
+            "taken": [],
+            "deadline": maint._iso(base_now + timedelta(seconds=rem_s)),
+            "open_items": [],
+        }
+        with pytest.raises(maint.MaintError) as exc_info:
+            maint._check_end_guard(st, Path("/tmp/st"), "R-REM", "kb-a", snapshot, [])
+        assert expected_label in str(exc_info.value), (rem_s, str(exc_info.value))
+        assert exc_info.value.detail["remaining_s"] == rem_s
+        assert exc_info.value.detail["remaining_min"] == rem_s // 60
