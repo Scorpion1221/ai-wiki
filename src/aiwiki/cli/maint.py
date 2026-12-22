@@ -120,6 +120,72 @@ _STALE_BOILERPLATE_WORDS = frozenset({
     "been", "being", "any", "all", "into", "about", "after", "before", "when", "where", "which",
     "source", "sources", "md", "never",
 })
+# Maintainer time/deadline/budget/deferral excuses on `maint skip` (2026-12-22 backtest across all 8,789
+# historical skipped+duplicate items: 31/31 recall, 0/8,758 FP; 10/10 WAIO-10040 caught, 9 parked pages).
+_DEADLINE_EXCUSE_NOUN = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?"
+_SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "en_no_time",
+        re.compile(
+            r"\b(?:"
+            r"(?:not|wasn['’]?t|isn['’]?t|aren['’]?t|weren['’]?t|hadn['’]?t|hasn['’]?t|haven['’]?t|without)\s+enough\s+time"
+            r"|insufficient\s+time"
+            r"|too\s+little\s+time"
+            r"|(?:short|low)\s+on\s+time"
+            r"|(?:there\s+(?:is|was|were)\s+|have\s+|had\s+|with\s+)?no\s+time\s+(?:left|remaining|before|to|for|in\s+this\s+run|this\s+run)"
+            r"|running\s+(?:out\s+of|low\s+on)\s+time"
+            rf"|out\s+of\s+time\s+(?:in\s+this\s+run|before\s+{_DEADLINE_EXCUSE_NOUN}|to\s+)"
+            r"|(?:can['’]?t|cannot|won['’]?t|unable\s+to)\s+(?!be\b)[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s+in\s+time"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_deadline_excuse",
+        re.compile(
+            r"\b(?:"
+            rf"(?:hit|hitting|reached|reaching|triggered|tripped|blocked\s+by)\s+{_DEADLINE_EXCUSE_NOUN}"
+            rf"|(?:before|near|nearing|approaching|(?:too\s+)?close\s+to|at|past|due\s+to|because\s+of|against)\s+{_DEADLINE_EXCUSE_NOUN}"
+            r"|deadline\s+(?:is\s+)?(?:near|approaching|imminent|reached|hit|pressure)"
+            r"|(?:hit|hitting|blocked\s+by|refused\s+by)\s+premature[_\s]end"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_run_budget_excuse",
+        re.compile(
+            r"\b(?:"
+            r"(?:within|in|beyond|outside|exceed(?:s|ed|ing)?|out\s+of)\s+(?:this\s+|the\s+)?(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget"
+            r"|(?:run|item)\s+(?:time\s+)?budget\s+(?:exhausted|spent|reached|near|tight)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_defer_later_run",
+        re.compile(
+            r"(?:(?:^|[.;,!?\n]\s*)|(?:\b(?:this|it|item|task|work|page|concept|fix|check|update)\s+(?:is\s+|was\s+)?)|\bso\s+(?:this|it)\s+(?:is\s+|was\s+)?)"
+            r"(?:left|leave|leaving|defer(?:red|ring)?|push(?:ed|ing)?|postpone[ds]?)\s+"
+            r"(?:(?:this|it|them|item|unchanged)\s+)?(?:for|to|until)\s+(?:a\s+|the\s+)?(?:later|next|future|another|subsequent)\s+run\b"
+            r"(?!\s+(?:with|that\s+can)\s+(?:new|fresh|primary|current|newer))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "zh_time_deadline_defer",
+        re.compile(
+            r"时间不够|时间不足|没时间|没有时间|时间来不及|本轮来不及|时间紧张|时间所剩无几|剩余时间不足|"
+            r"(?:没)?来得及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            r"(?:来不及)(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            r"(?:快到|临近|接近|已到|撞上?|触发|因|由于)[^，。；;\n]{0,6}(?:截止|deadline|时间上限|时间限制)|"
+            r"截止(?:时间|前)?(?:没时间|无法|来不及)|"
+            r"(?:本轮|单条)(?:时间)?预算(?:不足|不够|用尽|超限)|超出本轮时间|"
+            r"(?:留给|留到|推给|推迟到|延后到|交由)(?:下一轮|下轮|后续轮次)|"
+            r"(?:下一轮|下轮)(?:再处理|再做|再修|再看|再核)"
+        ),
+    ),
+)
 
 
 class MaintError(Exception):
@@ -501,6 +567,53 @@ def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
                 if len(chunk) >= 2:
                     add(chunk)
     return specific
+
+
+def _skip_time_excuse_matches(note: object) -> list[str]:
+    """Return rule names matched when ``note`` cites lack of time, deadline pressure, or deferral to a later run."""
+    if not isinstance(note, str) or not note.strip():
+        return []
+    return [name for name, pattern in _SKIP_TIME_EXCUSE_PATTERNS if pattern.search(note)]
+
+
+def _validate_skip_no_time_excuse(state: dict, state_dir: Path, item_id: str, note: object) -> None:
+    """Refuse ``maint skip`` notes citing lack of time/deadline/later-run deferral (keeps item in_progress).
+
+    ``maint skip`` permanently closes an item (and permanently parks ``audit_unverified``/``audit_held``
+    attention items as unverified); agents short on time must use ``maint park --class timeout`` (or
+    ``--class context``) or finish via ``maint end`` once <=10m remain.
+    """
+    matched = _skip_time_excuse_matches(note)
+    if not matched:
+        return
+    rem_s = _remaining_seconds(state.get("deadline"))
+    in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+    bname = state.get("bundle")
+    bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
+    tail = _state_dir_tail(state_dir)
+    park_cmd = f"ai-wiki {bundle_flag}maint park {item_id} --class timeout --detail 'deferred near deadline'{tail}"
+    end_cmd = f"ai-wiki {bundle_flag}maint end --run {state['run']}{tail} --format md"
+    detail: dict = {
+        "code": "skip_time_excuse",
+        "item": item_id,
+        "matched_rules": matched,
+        "in_tail_window": in_tail,
+        "next": park_cmd,
+        **({"then": end_cmd} if in_tail else {}),
+    }
+    tail_note = (
+        f" <=10m remain ([WRAP UP]): park it with `{park_cmd}` and then call `{end_cmd}` directly."
+        if in_tail
+        else f" To defer an item when short on time, park it with `{park_cmd}` (or `--class context`), "
+             "or wait for the <=10m [WRAP UP] window to call `maint end` directly."
+    )
+    raise MaintError(
+        f"refusing skip for {item_id}: --note cites time/deadline/later-run deferral ({', '.join(matched)}). "
+        "`maint skip` permanently closes this item (for audit_unverified/audit_held attention items, it "
+        "permanently parks the page as unverified—it does NOT return to the queue)." + tail_note,
+        USAGE,
+        detail=detail,
+    )
 
 
 def _validate_stale_skip(state: dict, item_id: str, concept_path: str, note: object) -> str:
@@ -947,7 +1060,8 @@ def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | 
         if eff_open > 0:
             return (
                 f"[WRAP UP] <=10m left ({rem_min}m, {taken}/{max_items} taken): "
-                "finish/propose or park current item, then call maint end directly; "
+                "finish/propose or park current item (never maint skip for lack of time), "
+                "then call maint end directly; "
                 "NEVER emit text without a tool call or loop maint park+next."
             )
         return (
@@ -1832,6 +1946,8 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     if (body.get("outcome") in ("duplicate", "skipped")
             and isinstance(body.get("reason"), str) and body["reason"].startswith("duplicate_of:")):
         _validate_duplicate_target(Path(state["workspace"]), body["reason"])
+    if body.get("outcome") in ("skipped", "duplicate"):
+        _validate_skip_no_time_excuse(state, state_dir, item_id, body.get("note"))
     stale_template: str | None = None
     if body.get("outcome") == "skipped":
         stale_path = _stale_item_path(state, item_id)
@@ -2215,11 +2331,13 @@ def _check_end_guard(state: dict, state_dir: Path, run: str, bundle: str | None,
     }
     dirty_note = (f", {len(open_items)} open item(s) with uncommitted workspace edits"
                   if dirty_ws and open_items else "")
+    rem_label = f"{rem_min}m{rem_s % 60:02d}s" if rem_s < MAINT_END_MARGIN_S + 60 else f"~{rem_min}m"
     raise MaintError(
         f"refusing to end run {run} early (lease kept): {taken}/{max_items} items taken "
-        f"({max_items - taken} budget left), ~{rem_min}m remaining before deadline {state.get('deadline')} "
+        f"({max_items - taken} budget left), {rem_label} remaining before deadline {state.get('deadline')} "
         f"(guard margin {MAINT_END_MARGIN_S // 60}m), {live_ready} ready in queue{dirty_note}; "
-        f"continue with `{next_cmd}`",
+        f"continue with `{next_cmd}`; NEVER use maint skip for lack of time (skip permanently closes items and "
+        f"parks unverified pages—use `maint park --class timeout` if an item cannot finish before wrap-up)",
         USAGE, detail=detail,
     )
 

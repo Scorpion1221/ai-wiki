@@ -3234,3 +3234,212 @@ def test_maint_tail_wrapup_hint_and_park_burn_loop_guard(loop, capsys, monkeypat
 
     assert run_both("maint", "end", "--run", "R-TR", "--state-dir", str(st), "--format", "md")[0] == 0
     del ids, ids2, ws_cli
+
+
+def test_maint_skip_refuses_time_deadline_and_deferral_excuses_with_park_guidance(loop, capsys, monkeypatch) -> None:
+    """2026-12-22: WAIO-10040 (01a2979e) hit premature_end at ~20m left, then skipped 10 attention
+    items with time/deadline excuses thinking 'They are back in the queue' (permanently parking 6).
+    `maint skip` must refuse time/deadline/budget/deferral excuses with exit 2 (keeping the item
+    in_progress, recording no fault, and pointing detail.next to `maint park --class timeout`),
+    while allowing all legitimate evidence-based skips with 0 false positives."""
+    from datetime import UTC, datetime, timedelta
+
+    st = Path(loop["st"])
+    start = datetime(2026, 12, 22, 8, 0, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+
+    # Enqueue: 1 audit_unverified, 1 audit_held, 1 stale, and multiple normal repo/issue items for negative controls.
+    def _enqueue_attn(path: str, reason: str, priority: int) -> str:
+        notice = (
+            f"# Attention: {path}\n\n"
+            f"- concept: `{path}`\n"
+            f"- content hash: `ch1:{'a' * 64}`\n"
+            f"- reason: {reason}\n"
+        ).encode()
+        r = loop["gate"].client.post("/maint/items", params={"bundle": "kb-a"}, headers=loop["gate"].headers(), json={
+            "items": [{
+                "origin": {"kind": "attention", "path": path, "reason": reason, "base": "ch1:" + "a" * 64},
+                "topic_key": f"attention:{path}",
+                "priority": priority,
+                "brief": f"{reason} notice for {path}",
+                "files": [{"name": "notice.md", "content_b64": base64.b64encode(notice).decode(),
+                           "origin": {"kind": "attention", "path": path, "reason": reason}}],
+            }],
+        })
+        assert r.status_code == 200, r.text
+        return r.json()["items"][0]["id"]
+
+    unv_id = _enqueue_attn("risks/waio-8086-pix-reactivation.md", "audit_unverified", 99)
+    held_id = _enqueue_attn("features/waio-8233-rsi-workbench.md", "audit_held", 98)
+    stale_id = _enqueue_stale_attention(loop, "risks/waio-3265-paid-locked.md", priority=97)
+    neg_ids = [enqueue(loop, f"issue:NEG-{i}", f"Negative control item {i}.\n") for i in range(1, 13)]
+
+    code, _ = wiki_json(capsys, "maint", "begin", "--run", "R-SKIPGUARD", "--max-items", "50", "--deadline", "150m",
+                        "--only", "inbox", "--state-dir", str(st), "--config", loop["config"])
+    assert code == 0
+
+    # Advance to 139m21s elapsed -> rem_s = 639s (10m39s, strictly > 600s guard margin).
+    clock["now"] = start + timedelta(minutes=139, seconds=21)
+
+    # 1. premature_end in 600 < rem_s < 660 shows exact 10m39s (not misleading ~10m) and warns against maint skip.
+    code, prem = wiki_json(capsys, "maint", "end", "--run", "R-SKIPGUARD", "--state-dir", str(st))
+    assert code == 2 and prem["detail"]["code"] == "premature_end", prem
+    assert prem["detail"]["remaining_s"] == 639 and prem["detail"]["remaining_min"] == 10
+    assert "10m39s" in prem["error"] and "~10m remaining" not in prem["error"], prem["error"]
+    assert "maint skip" in prem["error"] and "maint park --class timeout" in prem["error"], prem["error"]
+
+    # Claim audit_unverified item #1 and create a local edit to prove refusal leaves edits + item intact.
+    code, c_unv = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    assert code == 0 and c_unv["item"] == unv_id, c_unv
+    ws = Path(c_unv["commands"][0].split()[3])
+    probe = ws / "metrics/skip-guard-intact.md"
+    probe.write_text("# intact\n", encoding="utf-8")
+
+    # 2. All 5 excuse families refused with exit 2, detail.code='skip_time_excuse', writer untouched, no active_fault.
+    excuses = [
+        ("en_no_time",
+         "Not enough time left in this run to freeze the WAIO-8153 source and retitle safely; left for a later run."),
+        ("en_no_time",
+         "There wasn't enough time before the deadline to freeze and check them safely, "
+         "so this is left for a later run."),
+        ("en_no_time", "There was no time before the deadline to freeze and check new evidence."),
+        ("en_no_time", "Running out of time to verify all 6 sources."),
+        ("en_no_time", "Short on time in this run."),
+        ("en_no_time", "Cannot verify all six sources in time."),
+        ("en_no_time", "Out of time before the deadline."),
+        ("en_deadline_excuse", "Hit the deadline guard; no new evidence frozen."),
+        ("en_deadline_excuse", "Not feasible before this run's deadline; a new version will re-queue it."),
+        ("en_deadline_excuse", "Blocked by premature_end while waiting for wrap-up."),
+        ("en_run_budget_excuse", "Not resolvable within this item's budget near the run deadline."),
+        ("en_run_budget_excuse", "Beyond this item's budget to freeze all 11 historical comments."),
+        ("en_defer_later_run", "Left for a later run."),
+        ("en_defer_later_run", "This is deferred to the next run."),
+        ("zh_time_deadline_defer", "时间不够，留给下一轮处理"),
+        ("zh_time_deadline_defer", "临近截止时间，本轮来不及冻结和核对证据"),
+        ("zh_time_deadline_defer", "撞截止门禁，下轮再处理"),
+        ("zh_time_deadline_defer", "本轮时间预算不足"),
+    ]
+    for expected_rule, bad_note in excuses:
+        code, err = wiki_json(capsys, "maint", "skip", unv_id, "--reason", "insufficient_evidence",
+                              "--note", bad_note, "--state-dir", str(st))
+        assert code == 2, (expected_rule, bad_note, code, err)
+        det = err["detail"]
+        assert det["code"] == "skip_time_excuse" and det["item"] == unv_id, det
+        assert expected_rule in det["matched_rules"], (expected_rule, det)
+        assert det["in_tail_window"] is False
+        assert f"maint park {unv_id} --class timeout" in det["next"], det
+        assert "permanently closes" in err["error"].lower()
+        assert item(loop, unv_id)["status"] == "in_progress"
+        assert probe.is_file()
+
+    # duplicate_of:<active> with a time excuse is ALSO refused before hitting the writer.
+    code, dup_err = wiki_json(capsys, "maint", "skip", unv_id,
+                              "--reason", "duplicate_of:experiments/ai-study-deferred-login-ab.md",
+                              "--note", "Hit the deadline guard; deferring check.", "--state-dir", str(st))
+    assert code == 2 and dup_err["detail"]["code"] == "skip_time_excuse", dup_err
+    assert item(loop, unv_id)["status"] == "in_progress"
+
+    # Non-JSON TOON output surfaces `maint park` in help[1] (so even `2>&1 | tail -2` shows park, not `skip --help`).
+    capsys.readouterr()
+    try:
+        rc_toon = cli.main(["maint", "skip", unv_id, "--reason", "insufficient_evidence",
+                            "--note", "Hit the deadline guard; no new evidence frozen.", "--state-dir", str(st)])
+    except SystemExit as exc:
+        rc_toon = exc.code
+    toon_out = capsys.readouterr().out
+    assert rc_toon == 2
+    assert f"maint park {unv_id} --class timeout" in "\n".join(toon_out.splitlines()[-3:]), toon_out
+    assert "maint skip --help" not in toon_out
+
+    # Exit-2 skip_time_excuse MUST NOT record active_fault or unlock premature_end.
+    saved = json.loads((maint.run_dir(st, "R-SKIPGUARD") / "run.json").read_text(encoding="utf-8"))
+    assert "active_fault" not in saved, saved
+    code, prem2 = wiki_json(capsys, "maint", "end", "--run", "R-SKIPGUARD", "--state-dir", str(st))
+    assert code == 2 and prem2["detail"]["code"] == "premature_end"
+
+    # Parking unv_id with --class timeout succeeds cleanly and reverts the probe file.
+    probe.unlink(missing_ok=True)
+    code, pk = wiki_json(capsys, "maint", "park", unv_id, "--class", "timeout",
+                         "--detail", "deferred near deadline", "--state-dir", str(st))
+    assert code == 0 and pk["status"] == "parked", pk
+
+    # 3. Stale attention item with time/budget excuse gets skip_time_excuse BEFORE stale-skip check.
+    code, c_held = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    assert code == 0 and c_held["item"] == held_id
+    # Enter <=10m tail window (rem_s = 300s): refusal includes in_tail_window=True and detail.then='maint end ...'
+    clock["now"] = start + timedelta(minutes=145)
+    assert "never maint skip for lack of time" in (maint._loop_hint_text(
+        json.loads((maint.run_dir(st, "R-SKIPGUARD") / "run.json").read_text(encoding="utf-8")),
+        open_count=1,
+    ) or "").lower()
+    code, tail_err = wiki_json(
+        capsys, "maint", "skip", held_id, "--reason", "insufficient_evidence",
+        "--note", "Retitling a held audit page needs full evidence; no time before the deadline.",
+        "--state-dir", str(st),
+    )
+    assert code == 2 and tail_err["detail"]["code"] == "skip_time_excuse"
+    assert tail_err["detail"]["in_tail_window"] is True
+    assert f"maint park {held_id} --class timeout" in tail_err["detail"]["next"]
+    assert "maint end --run R-SKIPGUARD" in tail_err["detail"]["then"]
+    assert item(loop, held_id)["status"] == "in_progress"
+    assert wiki_json(capsys, "maint", "park", held_id, "--class", "timeout",
+                     "--detail", "tail wrap-up", "--state-dir", str(st))[0] == 0
+
+    # Claim stale item (in tail window, only 1 tail park so far so next succeeds) and test stale time/budget excuses.
+    code, c_stale = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    assert code == 0 and c_stale["item"] == stale_id
+    for stale_excuse in (
+        "stale_after passed; no newer evidence on hand within run budget",
+        "Checked WAIO-3265 digest: not re-cited this run due to deadline",
+        "Declared stale_after reached; no newer frozen evidence gathered this run (deadline near).",
+    ):
+        code, serr = wiki_json(capsys, "maint", "skip", stale_id, "--reason", "insufficient_evidence",
+                               "--note", stale_excuse, "--state-dir", str(st))
+        assert code == 2 and serr["detail"]["code"] == "skip_time_excuse", (stale_excuse, serr)
+    assert wiki_json(capsys, "maint", "skip", stale_id, "--reason", "insufficient_evidence",
+                     "--note", "Checked WAIO-3265 paid-but-locked digest (10-20..11-16) and WAIO-9003/1255: "
+                               "later past_due remediation pages do not contradict this dated digest.",
+                     "--state-dir", str(st))[0] == 0
+
+    # 4. Negative controls (0 false positives across real production patterns, back in mid-run window).
+    clock["now"] = start + timedelta(minutes=60)
+    legit_cases = [
+        ("no_durable_knowledge", "WAIO-2818 ops-scan: records.js 3s deadline timeout; transient infra event."),
+        ("no_durable_knowledge", "WAIO-3049 daily model watch: tts-1 2026-12-15 deadline already in inventory."),
+        ("out_of_scope", "ai-wiki CLI 0.3.34 audit deadline 120->150 min; wiki tooling outside product scope."),
+        ("duplicate_of:experiments/ai-study-deferred-login-ab.md",
+         "per-op deadline and 18.5 KB chunk budget already stated on target page."),
+        ("insufficient_evidence",
+         "Auditor names no wrong claim: it confirmed S8 and only ran out of time checking 29 sources; no defect."),
+        ("insufficient_evidence",
+         "auditor found no specific error, only that 19 sources could not all be checked in time; "
+         "originals unavailable."),
+        ("no_durable_knowledge",
+         "Inbox triage of a one-line release-progress reply ('还没来得及'); no new request, ruling or durable fact."),
+        ("no_durable_knowledge",
+         "No final decision or completed state yet; next run picks up the outcome."),
+        ("insufficient_evidence",
+         "No frozen query output reachable in this run. Left unchanged for a later run with primary sources."),
+        ("insufficient_evidence",
+         "Needs a fresh read of current waio-next master; Left for a run that can freeze the current docs."),
+        ("insufficient_evidence",
+         "original readout issue not identified in sources; claim left for a later run."),
+        ("insufficient_evidence", None),
+    ]
+    assert len(legit_cases) == len(neg_ids)
+    remaining_neg = set(neg_ids)
+    for reason, note in legit_cases:
+        code, claimed = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+        assert code == 0 and claimed["item"] in remaining_neg, claimed
+        cid = claimed["item"]
+        remaining_neg.remove(cid)
+        args = ["maint", "skip", cid, "--reason", reason, "--state-dir", str(st)]
+        if note is not None:
+            args += ["--note", note]
+        code, res = wiki_json(capsys, *args)
+        assert code == 0, (reason, note, res)
+    assert not remaining_neg
+
+    clock["now"] = start + timedelta(minutes=145)
+    assert wiki_json(capsys, "maint", "end", "--run", "R-SKIPGUARD", "--state-dir", str(st))[0] == 0
