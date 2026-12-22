@@ -153,7 +153,8 @@ class Gate:
         self.monkeypatch.setattr(cli, "CONFIG", config)
         calls: list[tuple] = []
 
-        def http(method, route, *, bundle=None, params=None, data=None, headers=None, timeout=60):
+        def http(method, route, *, bundle=None, params=None, data=None, headers=None, timeout=60,
+                 retry_s=None, retry_statuses=()):
             _endpoint, bearer = cli._conn()
             query = {key: value for key, value in {**(params or {}), "bundle": bundle}.items() if value is not None}
             sent = {"Authorization": f"Bearer {bearer}", **(headers or {})}
