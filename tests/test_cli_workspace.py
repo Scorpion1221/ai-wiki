@@ -904,6 +904,13 @@ def test_validate_and_concept_new_surface_title_evidence_boundary_warning(
         "指标看板口径变更（WAIO-2001，2026-12-22 上线）",
         "连接池超时修复（2026-12-22 已上生产）",
         "移动端新用户次日转化：日均 42 笔（WAIO-2002，2026-12-22）",
+        "未登录弹窗：已上线",
+        "未付费用户已推全",
+        "未合并但已上生产",
+        "待办列表已上线",
+        "数据看板已上线：用户评论功能",
+        "数据任务已上线",
+        "数据工单已部署",
     )):
         code, out = wiki(
             capsys, "concept", "new", f"features/warn-title-{idx}.md", "--dir", ws, "--type", "Feature",
@@ -916,6 +923,7 @@ def test_validate_and_concept_new_surface_title_evidence_boundary_warning(
     for idx, title in enumerate((
         "据 WAIO-2001 agent 自报：指标看板口径变更（2026-12-22 上线）",
         "据 WAIO-2001 评论：支付开关已上线",
+        "根据 WAIO-2001 评论：支付开关已上线",
         "据 WAIO-2001 实测：线上可见",
         "据 WAIO-2001 工单：已部署",
         "页面文案与多语言译文上线前审核关卡（review-gate）",
@@ -1176,11 +1184,14 @@ def test_validate_surfaces_stale_description_check_with_year_rollover_and_origin
     #    numeric unit ranges (12-24 小时, 10-20%), lowercase 'pass', and negated status phrases stay silent!
     batch_eid = "batch-2026-12-23-ab12-01"
     monkeypatch.setattr(ws_cli, "_today_utc", lambda: date(2026, 12, 23))
+    assert ws_cli._extract_dates("2026-12-05T08:00:12-08:00", today=date(2026, 12, 23)) == [date(2026, 12, 5)]
+    assert ws_cli._extract_dates("09:12-10:30", today=date(2026, 12, 23)) == []
     footnote_only = base_text.replace(
         "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
     ) + (
-        f"\n补充 2026-12-19 同日背景说明（版本 v1.12-23，延迟 12-24 小时生效，转化率 10-20%）。[^{batch_eid}]\n"
-        "截至 2026-12-19 仍暂未推全，尚未生产上线；"
+        f"\n据batch-2026-12-23-ab12-01，补充 2026-12-19T08:00:12-08:00 "
+        f"（09:12-22:30，版本 v1.12-23，延迟 12-24 小时生效，转化率 10-20%）。[^{batch_eid}]\n"
+        "截至 2026-12-19 仍暂未推全，尚未生产上线，并非已合并；"
         "pass --item rate check did not pass, NOT PASS, not yet deployed and not merged.\n\n"
         f"[^{batch_eid}]: WAIO-2006 2026-12-23 评论快照\n"
         "    续行 2026-12-24 快照补充说明。\n"
@@ -1220,17 +1231,25 @@ def test_validate_surfaces_stale_description_check_with_year_rollover_and_origin
     sd2b = [w for w in json.loads(cap2b.out)["warnings"] if w["code"] == "stale_description_check"]
     assert len(sd2b) == 1 and "advancing status" in sd2b[0]["message"], sd2b
 
-    # 2c. Uppercase PASS triggers advancing status (whereas lowercase 'pass' above stayed silent).
-    upper_pass = base_text.replace(
-        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
-    ) + f"\nQA staging smoke result: PASS.[^{batch_eid}]\n\n[^{batch_eid}]: orig\n"
-    (ws / rel).write_text(upper_pass, encoding="utf-8")
-    capsys.readouterr()
-    code2c = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
-    cap2c = capsys.readouterr()
-    assert code2c == 0, cap2c.out
-    sd2c = [w for w in json.loads(cap2c.out)["warnings"] if w["code"] == "stale_description_check"]
-    assert len(sd2c) == 1 and "advancing status" in sd2c[0]["message"], sd2c
+    # 2c. Uppercase PASS and CJK nouns/mixed clauses (无法/未登录/暂未推全但已合并/待确认：已合并) fire!
+    for adv_line in (
+        "QA staging smoke result: PASS.",
+        "支付无法加载问题已修复。",
+        "未登录弹窗已上线。",
+        "无报错已完成，无双扣已通过验证。",
+        "暂未推全但已合并。",
+        "待确认：已合并。",
+    ):
+        adv_case = base_text.replace(
+            "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+        ) + f"\n{adv_line}[^{batch_eid}]\n\n[^{batch_eid}]: orig\n"
+        (ws / rel).write_text(adv_case, encoding="utf-8")
+        capsys.readouterr()
+        code2c = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
+        cap2c = capsys.readouterr()
+        assert code2c == 0, (adv_line, cap2c.out)
+        sd2c = [w for w in json.loads(cap2c.out)["warnings"] if w["code"] == "stale_description_check"]
+        assert len(sd2c) == 1 and "advancing status" in sd2c[0]["message"], (adv_line, sd2c)
 
     # 3. Same newer-date edit under bundle-source (attention) ONLY without pending->advancing transition -> silent!
     (ws / rel).write_text(inline_src_body, encoding="utf-8")
@@ -1289,6 +1308,7 @@ def test_validate_surfaces_stale_description_check_with_year_rollover_and_origin
     for sample_line, expected_date in (
         ("Follow-up snapshot recorded at 2026-12-22T14:30:00Z.", "2026-12-22"),
         ("Follow-up readout added on 12-22.", "2026-12-22"),
+        ("12-22: 补充说明，日期:12-20。", "2026-12-22"),
         ("Window covers 12-20..12-21 with stable baseline.", "2026-12-21"),
     ):
         body = base_iso.replace(

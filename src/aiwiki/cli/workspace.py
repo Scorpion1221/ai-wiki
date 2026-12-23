@@ -990,7 +990,8 @@ _STRUCTURAL_CONCEPT_NAMES = frozenset({"SCHEMA.md", "purpose.md", "index.md", "l
 # Linear-time patterns for pre-propose title/description evidence-boundary self-checks (2026-12-23 backtest).
 _TITLE_DEPLOY_IGNORE_RE = re.compile(
     r"(?:上线(?:前|准备|读数|至|首\s*\d|计划|方案|清单|流程|门禁)"
-    r"|(?:等|待|拟|暂未|尚未|未)[^\n，。,；;（）()]{0,8}(?:上线|部署|发布|推全|上生产)"
+    r"|(?:暂未|尚未|仍未|还未|拟|待|等|未)(?!登录|付费|注册|绑定|实名|办)"
+    r"[^\n，。,；;：:、（）()已但且]{0,7}?(?:上线|部署|发布|推全|上生产)"
     r"|部署仓(?:库)?|部署清单|发布(?:门|仓|流水线|流程|脚本|门禁)|生产(?:部署)?清单"
     r"|\b(?:not(?:\s+yet)?|pending|awaiting|planned|before|pre)\s+(?:prod(?:uction)?\s+)?"
     r"(?:live(?:\s+in\s+prod)?|deployed(?:\s+to\s+prod)?|released|rolled\s+out|rollout|enabled)\b"
@@ -1009,7 +1010,8 @@ _TITLE_DEPLOY_ASSERT_RE = re.compile(
     re.I,
 )
 _TITLE_ATTRIBUTION_RE = re.compile(
-    r"据报|自报|据[^\n，。,；;（）()]{0,20}(?:报告|汇报|回报|记录|自报|评论|任务|工单|回执|预审|实测|读码|排查)"
+    r"据报|自报|(?<![数证凭单票])据[^\n，。,；;：:（）()]{0,20}?"
+    r"(?:报告|汇报|回报|记录|自报|评论|任务|工单|回执|预审|实测|读码|排查)"
     r"|报告|汇报|回报|记录|回执|转述|所报|预审|审查|自测|读码|只读实测|排查"
     r"|\b(?:reported|reportedly|self-report|agent\s+report|per\s+(?:WAIO|task|issue|ticket))\b",
     re.I,
@@ -1031,7 +1033,10 @@ _PENDING_DESC_RE = re.compile(
     re.I,
 )
 _ADVANCING_IGNORE_RE = re.compile(
-    r"(?:(?:暂未|尚未|仍未|还未|未|不|非|无|并非|待|等)[^\n，。,；;（）()]{0,6}"
+    r"(?:(?:暂未|尚未|仍未|还未|未曾|不再|不会|不要|没有|并非已?)"
+    r"[^\n，。,；;：:、（）()已但且]{0,4}?"
+    r"(?:拍板|锁定|定稿|合并|上线|部署|发布|推全|全量|停流|停用|关闭|取消|撤|取代|修复|完成|通过|生效|可见|回滚)"
+    r"|(?:未|不|非|无|待|等)(?:正式|全量|生产|灰度|自动|合并|复核|验证|发布|做|执行)?"
     r"(?:拍板|锁定|定稿|合并|上线|部署|发布|推全|全量|停流|停用|关闭|取消|撤|取代|修复|完成|通过|生效|可见|回滚)"
     r"|\b(?:not(?:\s+yet)?|never|no\s+longer|did\s+not|didn't|has\s+not|hasn't|have\s+not|haven't|failed\s+to)"
     r"\s+(?:been\s+)?(?:merged|deployed|released|rolled\s+out|stopped|retired|superseded|passed|pass)\b"
@@ -1047,10 +1052,10 @@ _ADVANCING_BODY_RE = re.compile(
 )
 _FOOTNOTE_DEF_RE = re.compile(r"^\s*\[\^[^\]\n]+\]:")
 _FOOTNOTE_REF_RE = re.compile(r"\[\^[^\]\n]+\]")
-_SOURCE_PATH_RE = re.compile(r"(?:/?sources/[A-Za-z0-9._/@-]+|\bbatch-\d{4}-\d{2}-\d{2}[A-Za-z0-9_-]*)")
+_SOURCE_PATH_RE = re.compile(r"(?:/?sources/[A-Za-z0-9._/@-]+|(?<![A-Za-z0-9_])batch-\d{4}-\d{2}-\d{2}[A-Za-z0-9_-]*)")
 _ISO_DATE_RE = re.compile(r"(?<![A-Za-z0-9_])(20\d{2})-(\d{2})-(\d{2})(?=$|[^A-Za-z0-9_]|T\d{2}:\d{2})")
 _SHORT_DATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?<!\d\.)(\d{2})-(\d{2})(?![A-Za-z0-9_-])(?!\.\d)"
+    r"(?<![A-Za-z0-9_-])(?<!\d[.:])(\d{2})-(\d{2})(?![A-Za-z0-9_-])(?![.:]\d)"
     r"(?!\s*(?:%|％|小时|分钟|个月|毫秒|(?:ms|hrs?|mins?|px|mb|gb|kb|s|h)\b))",
     re.I,
 )
