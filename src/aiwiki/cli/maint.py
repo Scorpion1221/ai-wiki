@@ -130,14 +130,15 @@ _QUOTED_SPAN_RE = re.compile(
     r"|‘[^’\n]{1,60}’"
     r"|「[^」\n]{1,60}」"
     r"|『[^』\n]{1,60}』"
-    r"|`[^`\n]{1,60}`"
 )
+_INLINE_CODE_RE = re.compile(r"`([^`\n]{1,60})`")
 _EXPLICIT_RUN_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+deadline(?:\s+guard)?|deadline\s+guard)"
 _BARE_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?(?!\s+(?:exceeded|timeout|\d{4}-\d{2}))"
 _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_no_time",
         re.compile(
+            r"(?:^|[.;,!?:—–(，。；：！？\n][ \t]*)ran\s+out\s+of\s+time\b|"
             r"\b(?:"
             r"(?:(?:don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t)|(?:do|does|did|will|would|could|may|might)\s+not)"
             r"\s+have\s+enough\s+time"
@@ -149,7 +150,7 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|(?:there\s+(?:is|was|were)\s+|have\s+|had\s+|with\s+)?no\s+time\s+"
             r"(?:left|remaining|before|to|for|in\s+this\s+run|this\s+run)"
             r"|running\s+(?:out\s+of|low\s+on)\s+time"
-            r"|(?:i|we|maintainer|this\s+run)\s+ran\s+out\s+of\s+time"
+            r"|(?:i|we|maintainer|this\s+(?:maintenance\s+)?run)\s+ran\s+out\s+of\s+time"
             rf"|(?<!ran )out\s+of\s+time\s+(?:in\s+this\s+run|before\s+{_BARE_DEADLINE}|to)"
             r"|(?:can['’]?t|cannot|won['’]?t|unable\s+to)\s+(?!be\b)[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s+in\s+time"
             r")\b",
@@ -160,8 +161,9 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "en_deadline_excuse",
         re.compile(
             r"\b(?:"
-            rf"(?:hit|hitting|reached|reaching|triggered|tripped|blocked\s+by|at|past|before)\s+{_EXPLICIT_RUN_DEADLINE}"
-            rf"|(?:near|nearing|approaching|(?:too\s+)?close\s+to|due\s+to|because\s+of|against)\s+{_BARE_DEADLINE}"
+            rf"(?:triggered|tripped|at|past|before)\s+{_EXPLICIT_RUN_DEADLINE}"
+            rf"|(?:hit|hitting|reached|reaching|blocked\s+by|near|nearing|approaching|"
+            rf"(?:too\s+)?close\s+to|due\s+to|because\s+of|against)\s+{_BARE_DEADLINE}"
             r"|(?:skipped|deferred|unfinished|unverified|not\s+(?:feasible|checked|verified|researched|re-?cited)|"
             rf"cannot|can['’]?t|won['’]?t|unable\s+to)[^.;,\n]{{0,40}}\bbefore\s+{_BARE_DEADLINE}"
             r"|deadline\s+(?:is\s+)?(?:near|approaching|imminent|reached|hit|pressure)"
@@ -597,14 +599,18 @@ def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
 
 
 def _prepare_skip_note(note: str) -> str:
-    """Normalize whitespace and strip short quoted user snippets when unquoted context remains."""
+    """Normalize whitespace, unwrap inline code, and strip short quoted snippets when context remains."""
     collapsed = re.sub(r"[ \t\r\f\v]+", " ", note)
     collapsed = re.sub(r"\n+", "\n", collapsed)
-    unquoted = _QUOTED_SPAN_RE.sub(" ", collapsed)
+    unwrapped = _INLINE_CODE_RE.sub(r"\1", collapsed)
+    unquoted = _QUOTED_SPAN_RE.sub(" ", unwrapped)
     unquoted_norm = re.sub(r"[ \t]+", " ", unquoted).strip()
-    if len(re.sub(r"[\s.,;:!?()（）—–\-]", "", unquoted_norm)) >= 8:
+    stripped = re.sub(r"[\s.,;:!?()（）—–\-，。；：！？、]", "", unquoted_norm)
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", stripped))
+    alpha_words = re.findall(r"[A-Za-z]{2,}", unquoted_norm)
+    if cjk_count >= 4 or (len(alpha_words) >= 2 and len(stripped) >= 8):
         return unquoted_norm
-    return collapsed.strip()
+    return unwrapped.strip()
 
 
 def _skip_time_excuse_matches(note: object) -> list[str]:
