@@ -36,7 +36,9 @@ def _version(value: object) -> tuple[int, ...]:
 
 def _get(route: str, bundle: str | None = None) -> tuple[int | None, dict]:
     try:
-        status, _headers, body = cli._http("GET", route, bundle=bundle)
+        status, _headers, body = cli._http(
+            "GET", route, bundle=bundle, retry_statuses=cli._RETRY_STATUSES
+        )
     except OSError as exc:
         return None, {"detail": f"network: {exc}"}
     try:
