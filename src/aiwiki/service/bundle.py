@@ -5,6 +5,7 @@ is sandboxed to the bundle root (safe-path gate).
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import math
@@ -1135,7 +1136,12 @@ _IDENTITY_PHRASE_FIELDS = frozenset(("path", "title", "aliases"))
 _POSTINGS_MEMO = 4096  # queried terms kept per snapshot, about 13 bytes per matching concept each
 _SUBPHRASE_MEMO = 1024  # compound subphrase best-weight maps kept per snapshot
 _CAMEL_POSTINGS_MEMO = 2048  # per-token camel_fields postings kept per snapshot for subphrase prefiltering
+_CJK_RAW_MEMO = 512  # raw (docs, masks, counts) for hot CJK terms carried across pulls (~2 MiB)
 _MEMO_TERM_CHARS = 64  # a longer term, which no word is, is scored per request: the memo's keys stay small
+_INV_MAX_DOCS = 65536  # 16-bit doc_id packing ceiling for _InvertedIndex (falls back cleanly to linear scan)
+_INV_COMPACT_DOCS = 256  # rebuild base _InvertedIndex once cumulative overlay or dead base docs exceed this
+_MEMO_PATCH_MAX_DOCS = 64  # skip incremental _sub_memo/_raw_cjk_memo delta-patching on huge bulk pulls
+_ASCII_CHARS = frozenset(chr(i) for i in range(128))
 
 
 def _phrase_needle(text: str) -> str:
@@ -1323,10 +1329,346 @@ _DEFAULT_SEARCH_FIELDS = _search_fields
 _DEFAULT_CAMEL_FIELDS = _camel_fields
 
 
+@dataclass(frozen=True)
+class _InvertedIndex:
+    """Immutable pure-data inverted index over ``n_docs`` concept field tuples (zero refs to
+    ``_Snapshot`` or ``_SearchIndex`` so sharing across pulls never pins old snapshots).
+
+    - ``latin``: ``tok -> entry`` for every ASCII alphanumeric token of length >= 2.
+      Each posting packs ``(doc << 16) | (mask << 10) | cnt_slot`` into a uint32: single-field
+      hits with ``1 <= count <= 1023`` store ``count`` directly in ``cnt_slot``; multi-field or
+      ``count > 1023`` hits set ``cnt_slot = 0`` and append per-field counts (ascending field
+      order) to a per-term ``extra_tfs`` array (``'H'``, upgraded to ``'I'`` if any count > 65535).
+      Terms with no multi-field/overflow postings store bare ``int`` (DF=1) or ``array('I')``;
+      others store ``(int | array('I'), array)``.
+    - ``cjk_bm``: ``non_ascii_char -> int`` bitmask (bit ``doc`` set iff char appears in ``fields[doc]``).
+    - ``camel``: ``tok -> int | array('I')`` packing ``(doc << 6) | mask`` for CamelCase tokens.
+    """
+
+    n_docs: int
+    latin: dict[str, int | array | tuple[int | array, array]]
+    cjk_bm: dict[str, int]
+    camel: dict[str, int | array]
+
+
+def _append_latin_posting(
+    latin: dict[str, int | array | tuple[int | array, array]],
+    latin_extra: dict[str, array],
+    tok: str,
+    val: int,
+    extra: tuple[int, ...] | list[int] | None = None,
+) -> None:
+    prev = latin.get(tok)
+    if prev is None:
+        latin[tok] = val
+    elif isinstance(prev, int):
+        latin[tok] = array("I", (prev, val))
+    else:
+        prev.append(val)  # type: ignore[union-attr]
+    if extra is not None:
+        ex = latin_extra.get(tok)
+        if ex is None:
+            latin_extra[tok] = array("I" if any(x > 65535 for x in extra) else "H", extra)
+        else:
+            if ex.typecode == "H" and any(x > 65535 for x in extra):
+                ex = array("I", ex)
+                latin_extra[tok] = ex
+            ex.extend(extra)
+
+
+def _merge_sorted_by_doc(left: list, right: list) -> list:
+    """Two-pointer merge of disjoint lists sorted ascending by element[0] (or element if int)."""
+    if not right:
+        return left
+    if not left:
+        return right
+    out: list = []
+    li = ri = 0
+    llen, rlen = len(left), len(right)
+    if isinstance(left[0], int):
+        while li < llen and ri < rlen:
+            if left[li] < right[ri]:
+                out.append(left[li])
+                li += 1
+            else:
+                out.append(right[ri])
+                ri += 1
+    else:
+        while li < llen and ri < rlen:
+            if left[li][0] < right[ri][0]:
+                out.append(left[li])
+                li += 1
+            else:
+                out.append(right[ri])
+                ri += 1
+    if li < llen:
+        out.extend(left[li:])
+    elif ri < rlen:
+        out.extend(right[ri:])
+    return out
+
+
+def _build_inverted_index(
+    fields_all: list[tuple[str, ...]],
+    camel_all: list[tuple[str, ...]],
+    *,
+    cjk_bm: dict[str, int] | None = None,
+) -> _InvertedIndex:
+    """Build an immutable ``_InvertedIndex`` for ``fields_all`` and ``camel_all``."""
+    n_docs = len(fields_all)
+    if not n_docs:
+        return _InvertedIndex(0, {}, {}, {})
+
+    latin: dict[str, int | array | tuple[int | array, array]] = {}
+    latin_extra: dict[str, array] = {}
+
+    for doc, frow in enumerate(fields_all):
+        doc_tf: dict[str, tuple[int, int] | list[int]] = {}
+        for fi in range(5):
+            text = frow[fi]
+            if not text:
+                continue
+            bit = 1 << fi
+            fc = Counter(text.split())
+            for tok, c in fc.items():
+                if len(tok) < 2 or not tok.isascii():
+                    continue
+                prev = doc_tf.get(tok)
+                if prev is None:
+                    doc_tf[tok] = (bit, c)
+                elif isinstance(prev, tuple):
+                    doc_tf[tok] = [prev[0] | bit, prev[1], c]
+                else:
+                    prev[0] |= bit
+                    prev.append(c)
+        base = doc << 16
+        body = frow[5]
+        if body:
+            fc = Counter(body.split())
+            body_base = base | (32 << 10)
+            for tok, c in fc.items():
+                if len(tok) < 2 or not tok.isascii():
+                    continue
+                prev_dt = doc_tf.get(tok)
+                if prev_dt is None:
+                    if c <= 1023:
+                        _append_latin_posting(latin, latin_extra, tok, body_base | c)
+                    else:
+                        _append_latin_posting(latin, latin_extra, tok, body_base, (c,))
+                elif isinstance(prev_dt, tuple):
+                    doc_tf[tok] = [prev_dt[0] | 32, prev_dt[1], c]
+                else:
+                    prev_dt[0] |= 32
+                    prev_dt.append(c)
+        for tok, entry in doc_tf.items():
+            if isinstance(entry, tuple):
+                bit, c = entry
+                if c <= 1023:
+                    _append_latin_posting(latin, latin_extra, tok, base | (bit << 10) | c)
+                else:
+                    _append_latin_posting(latin, latin_extra, tok, base | (bit << 10), (c,))
+            else:
+                _append_latin_posting(latin, latin_extra, tok, base | (entry[0] << 10), entry[1:])
+    for tok, ex in latin_extra.items():
+        latin[tok] = (latin[tok], ex)
+
+    if cjk_bm is None:
+        n_bytes = (n_docs + 7) >> 3
+        bms: dict[str, bytearray] = {}
+        bms_get = bms.get
+        for doc, frow in enumerate(fields_all):
+            s = set(frow[0])
+            s.update(frow[1], frow[2], frow[3], frow[4], frow[5])
+            non_ascii = s - _ASCII_CHARS
+            if non_ascii:
+                byte_idx = doc >> 3
+                bit_val = 1 << (doc & 7)
+                for ch in non_ascii:
+                    ba = bms_get(ch)
+                    if ba is None:
+                        ba = bytearray(n_bytes)
+                        bms[ch] = ba
+                    ba[byte_idx] |= bit_val
+        cjk_bm = {ch: int.from_bytes(ba, "little") for ch, ba in bms.items()}
+
+    camel: dict[str, int | array] = {}
+    camel_get = camel.get
+    for doc, cf in enumerate(camel_all):
+        doc_masks: dict[str, int] = {}
+        for fi, ct in enumerate(cf):
+            if not ct:
+                continue
+            bit = 1 << fi
+            for tok in ct.split():
+                if tok != "\x00":
+                    doc_masks[tok] = doc_masks.get(tok, 0) | bit
+        base_c = doc << 6
+        for tok, mask in doc_masks.items():
+            val_c = base_c | mask
+            prev_c = camel_get(tok)
+            if prev_c is None:
+                camel[tok] = val_c
+            elif isinstance(prev_c, int):
+                camel[tok] = array("I", (prev_c, val_c))
+            else:
+                prev_c.append(val_c)
+
+    return _InvertedIndex(n_docs=n_docs, latin=latin, cjk_bm=cjk_bm, camel=camel)
+
+
+def _patch_sub_memo(
+    prev_subs: list[tuple[str, tuple[array, array]]],
+    prev_to_new: array,
+    removed_old_set: set[int],
+    changed_new_docs: list[int],
+    no_shift: bool,
+    fields_all: list[tuple[str, ...]],
+    camel_all: list[tuple[str, ...]],
+) -> OrderedDict[str, tuple[array, array]]:
+    """Delta-patch carried-over ``_sub_memo`` entries across a small incremental pull."""
+    weights = tuple(_SEARCH_WEIGHTS.values())
+    w0 = weights[0]
+    out: OrderedDict[str, tuple[array, array]] = OrderedDict()
+    if len(prev_subs) > _SUBPHRASE_MEMO:
+        prev_subs = prev_subs[-_SUBPHRASE_MEMO:]
+    for sub, entry in prev_subs:
+        needle = _phrase_needle(sub)
+        if not needle:
+            continue
+        odocs, oweights = entry
+        can_camel = _sub_can_match_camel(sub)
+        new_best: list[tuple[int, float]] = []
+        for d in changed_new_docs:
+            frow = fields_all[d]
+            bw = 0.0
+            for i in range(6):
+                if needle in frow[i]:
+                    bw = weights[i]
+                    break
+            if can_camel and bw < w0:
+                cf = camel_all[d]
+                for i in range(6):
+                    w = weights[i]
+                    if w <= bw:
+                        break
+                    if cf[i] and needle in cf[i]:
+                        bw = w
+                        break
+            if bw > 0.0:
+                new_best.append((d, bw))
+        if no_shift and not new_best and (not removed_old_set or not any(od in removed_old_set for od in odocs)):
+            out[sub] = entry
+            continue
+        ndocs = array("I")
+        nweights = array("d")
+        for od, ow in zip(odocs, oweights, strict=True):
+            nd = prev_to_new[od]
+            if nd >= 0:
+                ndocs.append(nd)
+                nweights.append(ow)
+        for cd, cw in new_best:
+            ndocs.append(cd)
+            nweights.append(cw)
+        out[sub] = (ndocs, nweights)
+    return out
+
+
+def _patch_raw_cjk_memo(
+    prev_cjk: list[tuple[str, tuple[array, bytes, array]]],
+    prev_to_new: array,
+    removed_old_sorted: list[int],
+    changed_new_docs: list[int],
+    no_shift: bool,
+    fields_all: list[tuple[str, ...]],
+) -> OrderedDict[str, tuple[array, bytes, array]]:
+    """Delta-patch carried-over ``_raw_cjk_memo`` entries across a small incremental pull."""
+    changed_non_ascii: set[str] = set()
+    for d in changed_new_docs:
+        for text in fields_all[d]:
+            if text and not text.isascii():
+                changed_non_ascii.update(text)
+    out: OrderedDict[str, tuple[array, bytes, array]] = OrderedDict()
+    if len(prev_cjk) > _CJK_RAW_MEMO:
+        prev_cjk = prev_cjk[-_CJK_RAW_MEMO:]
+    for term, entry in prev_cjk:
+        odocs, omasks, otfs = entry
+        can_match_new = bool(changed_new_docs) and all((ch <= "\x7f" or ch in changed_non_ascii) for ch in term)
+        new_matches: list[tuple[int, int, list[int]]] = []
+        has_big_c = False
+        if can_match_new:
+            for d in changed_new_docs:
+                frow = fields_all[d]
+                mask = 0
+                row_c: list[int] = []
+                for i, text in enumerate(frow):
+                    if term in text:
+                        c = text.count(term)
+                        if c:
+                            mask |= 1 << i
+                            row_c.append(c)
+                            if c > 65535:
+                                has_big_c = True
+                if mask:
+                    new_matches.append((d, mask, row_c))
+        if no_shift and not new_matches:
+            hit_dead = False
+            n_od = len(odocs)
+            for rd in removed_old_sorted:
+                pos = bisect.bisect_left(odocs, rd)
+                if pos < n_od and odocs[pos] == rd:
+                    hit_dead = True
+                    break
+            if not hit_dead:
+                out[term] = entry
+                continue
+        ndocs = array("I")
+        nmasks = bytearray()
+        need_u32 = otfs.typecode == "I" or has_big_c
+        otfs_src = array("I", otfs) if (need_u32 and otfs.typecode != "I") else otfs
+        ntfs = array("I" if need_u32 else "H")
+        ci = 0
+        clen = len(new_matches)
+        ti = 0
+        run_start = 0
+        for od, om in zip(odocs, omasks, strict=True):
+            bc = om.bit_count()
+            nd = prev_to_new[od]
+            if nd >= 0:
+                if ci < clen and new_matches[ci][0] < nd:
+                    if ti > run_start:
+                        ntfs.extend(otfs_src[run_start:ti])
+                    while ci < clen and new_matches[ci][0] < nd:
+                        cd, cm, rc = new_matches[ci]
+                        ndocs.append(cd)
+                        nmasks.append(cm)
+                        ntfs.extend(rc)
+                        ci += 1
+                    run_start = ti
+                ndocs.append(nd)
+                nmasks.append(om)
+                ti += bc
+            else:
+                if ti > run_start:
+                    ntfs.extend(otfs_src[run_start:ti])
+                ti += bc
+                run_start = ti
+        if ti > run_start:
+            ntfs.extend(otfs_src[run_start:ti])
+        while ci < clen:
+            cd, cm, rc = new_matches[ci]
+            ndocs.append(cd)
+            nmasks.append(cm)
+            ntfs.extend(rc)
+            ci += 1
+        out[term] = (ndocs, bytes(nmasks), ntfs)
+    return out
+
+
 class _SearchIndex:
     """What search needs from one snapshot: each concept's normalized fields and their lengths,
     the per-field average lengths, per-character document frequencies, incremental per-day
-    metadata/multipliers, and a bounded memo of each queried term's postings."""
+    metadata/multipliers, compact inverted indexes shared via Base+Overlay across pulls, and
+    bounded memos of queried postings and subphrases."""
 
     def __init__(self, snapshot: _Snapshot) -> None:
         self.records = snapshot.records
@@ -1335,6 +1677,11 @@ class _SearchIndex:
         # A record the scan carried over (the very tuple) has the same fields: only a pull's changed concepts
         # are normalized again, and the two indexes share the rest while reads still use the previous one.
         known = {id(record): i for i, record in enumerate(previous.records)} if previous is not None else {}
+        prev_by_rel = {rec[1]: i for i, rec in enumerate(previous.records)} if previous is not None else {}
+        text_prev_to_new: array | None = (
+            array("i", [-1]) * len(previous.records) if previous is not None else None
+        )
+        text_changed_new: list[int] = []
         today = date.today()
         prev_day = (
             previous._day_cache
@@ -1368,6 +1715,10 @@ class _SearchIndex:
                 self.fields.append(previous.fields[i])
                 self.camel_fields.append(previous.camel_fields[i])
                 self.lengths.append(previous.lengths[i])
+                if text_prev_to_new is not None and text_prev_to_new[i] == -1:
+                    text_prev_to_new[i] = pos
+                elif text_prev_to_new is not None:
+                    text_changed_new.append(pos)
                 if prev_day is not None:
                     metas.append(prev_day[1][i])
                     ranks.append(prev_day[2][i])
@@ -1391,6 +1742,25 @@ class _SearchIndex:
                         fields = _search_fields(record[1], record[2], record[3])
                         camel = _camel_fields(record[1], record[2], record[3])
                         lengths = tuple(map(_field_length, fields))
+                # Frontmatter-only edits (e.g. review: adding verified:) re-parse the file but leave
+                # searchable fields identical; reuse previous tuples and treat text as unchanged.
+                matched_old_text = False
+                if previous is not None and text_prev_to_new is not None:
+                    old_i = prev_by_rel.get(record[1])
+                    if (
+                        old_i is not None
+                        and text_prev_to_new[old_i] == -1
+                        and fields == previous.fields[old_i]
+                        and camel == previous.camel_fields[old_i]
+                        and lengths == previous.lengths[old_i]
+                    ):
+                        fields = previous.fields[old_i]
+                        camel = previous.camel_fields[old_i]
+                        lengths = previous.lengths[old_i]
+                        text_prev_to_new[old_i] = pos
+                        matched_old_text = True
+                if previous is not None and not matched_old_text:
+                    text_changed_new.append(pos)
                 self.fields.append(fields)
                 self.camel_fields.append(camel)
                 self.lengths.append(lengths)
@@ -1401,17 +1771,145 @@ class _SearchIndex:
         self.averages = tuple(
             sum(lengths[i] for lengths in self.lengths) / len(self.lengths) for i in range(len(_SEARCH_WEIGHTS))
         ) if self.lengths else ()
-        chars: Counter = Counter()
-        upd = chars.update
-        for f in self.fields:
-            s = set(f[0])
-            s.update(f[1], f[2], f[3], f[4], f[5])
-            upd(s)
-        self.characters = chars
-        self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
+
+        use_inv = bool(self.fields) and use_fast_entry and len(self.fields) < _INV_MAX_DOCS
+        self._inv_base: _InvertedIndex | None = None
+        self._inv_base_to_doc: array | None = None
+        self._inv_surviving_mask: int = 0
+        self._inv_overlay_docs: tuple[int, ...] = ()
+        self._inv_overlay: _InvertedIndex | None = None
         self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
         self._sub_memo: OrderedDict[str, tuple[array, array]] = OrderedDict()
         self._camel_memo: OrderedDict[str, tuple[array, bytes]] = OrderedDict()
+        self._raw_cjk_memo: OrderedDict[str, tuple[array, bytes, array]] = OrderedDict()
+
+        monotonic = False
+        text_removed_old: list[int] = []
+        text_identical = False
+        if previous is not None and text_prev_to_new is not None:
+            monotonic = True
+            last_nd = -1
+            for oi, nd in enumerate(text_prev_to_new):
+                if nd < 0:
+                    text_removed_old.append(oi)
+                else:
+                    if nd <= last_nd:
+                        monotonic = False
+                    last_nd = nd
+            text_identical = (
+                monotonic
+                and not text_changed_new
+                and not text_removed_old
+                and len(self.fields) == len(previous.fields)
+            )
+
+        if previous is not None and text_identical and use_fast_entry:
+            self.characters = Counter(previous.characters)
+            if use_inv and previous._inv_base is not None:
+                self._inv_base = previous._inv_base
+                self._inv_base_to_doc = previous._inv_base_to_doc
+                self._inv_surviving_mask = previous._inv_surviving_mask
+                self._inv_overlay_docs = previous._inv_overlay_docs
+                self._inv_overlay = previous._inv_overlay
+            elif use_inv:
+                self._inv_base = _build_inverted_index(self.fields, self.camel_fields)
+            with previous.lock:
+                self.memo = OrderedDict(previous.memo)
+                self._sub_memo = OrderedDict(previous._sub_memo)
+                self._camel_memo = OrderedDict(previous._camel_memo)
+                self._raw_cjk_memo = OrderedDict(previous._raw_cjk_memo)
+        elif previous is not None and monotonic and text_prev_to_new is not None and use_fast_entry:
+            # Incremental character DF update when a small fraction of docs changed.
+            if self.fields and (len(text_removed_old) + len(text_changed_new)) * 4 < len(self.fields):
+                chars = Counter(previous.characters)
+                for oi in text_removed_old:
+                    f = previous.fields[oi]
+                    s = set(f[0])
+                    s.update(f[1], f[2], f[3], f[4], f[5])
+                    for ch in s:
+                        new_c = chars[ch] - 1
+                        if new_c > 0:
+                            chars[ch] = new_c
+                        else:
+                            chars.pop(ch, None)
+                upd = chars.update
+                for ni in text_changed_new:
+                    f = self.fields[ni]
+                    s = set(f[0])
+                    s.update(f[1], f[2], f[3], f[4], f[5])
+                    upd(s)
+                self.characters = chars
+                built_cjk_bm: dict[str, int] | None = None
+            else:
+                self.characters, built_cjk_bm = self._build_chars_and_cjk_bm(build_bm=use_inv)
+
+            if use_inv and previous._inv_base is not None:
+                base_inv = previous._inv_base
+                n_base = base_inv.n_docs
+                prev_b2d = previous._inv_base_to_doc
+                new_b2d = array("i", [-1]) * n_base
+                dead_base = 0
+                surviving_ba = bytearray((n_base + 7) >> 3)
+                for bd in range(n_base):
+                    pd = bd if prev_b2d is None else prev_b2d[bd]
+                    nd = text_prev_to_new[pd] if pd >= 0 else -1
+                    if nd >= 0:
+                        new_b2d[bd] = nd
+                        surviving_ba[bd >> 3] |= 1 << (bd & 7)
+                    else:
+                        dead_base += 1
+                surviving_ov = [text_prev_to_new[pd] for pd in previous._inv_overlay_docs if text_prev_to_new[pd] >= 0]
+                ov_docs = tuple(sorted((*surviving_ov, *text_changed_new)))
+                if len(ov_docs) <= _INV_COMPACT_DOCS and dead_base <= _INV_COMPACT_DOCS:
+                    self._inv_base = base_inv
+                    self._inv_base_to_doc = new_b2d
+                    self._inv_surviving_mask = int.from_bytes(surviving_ba, "little")
+                    self._inv_overlay_docs = ov_docs
+                    self._inv_overlay = (
+                        _build_inverted_index(
+                            [self.fields[d] for d in ov_docs],
+                            [self.camel_fields[d] for d in ov_docs],
+                        )
+                        if ov_docs
+                        else None
+                    )
+                else:
+                    self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+            elif use_inv:
+                self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+
+            if len(text_removed_old) <= _MEMO_PATCH_MAX_DOCS and len(text_changed_new) <= _MEMO_PATCH_MAX_DOCS:
+                with previous.lock:
+                    prev_subs = list(previous._sub_memo.items())
+                    prev_cjk_raw = list(previous._raw_cjk_memo.items())
+                no_shift = len(self.fields) == len(previous.fields) and all(
+                    nd == oi for oi, nd in enumerate(text_prev_to_new) if nd >= 0
+                )
+                if prev_subs:
+                    self._sub_memo = _patch_sub_memo(
+                        prev_subs,
+                        text_prev_to_new,
+                        set(text_removed_old),
+                        text_changed_new,
+                        no_shift,
+                        self.fields,
+                        self.camel_fields,
+                    )
+                if prev_cjk_raw:
+                    self._raw_cjk_memo = _patch_raw_cjk_memo(
+                        prev_cjk_raw,
+                        text_prev_to_new,
+                        text_removed_old,
+                        text_changed_new,
+                        no_shift,
+                        self.fields,
+                    )
+        else:
+            self.characters, built_cjk_bm = self._build_chars_and_cjk_bm(build_bm=use_inv)
+            if use_inv:
+                self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+
+        self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
         self.lock = threading.Lock()
         self._needs_persist: bool = (
             bool(self.records)
@@ -1424,6 +1922,34 @@ class _SearchIndex:
         )
         self._keys: list[bytes] | None = entry_keys if self._needs_persist else None
         self._persisted: bool = False
+
+    def _build_chars_and_cjk_bm(self, *, build_bm: bool) -> tuple[Counter, dict[str, int] | None]:
+        chars: Counter = Counter()
+        upd = chars.update
+        if not build_bm or not self.fields:
+            for f in self.fields:
+                s = set(f[0])
+                s.update(f[1], f[2], f[3], f[4], f[5])
+                upd(s)
+            return chars, None
+        n_bytes = (len(self.fields) + 7) >> 3
+        bms: dict[str, bytearray] = {}
+        bms_get = bms.get
+        for doc, f in enumerate(self.fields):
+            s = set(f[0])
+            s.update(f[1], f[2], f[3], f[4], f[5])
+            upd(s)
+            non_ascii = s - _ASCII_CHARS
+            if non_ascii:
+                byte_idx = doc >> 3
+                bit_val = 1 << (doc & 7)
+                for ch in non_ascii:
+                    ba = bms_get(ch)
+                    if ba is None:
+                        ba = bytearray(n_bytes)
+                        bms[ch] = ba
+                    ba[byte_idx] |= bit_val
+        return chars, {ch: int.from_bytes(ba, "little") for ch, ba in bms.items()}
 
     def metadata_view(self, today: date | None = None) -> tuple[list[dict], list[int], list[float]]:
         """Precomputed (meta, knowledge_rank, quality_multiplier) per concept for ``today``."""
@@ -1467,6 +1993,33 @@ class _SearchIndex:
             matched.append(mask)
         return docs, contributions, bytes(matched), idf
 
+    def _score_raw_cjk(self, term: str, raw: tuple[array, bytes, array]) -> tuple[array, array, bytes, float]:
+        docs, masks, tfs = raw
+        df = len(docs)
+        idf = math.log(1 + (len(self.fields) - df + 0.5) / (df + 0.5))
+        term_weight = 1.0
+        if _CJK_BIGRAM_RE.fullmatch(term):
+            term_weight = math.sqrt(df / max(1, min(self.characters[char] for char in term)))
+        weights = tuple(_SEARCH_WEIGHTS.values())
+        avgs = self.averages
+        lengths = self.lengths
+        contributions = array("d")
+        ti = 0
+        for doc, mask in zip(docs, masks, strict=True):
+            dl = lengths[doc]
+            weighted_tf = 0.0
+            m = mask
+            while m:
+                lsb = m & -m
+                fi = lsb.bit_length() - 1
+                m ^= lsb
+                c = tfs[ti]
+                ti += 1
+                length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                weighted_tf += weights[fi] * c / max(length_norm, 0.1)
+            contributions.append(term_weight * idf * (weighted_tf * 2.2) / (weighted_tf + 1.2))
+        return docs, contributions, masks, idf
+
     def _memo_store(self, key: str, entry: tuple[array, array, bytes, float]) -> tuple[array, array, bytes, float]:
         if len(key) > _MEMO_TERM_CHARS:
             return entry
@@ -1476,6 +2029,232 @@ class _SearchIndex:
                 self.memo.popitem(last=False)
         return entry
 
+    def _raw_cjk_store(self, term: str, raw: tuple[array, bytes, array]) -> None:
+        if len(term) > _MEMO_TERM_CHARS:
+            return
+        with self.lock:
+            self._raw_cjk_memo[term] = raw
+            while len(self._raw_cjk_memo) > _CJK_RAW_MEMO:
+                self._raw_cjk_memo.popitem(last=False)
+
+    def _latin_postings_from_inv(self, term: str) -> tuple[array, array, bytes, float]:
+        assert self._inv_base is not None
+        n_fields = len(self.fields)
+        weights = tuple(_SEARCH_WEIGHTS.values())
+        avgs = self.averages
+        lengths = self.lengths
+        b2d = self._inv_base_to_doc
+        ov = self._inv_overlay
+        base_raw = self._inv_base.latin.get(term)
+        ov_raw = ov.latin.get(term) if ov is not None else None
+        if base_raw is None and ov_raw is None:
+            return array("I"), array("d"), b"", math.log(1 + (n_fields + 0.5) / 0.5)
+
+        # Zero-remap fast path (cold start or freshly compacted base with no overlay).
+        if b2d is None and ov_raw is None:
+            if isinstance(base_raw, tuple):
+                vals, extra = base_raw
+            else:
+                vals, extra = base_raw, None
+            it = (vals,) if isinstance(vals, int) else vals
+            df = 1 if isinstance(vals, int) else len(vals)
+            idf = math.log(1 + (n_fields - df + 0.5) / (df + 0.5))
+            docs = array("I")
+            contributions = array("d")
+            matched = bytearray()
+            ei = 0
+            for val in it:
+                doc = val >> 16
+                mask = (val >> 10) & 63
+                cnt = val & 0x3FF
+                dl = lengths[doc]
+                if cnt:
+                    fi = mask.bit_length() - 1
+                    length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                    weighted_tf = weights[fi] * cnt / max(length_norm, 0.1)
+                else:
+                    assert extra is not None
+                    weighted_tf = 0.0
+                    m = mask
+                    while m:
+                        lsb = m & -m
+                        fi = lsb.bit_length() - 1
+                        m ^= lsb
+                        c = extra[ei]
+                        ei += 1
+                        length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                        weighted_tf += weights[fi] * c / max(length_norm, 0.1)
+                docs.append(doc)
+                contributions.append(idf * (weighted_tf * 2.2) / (weighted_tf + 1.2))
+                matched.append(mask)
+            return docs, contributions, bytes(matched), idf
+
+        # Base + Overlay path: collect surviving base & overlay (doc, mask, weighted_tf), merge sorted.
+        def _extract(raw: int | array | tuple[int | array, array] | None, doc_map: array | tuple[int, ...] | None):
+            out: list[tuple[int, int, float]] = []
+            if raw is None:
+                return out
+            if isinstance(raw, tuple):
+                vals, extra = raw
+            else:
+                vals, extra = raw, None
+            it = (vals,) if isinstance(vals, int) else vals
+            ei = 0
+            for val in it:
+                raw_doc = val >> 16
+                mask = (val >> 10) & 63
+                cnt = val & 0x3FF
+                nd = raw_doc if doc_map is None else doc_map[raw_doc]
+                if nd < 0:
+                    if not cnt:
+                        ei += mask.bit_count()
+                    continue
+                dl = lengths[nd]
+                if cnt:
+                    fi = mask.bit_length() - 1
+                    length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                    weighted_tf = weights[fi] * cnt / max(length_norm, 0.1)
+                else:
+                    assert extra is not None
+                    weighted_tf = 0.0
+                    m = mask
+                    while m:
+                        lsb = m & -m
+                        fi = lsb.bit_length() - 1
+                        m ^= lsb
+                        c = extra[ei]
+                        ei += 1
+                        length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                        weighted_tf += weights[fi] * c / max(length_norm, 0.1)
+                out.append((nd, mask, weighted_tf))
+            return out
+
+        base_items = _extract(base_raw, b2d)
+        ov_items = _extract(ov_raw, self._inv_overlay_docs) if ov_raw is not None else []
+        merged = _merge_sorted_by_doc(base_items, ov_items)
+
+        df = len(merged)
+        idf = math.log(1 + (n_fields - df + 0.5) / (df + 0.5))
+        docs = array("I")
+        contributions = array("d")
+        matched = bytearray()
+        for doc, mask, weighted_tf in merged:
+            docs.append(doc)
+            contributions.append(idf * (weighted_tf * 2.2) / (weighted_tf + 1.2))
+            matched.append(mask)
+        return docs, contributions, bytes(matched), idf
+
+    def _latin_doc_masks(self, term: str) -> tuple[array, bytes]:
+        assert self._inv_base is not None
+        b2d = self._inv_base_to_doc
+        ov = self._inv_overlay
+        base_raw = self._inv_base.latin.get(term)
+        ov_raw = ov.latin.get(term) if ov is not None else None
+        if base_raw is None and ov_raw is None:
+            return array("I"), b""
+
+        def _pairs(raw: int | array | tuple[int | array, array] | None, doc_map: array | tuple[int, ...] | None):
+            out: list[tuple[int, int]] = []
+            if raw is None:
+                return out
+            vals = raw[0] if isinstance(raw, tuple) else raw
+            it = (vals,) if isinstance(vals, int) else vals
+            for val in it:
+                raw_doc = val >> 16
+                nd = raw_doc if doc_map is None else doc_map[raw_doc]
+                if nd >= 0:
+                    out.append((nd, (val >> 10) & 63))
+            return out
+
+        return self._merge_doc_masks(_pairs(base_raw, b2d), _pairs(ov_raw, self._inv_overlay_docs))
+
+    def _camel_doc_masks(self, term: str) -> tuple[array, bytes]:
+        assert self._inv_base is not None
+        b2d = self._inv_base_to_doc
+        ov = self._inv_overlay
+        base_raw = self._inv_base.camel.get(term)
+        ov_raw = ov.camel.get(term) if ov is not None else None
+        if base_raw is None and ov_raw is None:
+            return array("I"), b""
+
+        def _pairs(raw: int | array | None, doc_map: array | tuple[int, ...] | None):
+            out: list[tuple[int, int]] = []
+            if raw is None:
+                return out
+            it = (raw,) if isinstance(raw, int) else raw
+            for val in it:
+                raw_doc = val >> 6
+                nd = raw_doc if doc_map is None else doc_map[raw_doc]
+                if nd >= 0:
+                    out.append((nd, val & 63))
+            return out
+
+        return self._merge_doc_masks(_pairs(base_raw, b2d), _pairs(ov_raw, self._inv_overlay_docs))
+
+    @staticmethod
+    def _merge_doc_masks(
+        base_pairs: list[tuple[int, int]],
+        ov_pairs: list[tuple[int, int]],
+    ) -> tuple[array, bytes]:
+        merged = _merge_sorted_by_doc(base_pairs, ov_pairs)
+        docs = array("I")
+        masks = bytearray()
+        for doc, mask in merged:
+            docs.append(doc)
+            masks.append(mask)
+        return docs, bytes(masks)
+
+    def _cjk_candidate_docs(self, non_ascii: tuple[str, ...]) -> list[int]:
+        assert self._inv_base is not None
+        b2d = self._inv_base_to_doc
+        base_bm: int | None = self._inv_surviving_mask if b2d is not None else None
+        base_map = self._inv_base.cjk_bm
+        for ch in non_ascii:
+            cbm = base_map.get(ch, 0)
+            if not cbm:
+                base_bm = 0
+                break
+            base_bm = cbm if base_bm is None else (base_bm & cbm)
+            if not base_bm:
+                break
+        base_docs: list[int] = []
+        if base_bm:
+            bm = base_bm
+            if b2d is None:
+                while bm:
+                    lsb = bm & -bm
+                    base_docs.append(lsb.bit_length() - 1)
+                    bm ^= lsb
+            else:
+                while bm:
+                    lsb = bm & -bm
+                    base_docs.append(b2d[lsb.bit_length() - 1])
+                    bm ^= lsb
+
+        ov = self._inv_overlay
+        if ov is None:
+            return base_docs
+        ov_bm: int | None = None
+        ov_map = ov.cjk_bm
+        for ch in non_ascii:
+            cbm = ov_map.get(ch, 0)
+            if not cbm:
+                ov_bm = 0
+                break
+            ov_bm = cbm if ov_bm is None else (ov_bm & cbm)
+            if not ov_bm:
+                break
+        if not ov_bm:
+            return base_docs
+        ov_docs_map = self._inv_overlay_docs
+        ov_docs: list[int] = []
+        bm = ov_bm
+        while bm:
+            lsb = bm & -bm
+            ov_docs.append(ov_docs_map[lsb.bit_length() - 1])
+            bm ^= lsb
+        return _merge_sorted_by_doc(base_docs, ov_docs)
+
     def postings(self, term: str) -> tuple[array, array, bytes, float]:
         """The concepts ``term`` matches in record order, its score contribution to each, the
         fields it matches there (bit i for field i of ``_SEARCH_WEIGHTS``), and the term's IDF."""
@@ -1484,6 +2263,41 @@ class _SearchIndex:
                 self.memo.move_to_end(term)
                 return self.memo[term]
         is_latin = bool(_LATIN_TERM_RE.fullmatch(term))
+        if is_latin and len(term) >= 2 and self._inv_base is not None:
+            return self._memo_store(term, self._latin_postings_from_inv(term))
+        if not is_latin:
+            raw_cached: tuple[array, bytes, array] | None = None
+            with self.lock:
+                if term in self._raw_cjk_memo:
+                    self._raw_cjk_memo.move_to_end(term)
+                    raw_cached = self._raw_cjk_memo[term]
+            if raw_cached is not None:
+                return self._memo_store(term, self._score_raw_cjk(term, raw_cached))
+            if self._inv_base is not None:
+                non_ascii = tuple(dict.fromkeys(ch for ch in term if ch > "\x7f"))
+                if non_ascii:
+                    cand_docs = self._cjk_candidate_docs(non_ascii)
+                    docs = array("I")
+                    masks = bytearray()
+                    tfs = array("H")
+                    fields_all = self.fields
+                    for doc in cand_docs:
+                        frow = fields_all[doc]
+                        mask = 0
+                        for i, text in enumerate(frow):
+                            if term in text:
+                                c = text.count(term)
+                                if c:
+                                    mask |= 1 << i
+                                    if tfs.typecode == "H" and c > 65535:
+                                        tfs = array("I", tfs)
+                                    tfs.append(c)
+                        if mask:
+                            docs.append(doc)
+                            masks.append(mask)
+                    raw_entry = (docs, bytes(masks), tfs)
+                    self._raw_cjk_store(term, raw_entry)
+                    return self._memo_store(term, self._score_raw_cjk(term, raw_entry))
         docs, counts = array("I"), []
         if is_latin:
             needle = f" {term} "
@@ -1533,6 +2347,55 @@ class _SearchIndex:
         double = f" {phrase} {phrase} "
         overlap_re = None
         docs, counts = array("I"), []
+        if self._inv_base is not None:
+            parts = phrase.split()
+            latin_ge2 = tuple(dict.fromkeys(p for p in parts if len(p) >= 2 and _LATIN_TERM_RE.fullmatch(p)))
+            if latin_ge2:
+                f_cand = _intersect_field_masks([self._latin_doc_masks(p) for p in latin_ge2])
+                if parts and all(len(p) >= 2 and _LATIN_TERM_RE.fullmatch(p) for p in parts):
+                    c_cand = _intersect_field_masks([self._camel_doc_masks(p) for p in dict.fromkeys(parts)])
+                else:
+                    c_cand = {}
+                cand_docs = sorted(set(f_cand) | set(c_cand))
+                fields_all = self.fields
+                camel_all = self.camel_fields
+                for doc in cand_docs:
+                    fm = f_cand.get(doc, 0)
+                    cm = c_cand.get(doc, 0)
+                    um = fm | cm
+                    bf = fields_all[doc]
+                    cf = camel_all[doc]
+                    row = None
+                    for i in range(6):
+                        if not ((um >> i) & 1):
+                            continue
+                        c = 0
+                        if (fm >> i) & 1:
+                            text = bf[i]
+                            if text and needle in text:
+                                if double not in text:
+                                    c += text.count(needle)
+                                else:
+                                    if overlap_re is None:
+                                        overlap_re = re.compile(rf"(?<= ){re.escape(phrase)}(?= )")
+                                    c += len(overlap_re.findall(text))
+                        if (cm >> i) & 1:
+                            text = cf[i]
+                            if text and needle in text:
+                                if double not in text:
+                                    c += text.count(needle)
+                                else:
+                                    if overlap_re is None:
+                                        overlap_re = re.compile(rf"(?<= ){re.escape(phrase)}(?= )")
+                                    c += len(overlap_re.findall(text))
+                        if c:
+                            if row is None:
+                                row = [0, 0, 0, 0, 0, 0]
+                            row[i] = c
+                    if row is not None:
+                        docs.append(doc)
+                        counts.append(row)
+                return self._memo_store(key, self._score_postings(docs, counts))
         for doc, (bf, cf) in enumerate(zip(self.fields, self.camel_fields, strict=True)):
             row = None
             for i in range(6):
@@ -1565,6 +2428,40 @@ class _SearchIndex:
         needle = f" {term} "
         double = f" {term} {term} "
         docs, counts = array("I"), []
+        if self._inv_base is not None and len(term) >= 2 and _LATIN_TERM_RE.fullmatch(term):
+            fd, fm_b = self._latin_doc_masks(term)
+            cd, cm_b = self._camel_doc_masks(term)
+            f_cand = dict(zip(fd, fm_b, strict=True))
+            c_cand = dict(zip(cd, cm_b, strict=True))
+            fields_all = self.fields
+            camel_all = self.camel_fields
+            for doc in sorted(set(f_cand) | set(c_cand)):
+                fm = f_cand.get(doc, 0)
+                cm = c_cand.get(doc, 0)
+                um = fm | cm
+                bf = fields_all[doc]
+                cf = camel_all[doc]
+                row = None
+                for i in range(6):
+                    if not ((um >> i) & 1):
+                        continue
+                    c = 0
+                    if (fm >> i) & 1:
+                        text = bf[i]
+                        if text and needle in text:
+                            c += text.count(needle) if double not in text else text.split().count(term)
+                    if (cm >> i) & 1:
+                        text = cf[i]
+                        if text and needle in text:
+                            c += text.count(needle) if double not in text else text.split().count(term)
+                    if c:
+                        if row is None:
+                            row = [0, 0, 0, 0, 0, 0]
+                        row[i] = c
+                if row is not None:
+                    docs.append(doc)
+                    counts.append(row)
+            return self._memo_store(key, self._score_postings(docs, counts))
         for doc, (bf, cf) in enumerate(zip(self.fields, self.camel_fields, strict=True)):
             row = None
             for i in range(6):
@@ -1587,18 +2484,21 @@ class _SearchIndex:
             if term in self._camel_memo:
                 self._camel_memo.move_to_end(term)
                 return self._camel_memo[term]
-        needle = f" {term} "
-        docs, masks = array("I"), bytearray()
-        for doc, cf in enumerate(self.camel_fields):
-            mask = 0
-            for i in range(6):
-                ct = cf[i]
-                if ct and needle in ct:
-                    mask |= 1 << i
-            if mask:
-                docs.append(doc)
-                masks.append(mask)
-        entry = (docs, bytes(masks))
+        if self._inv_base is not None and _LATIN_TERM_RE.fullmatch(term):
+            entry = self._camel_doc_masks(term)
+        else:
+            needle = f" {term} "
+            docs, masks = array("I"), bytearray()
+            for doc, cf in enumerate(self.camel_fields):
+                mask = 0
+                for i in range(6):
+                    ct = cf[i]
+                    if ct and needle in ct:
+                        mask |= 1 << i
+                if mask:
+                    docs.append(doc)
+                    masks.append(mask)
+            entry = (docs, bytes(masks))
         if len(term) <= _MEMO_TERM_CHARS:
             with self.lock:
                 self._camel_memo[term] = entry
