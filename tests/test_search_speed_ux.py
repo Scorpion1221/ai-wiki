@@ -1841,3 +1841,402 @@ def test_ai_wiki_skill_documents_plain_keywords_no_boolean_syntax() -> None:
     skill_path = Path(__file__).resolve().parents[1] / "skills" / "ai-wiki" / "SKILL.md"
     text = skill_path.read_text(encoding="utf-8")
     assert "OR" in text and "AND" in text and "plain keywords" in text.lower()
+
+
+# --- inverted postings index + incremental pull memo carry-over (2026-12-23, 0.3.84) ------------
+
+
+def _force_linear_index(snap: B._Snapshot, monkeypatch) -> B._SearchIndex:
+    """Build a reference _SearchIndex with inverted prefilters disabled (pure linear scan)."""
+    orig_sf = B._search_fields
+    with monkeypatch.context() as mp:
+        mp.setattr(B, "_search_fields", lambda rel, fm, body: orig_sf(rel, fm, body))
+        return B._SearchIndex(snap)
+
+
+def test_postings_inverted_index_avoids_unrelated_doc_scans_and_matches_linear_exactness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): cold postings(), camel_field_postings(), phrase_postings(), and
+    camel_term_postings() use _InvertedIndex to skip unrelated docs while matching linear-scan
+    scores bit-for-bit across single-field, multi-field, >1023 overflow TF, consecutive duplicates,
+    1-char Latin, CJK bigrams, and mixed ASCII+CJK strings."""
+    _write_concept(
+        tmp_path,
+        "features/alpha-core.md",
+        "Alpha Core Raretoken",
+        "raretoken alpha alpha alpha beta 测试验证 overflowtok " + ("overflowtok " * 1025) + "alphaBeta",
+        aliases=["raretokenAlias", "alphaBeta"],
+        tags=["raretoken", "alpha"],
+        description="Raretoken multi-field 测试描述",
+    )
+    _write_concept(
+        tmp_path,
+        "features/beta-only.md",
+        "Beta Only",
+        "only body raretoken once and 独特双字 with mixed a中文b and x single char",
+    )
+    _write_concept(
+        tmp_path,
+        "features/gamma-camel.md",
+        "Gamma Camel",
+        "Uses gammaDelta and alphaBeta connectors in body.",
+    )
+    distractors = []
+    for i in range(12):
+        rel = f"notes/unrelated-distractor-{i:02d}.md"
+        _write_concept(
+            tmp_path,
+            rel,
+            f"Unrelated Note {i}",
+            f"Ordinary placeholder content number {i} with plain prose.",
+        )
+        distractors.append(rel)
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+    ref = _force_linear_index(snap, monkeypatch)
+
+    # Instrument a distractor's body + camel body BEFORE any cold postings lookup.
+    scanned: list[str] = []
+
+    class _ScanTrap(str):
+        def __contains__(self, item: object) -> bool:
+            scanned.append(str(item))
+            return super().__contains__(item)
+
+    dist_i = next(i for i, rec in enumerate(idx.records) if rec[1] == distractors[0])
+    idx.fields[dist_i] = (*idx.fields[dist_i][:5], _ScanTrap(idx.fields[dist_i][5]))
+    idx.camel_fields[dist_i] = (*idx.camel_fields[dist_i][:5], _ScanTrap(idx.camel_fields[dist_i][5]))
+
+    # Cold lookups on Latin, CJK bigram, CamelCase field/phrase/term must not touch distractor body.
+    assert idx.postings("raretoken") == ref.postings("raretoken")
+    assert idx.postings("overflowtok") == ref.postings("overflowtok")
+    assert idx.postings("alpha") == ref.postings("alpha")
+    assert idx.postings("独特") == ref.postings("独特")
+    assert idx.postings("不存在词") == ref.postings("不存在词")
+    assert idx.camel_field_postings("alpha") == ref.camel_field_postings("alpha")
+    assert idx.phrase_postings("alpha beta") == ref.phrase_postings("alpha beta")
+    assert idx.camel_term_postings("gamma") == ref.camel_term_postings("gamma")
+    assert scanned == [], f"inverted index must not scan unrelated distractor body: {scanned}"
+
+    # Edge cases: 1-char Latin, mixed ASCII+CJK, non-ASCII single char, non-Latin ASCII punctuation,
+    # missing Latin/camel terms, and 1-char phrase parts all match linear reference bit-for-bit.
+    for term in ("x", "a中文", "中", "a-b", "absenttoken", "beta", "测试", "验证"):
+        assert idx.postings(term) == ref.postings(term), term
+    for phrase in ("alpha beta", "gamma delta", "x single", "missing phrase"):
+        assert idx.phrase_postings(phrase) == ref.phrase_postings(phrase), phrase
+    for cterm in ("alpha", "gamma", "x", "absentcamel"):
+        assert idx.camel_term_postings(cterm) == ref.camel_term_postings(cterm), cterm
+        assert idx.camel_field_postings(cterm) == ref.camel_field_postings(cterm), cterm
+
+    # Full lexical scoring matches linear reference identically.
+    for q in (
+        "raretoken overflowtok 测试验证",
+        "alpha_beta gammaDelta",
+        "独特双字",
+    ):
+        assert B._lexical_scored(tmp_path, q, snap) == B._lexical_scored(
+            tmp_path, q, B._Snapshot(
+                root=snap.root,
+                fingerprint=snap.fingerprint,
+                okf_version=snap.okf_version,
+                records=snap.records,
+                began=snap.began,
+                settled=snap.settled,
+                derived={B._SearchIndex: ref},
+            )
+        ), q
+
+
+def test_incremental_pull_preserves_memos_and_base_overlay_across_mutations_and_compaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): incremental pulls reuse immutable base _InvertedIndex via Base+Overlay,
+    preserve/delta-patch memos and characters across frontmatter-only edits, inserts, deletes,
+    multi-field dead-doc skips, repeated overlay edits, and compaction without pinning old snapshots."""
+    import gc
+    import time as _time
+    import weakref
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    # Three docs with multi-field 'sharedtok' so deleting the middle one specifically exercises
+    # skipping a dead base doc's multi-field extra_tfs before a surviving multi-field base doc.
+    _write_concept(
+        tmp_path,
+        "features/doc-b-first.md",
+        "Sharedtok First Doc",
+        "sharedtok web_exp_exposure 支付留存 核心指标 a-b",
+        tags=["sharedtok"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-m-middle.md",
+        "Sharedtok Middle Doc",
+        "sharedtok middle web_exp_exposure 支付留存 独有汉词 冷词 alphaBeta",
+        tags=["sharedtok", "middle"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-z-last.md",
+        "Sharedtok Last Doc",
+        "sharedtok sharedtok last web_exp_exposure 支付留存 alphaBeta",
+        tags=["sharedtok"],
+        description="Sharedtok last description",
+    )
+    for j in range(15):
+        _write_concept(
+            tmp_path,
+            f"notes/doc-u-unchanged-{j:02d}.md",
+            f"Unchanged Distractor {j}",
+            f"Completely unrelated unchanged body text {j}.",
+        )
+    # Tail unchanged doc shares cold CJK bigram '冷词' with deleted middle doc to guard _inv_surviving_mask.
+    _write_concept(
+        tmp_path,
+        "notes/doc-z-tail-unchanged.md",
+        "Tail Unchanged Doc",
+        "Tail unchanged body containing 冷词 for cold bitmap guard.",
+    )
+
+    def take_settled_snap() -> B._Snapshot:
+        return B._snapshot(tmp_path)
+
+    B.drop_snapshots()
+    snap0 = take_settled_snap()
+    idx0 = B._derived(snap0, B._SearchIndex)
+    # Warm all memos on snap0
+    idx0.postings("sharedtok")
+    idx0.postings("支付")
+    idx0.postings("留存")
+    idx0.postings("独有")
+    idx0.subphrase_weights("web exp exposure")
+    idx0.subphrase_weights("a b")
+    idx0.camel_field_postings("alpha")
+    assert "sharedtok" in idx0.memo and "支付" in idx0.memo
+    assert "web exp exposure" in idx0._sub_memo and "a b" in idx0._sub_memo
+
+    # Pull 1: frontmatter-only change (verified timestamp toggled; searchable fields identical).
+    _write_concept(
+        tmp_path,
+        "features/doc-z-last.md",
+        "Sharedtok Last Doc",
+        "sharedtok sharedtok last web_exp_exposure 支付留存 alphaBeta",
+        tags=["sharedtok"],
+        description="Sharedtok last description",
+        verified=False,
+    )
+    snap1 = take_settled_snap()
+    idx1 = B._derived(snap1, B._SearchIndex)
+    assert idx1._inv_base is idx0._inv_base
+    assert "sharedtok" in idx1.memo and "支付" in idx1.memo
+    assert "web exp exposure" in idx1._sub_memo and "a b" in idx1._sub_memo
+    assert idx1.memo is not idx0.memo and idx1._sub_memo is not idx0._sub_memo
+    # Metadata reflects updated frontmatter even though searchable text did not change.
+    metas1, _, _ = idx1.metadata_view()
+    z_pos = next(i for i, rec in enumerate(idx1.records) if rec[1] == "features/doc-z-last.md")
+    assert metas1[z_pos]["verification_current"] is False
+
+    # Pull 2: insert doc sorting BEFORE all existing docs + delete multi-field middle doc + modify first doc.
+    (tmp_path / "features/doc-m-middle.md").unlink()
+    _write_concept(
+        tmp_path,
+        "analytics/doc-a-inserted.md",
+        "Inserted Sharedtok Doc",
+        "sharedtok inserted web_exp_exposure 支付留存 新增热词 alphaBeta",
+        tags=["sharedtok"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-b-first.md",
+        "Sharedtok First Updated",
+        "sharedtok updated only no subphrase 支付变化",
+        tags=["sharedtok"],
+    )
+    snap2 = take_settled_snap()
+    idx2 = B._derived(snap2, B._SearchIndex)
+    ref2 = _force_linear_index(snap2, monkeypatch)
+
+    # Base inverted index shared zero-copy with overlay; _sub_memo & _raw_cjk_memo carried over.
+    assert idx2._inv_base is idx0._inv_base
+    assert idx2._inv_overlay is not None
+    assert "web exp exposure" in idx2._sub_memo and "a b" in idx2._sub_memo
+    assert "支付" in idx2._raw_cjk_memo and "独有" in idx2._raw_cjk_memo
+    # Characters updated incrementally and zero-count removed chars ('独', '有', '汉') dropped cleanly.
+    assert dict(idx2.characters) == dict(ref2.characters)
+    assert "独" not in idx2.characters
+
+    # Warm CJK bigram carried via _raw_cjk_memo must rescore WITHOUT scanning unchanged doc body.
+    cjk_scans: list[str] = []
+
+    class _CjkTrap(str):
+        def __contains__(self, item: object) -> bool:
+            cjk_scans.append(str(item))
+            return super().__contains__(item)
+
+    z_i2 = next(i for i, rec in enumerate(idx2.records) if rec[1] == "features/doc-z-last.md")
+    orig_z = idx2.fields[z_i2]
+    idx2.fields[z_i2] = (*orig_z[:5], _CjkTrap(orig_z[5]))
+    assert idx2.postings("支付") == ref2.postings("支付")
+    assert cjk_scans == [], f"post-pull carried CJK term must rescore from raw counts without body scan: {cjk_scans}"
+    idx2.fields[z_i2] = orig_z
+
+    # Every postings / subphrase / camel lookup on snap2 matches linear reference bit-for-bit,
+    # including cold CJK '冷词' shared between deleted base doc and the tail doc.
+    for term in ("sharedtok", "middle", "inserted", "updated", "支付", "留存", "独有", "冷词", "新增", "变化"):
+        assert idx2.postings(term) == ref2.postings(term), term
+    for sub in ("web exp exposure", "a b"):
+        s_d, s_w = idx2.subphrase_weights(sub)
+        r_d, r_w = ref2.subphrase_weights(sub)
+        assert dict(zip(s_d, s_w, strict=True)) == dict(zip(r_d, r_w, strict=True)), sub
+    assert idx2.camel_field_postings("alpha") == ref2.camel_field_postings("alpha")
+    assert idx2.phrase_postings("alpha beta") == ref2.phrase_postings("alpha beta")
+    assert idx2.camel_term_postings("alpha") == ref2.camel_term_postings("alpha")
+
+    # Pull 3: modify already-overlayed doc again, then verify no double-counting.
+    _write_concept(
+        tmp_path,
+        "analytics/doc-a-inserted.md",
+        "Inserted Sharedtok Doc V2",
+        "sharedtok v2 支付留存",
+        tags=["sharedtok"],
+    )
+    snap3 = take_settled_snap()
+    idx3 = B._derived(snap3, B._SearchIndex)
+    ref3 = _force_linear_index(snap3, monkeypatch)
+    assert idx3._inv_base is idx0._inv_base
+    assert idx3.postings("sharedtok") == ref3.postings("sharedtok")
+    assert idx3.postings("inserted") == ref3.postings("inserted")
+    assert idx3.postings("支付") == ref3.postings("支付")
+    assert dict(idx3.characters) == dict(ref3.characters)
+
+    # Pull 4: trigger compaction via small _INV_COMPACT_DOCS and verify fresh base + exactness.
+    monkeypatch.setattr(B, "_INV_COMPACT_DOCS", 1)
+    _write_concept(
+        tmp_path,
+        "features/doc-c-extra.md",
+        "Extra Doc",
+        "sharedtok extra 支付",
+    )
+    snap4 = take_settled_snap()
+    idx4 = B._derived(snap4, B._SearchIndex)
+    ref4 = _force_linear_index(snap4, monkeypatch)
+    assert idx4._inv_base is not idx0._inv_base
+    assert idx4._inv_overlay is None
+    assert idx4.postings("sharedtok") == ref4.postings("sharedtok")
+    assert idx4.postings("支付") == ref4.postings("支付")
+
+    # GC check: idx2 (which shares idx0._inv_base) must NOT keep snap0 or idx0 alive.
+    w_snap0 = weakref.ref(snap0)
+    w_idx0 = weakref.ref(idx0)
+    del snap0, idx0, snap1, idx1, snap3, idx3, snap4, idx4, ref2, ref3, ref4
+    B.drop_snapshots()
+    gc.collect()
+    assert w_idx0() is None and w_snap0() is None
+    # idx2 still works after snap0/idx0 were collected.
+    assert len(idx2.postings("sharedtok")[0]) == 3
+
+
+def test_incremental_pull_memo_carryover_thread_safety_and_fallbacks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): concurrent reads on previous _SearchIndex while building next snapshot
+    stay thread-safe, and _INV_MAX_DOCS / _MEMO_PATCH_MAX_DOCS guardrails fall back cleanly."""
+    import concurrent.futures
+    import time as _time
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    for i in range(5):
+        _write_concept(
+            tmp_path,
+            f"features/conc-{i}.md",
+            f"Concurrent Doc {i}",
+            f"shared_token_{i} web_exp_exposure 中文测试{i} alphaBeta",
+        )
+    B.drop_snapshots()
+    snap0 = B._snapshot(tmp_path)
+    idx0 = B._derived(snap0, B._SearchIndex)
+
+    # Hammer idx0 from reader threads while building idx1 across a live pull.
+    stop_flag = [False]
+
+    def reader() -> None:
+        while not stop_flag[0]:
+            for _ in range(5):
+                idx0.postings("shared")
+                idx0.postings("中文")
+                idx0.subphrase_weights("web exp exposure")
+                idx0.camel_field_postings("alpha")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(reader) for _ in range(3)]
+        try:
+            _write_concept(
+                tmp_path,
+                "features/conc-0.md",
+                "Concurrent Doc 0 Updated",
+                "shared_token_0 updated 中文测试0 alphaBeta",
+            )
+            snap1 = B._snapshot(tmp_path)
+            idx1 = B._derived(snap1, B._SearchIndex)
+        finally:
+            stop_flag[0] = True
+        for f in futs:
+            f.result()
+
+    assert idx1.postings("updated")[0].tolist() == [0]
+
+    # _INV_MAX_DOCS fallback disables inverted index cleanly without error.
+    monkeypatch.setattr(B, "_INV_MAX_DOCS", 2)
+    B.drop_snapshots()
+    snap_fb = B._snapshot(tmp_path)
+    idx_fb = B._derived(snap_fb, B._SearchIndex)
+    assert idx_fb._inv_base is None
+    assert len(idx_fb.postings("updated")[0]) == 1
+
+    # _MEMO_PATCH_MAX_DOCS exceeded skips memo carry-over cleanly without error.
+    monkeypatch.undo()
+    monkeypatch.setattr(B, "time", clock)
+    monkeypatch.setattr(B, "_MEMO_PATCH_MAX_DOCS", 0)
+    B.drop_snapshots()
+    s_a = B._snapshot(tmp_path)
+    i_a = B._derived(s_a, B._SearchIndex)
+    i_a.postings("中文")
+    i_a.subphrase_weights("web exp exposure")
+    _write_concept(tmp_path, "features/conc-1.md", "Bulk Edit", "changed bulk text")
+    s_b = B._snapshot(tmp_path)
+    i_b = B._derived(s_b, B._SearchIndex)
+    assert len(i_b._sub_memo) == 0 and len(i_b._raw_cjk_memo) == 0
+
+    # _patch_raw_cjk_memo cleanly upgrades array('H') -> array('I') when a changed doc has count > 65535.
+    from array import array as _arr
+
+    prev_cjk = [("测测", (_arr("I", [0, 2]), bytes([1 << 5, 1 << 5]), _arr("H", [3, 7])))]
+    huge_body = " " + ("测测 " * 66000)
+    patched = B._patch_raw_cjk_memo(
+        prev_cjk,
+        _arr("i", [0, -1, 2]),
+        [1],
+        [1],
+        True,
+        [("", "", "", "", "", " 测测 测测 测测 "), ("", "", "", "", "", huge_body), ("", "", "", "", "", " 测测 ")],
+    )
+    pdocs, pmasks, ptfs = patched["测测"]
+    assert list(pdocs) == [0, 1, 2]
+    assert list(pmasks) == [32, 32, 32]
+    assert ptfs.typecode == "I" and list(ptfs) == [3, 66000, 7]
