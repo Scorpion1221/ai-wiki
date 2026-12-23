@@ -126,12 +126,12 @@ _STALE_BOILERPLATE_WORDS = frozenset({
 _QUOTED_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9])'((?:[^'\n]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*)'(?![A-Za-z0-9])"
     r'|"([^"\n]*)"'
-    r"|“([^”\n]*)”"
-    r"|‘([^’\n]*)’"
-    r"|「([^」\n]*)」"
-    r"|『([^』\n]*)』"
+    r"|“([^“”\n]*)”"
+    r"|‘([^‘’\n]*)’"
+    r"|「([^「」\n]*)」"
+    r"|『([^『』\n]*)』"
 )
-_INLINE_CODE_RE = re.compile(r"`+([^`\n]+)`+")
+_INLINE_CODE_RE = re.compile(r"(?<!`)`++([^`\n]++)`++")
 _EXPLICIT_RUN_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+deadline(?:\s+guard)?|deadline\s+guard)"
 _BARE_DEADLINE = (
     r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?"

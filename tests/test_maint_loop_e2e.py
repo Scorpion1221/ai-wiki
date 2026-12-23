@@ -3516,10 +3516,20 @@ def test_skip_time_excuse_regex_boundaries_performance_and_rem_label(monkeypatch
     for empty_val in (None, "", "   ", "\n\t\n", 123, ["deadline"]):
         assert maint._skip_time_excuse_matches(empty_val) == []
 
-    # R1-2: O(N) performance on long repeated-newline input (must not exhibit quadratic backtracking).
-    t0 = time.monotonic()
-    assert maint._skip_time_excuse_matches("\n" * 8000 + "x") == []
-    assert (time.monotonic() - t0) < 0.1
+    # R1-2 & R4-1: O(N) performance on long repeated-newline/backtick/quote inputs (no quadratic backtracking).
+    for stress_input in (
+        "\n" * 8000 + "x",
+        "`" * 8000 + "x",
+        "`" * 8000,
+        "“" * 8000 + "x",
+        "‘" * 8000 + "x",
+        "「" * 8000 + "x",
+        "『" * 8000 + "x",
+        "“abc" * 5000,
+    ):
+        t0 = time.monotonic()
+        assert maint._skip_time_excuse_matches(stress_input) == []
+        assert (time.monotonic() - t0) < 0.1, (stress_input[:16], time.monotonic() - t0)
 
     # R1-1 & R1-4 negative controls (0 false positives).
     zero_fp_notes = [
