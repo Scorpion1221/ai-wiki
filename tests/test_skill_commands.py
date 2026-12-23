@@ -728,7 +728,7 @@ def test_installed_maintainer_skill_documents_evergreen_short_stale_after_warnin
 
 
 def test_installed_maintainer_skill_forbids_time_excuse_skip_and_documents_permanent_close(tmp_path: Path) -> None:
-    """2026-12-22 (0.3.84): WAIO-10040 hit premature_end and skipped 10 attention items with deadline
+    """2026-12-22 (0.3.85): WAIO-10040 hit premature_end and skipped 10 attention items with deadline
     excuses believing 'They are back in the queue', permanently parking 6 pages. The installed skill
     must explicitly state that maint skip permanently closes items / parks unverified pages, document
     the CLI exit-2 `skip_time_excuse` guard, and direct to `maint park --class timeout` within <=310 lines."""

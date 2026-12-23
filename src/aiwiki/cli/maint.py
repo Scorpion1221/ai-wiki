@@ -124,16 +124,24 @@ _STALE_BOILERPLATE_WORDS = frozenset({
 # Maintainer time/deadline/budget/deferral excuses on `maint skip` (2026-12-22 backtest across all 8,789
 # historical skipped+duplicate items: 31/31 recall, 0/8,758 FP; 10/10 WAIO-10040 caught, 9 parked pages).
 _QUOTED_SPAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])'[^'\n]{1,60}'(?![A-Za-z0-9])"
-    r'|"[^"\n]{1,60}"'
-    r"|“[^”\n]{1,60}”"
-    r"|‘[^’\n]{1,60}’"
-    r"|「[^」\n]{1,60}」"
-    r"|『[^』\n]{1,60}』"
+    r"(?<![A-Za-z0-9])'((?:[^'\n]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*)'(?![A-Za-z0-9])"
+    r'|"([^"\n]*)"'
+    r"|“([^”\n]*)”"
+    r"|‘([^’\n]*)’"
+    r"|「([^」\n]*)」"
+    r"|『([^』\n]*)』"
 )
-_INLINE_CODE_RE = re.compile(r"`([^`\n]{1,60})`")
+_INLINE_CODE_RE = re.compile(r"`+([^`\n]+)`+")
 _EXPLICIT_RUN_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+deadline(?:\s+guard)?|deadline\s+guard)"
-_BARE_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?(?!\s+(?:exceeded|timeout|\d{4}-\d{2}))"
+_BARE_DEADLINE = (
+    r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?"
+    r"(?![\s-]+(?:exceeded|timeout)|\s+\d{4}-\d{2})"
+)
+_ZH_DEADLINE = (
+    r"(?<![A-Za-z0-9_])deadline(?:\s*guard)?(?![A-Za-z0-9_])"
+    r"(?![\s-]+(?:exceeded|timeout)|\s+\d{4}-\d{2})"
+)
+_ZH_PREMATURE = r"(?<![A-Za-z0-9_])premature[_\s]end(?![A-Za-z0-9_])"
 _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_no_time",
@@ -193,7 +201,9 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:(?:(?:(?:this|the|that)\s+)?(?:item|page|concept|task|work|fix|check|update)|this|it|them|unchanged)"
             r"(?:\s+unchanged)?\s+)?"
             r"(?:for|to|until)\s+(?:a\s+|the\s+)?(?:later|next|future|another|subsequent)\s+run\b"
-            r"(?!\s+(?:with|that\s+can)\s+(?:new|fresh|primary|current|newer))",
+            r"(?!\s+(?:with\s+(?:new|fresh|primary|current|newer)"
+            r"|that\s+can\s+(?:freeze|read|fetch|access|pull)\s+"
+            r"(?:the\s+)?(?:new|fresh|primary|current|newer|original)))",
             re.IGNORECASE,
         ),
     ),
@@ -203,10 +213,10 @@ _SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"时间不够|时间不足|没时间|没有时间|时间来不及|本轮来不及|时间紧张|时间所剩无几|剩余时间不足|"
             r"(?:还?没|未(?:能)?)来得及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
             r"来不及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
-            r"(?:快到|临近|接近|已到|撞上?|触发)[^，。；;\n]{0,6}"
-            r"(?:截止(?!日期)|deadline(?:\s*guard)?|premature[_\s]end|(?:本轮|运行)时间(?:上限|限制))|"
-            r"(?:因|由于)[^，。；;\n]{0,6}"
-            r"(?:截止(?!日期)|deadline(?:\s*guard)?|premature[_\s]end|本轮(?:时间|预算)|时间(?:不够|不足|紧张|上限))|"
+            rf"(?:快到|临近|接近|已到|撞上?|触发)[^，。；;\n]{{0,6}}"
+            rf"(?:截止(?!日期)|{_ZH_DEADLINE}|{_ZH_PREMATURE}|(?:本轮|运行)时间(?:上限|限制))|"
+            rf"(?:因|由于)[^，。；;\n]{{0,6}}"
+            rf"(?:截止(?!日期)|{_ZH_DEADLINE}|{_ZH_PREMATURE}|本轮(?:时间|预算)|时间(?:不够|不足|紧张|上限))|"
             r"截止(?:时间|前)(?:没时间|无法|来不及)|"
             r"(?:本轮|单条)(?:时间)?预算(?:不足|不够|用尽|超限)|超出本轮时间|"
             r"(?:留给|留到|推给|推迟到|延后到|交由)(?:下一轮|下轮|后续轮次)|"
@@ -598,12 +608,18 @@ def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
     return specific
 
 
+def _strip_short_quoted(match: re.Match[str]) -> str:
+    """Replace <=60-char quoted snippets with a space while preserving longer spans intact (prevents cross-pairing)."""
+    inner = next((g for g in match.groups() if g is not None), "")
+    return " " if len(inner) <= 60 else match.group(0)
+
+
 def _prepare_skip_note(note: str) -> str:
     """Normalize whitespace, unwrap inline code, and strip short quoted snippets when context remains."""
     collapsed = re.sub(r"[ \t\r\f\v]+", " ", note)
     collapsed = re.sub(r"\n+", "\n", collapsed)
     unwrapped = _INLINE_CODE_RE.sub(r"\1", collapsed)
-    unquoted = _QUOTED_SPAN_RE.sub(" ", unwrapped)
+    unquoted = _QUOTED_SPAN_RE.sub(_strip_short_quoted, unwrapped)
     unquoted_norm = re.sub(r"[ \t]+", " ", unquoted).strip()
     stripped = re.sub(r"[\s.,;:!?()（）—–\-，。；：！？、]", "", unquoted_norm)
     cjk_count = len(re.findall(r"[\u4e00-\u9fff]", stripped))
