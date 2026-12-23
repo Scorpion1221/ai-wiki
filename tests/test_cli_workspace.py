@@ -870,3 +870,454 @@ def test_validate_and_propose_surface_evergreen_short_stale_warning_without_bloc
     assert receipt["status"] == "done"
     assert [(w["code"], w["path"]) for w in receipt["warnings"]] == [("evergreen_short_stale_after", rel)]
     assert f"[WARNING evergreen_short_stale_after] {rel}:" in prop_cap.err
+
+
+def _seed_item_with_files(gate, topic: str, *, origin: dict, files: list[dict], run: str = "WAIO-99") -> str:
+    queued = gate.client.post("/maint/items", params={"bundle": "kb-a"}, headers=gate.headers(), json={"items": [{
+        "origin": origin, "topic_key": topic, "priority": 70, "brief": topic, "files": files,
+    }]})
+    assert queued.status_code == 200, queued.text
+    lease = gate.client.post("/maint/lease/maintainer", params={"bundle": "kb-a"}, headers=gate.headers(run=run))
+    assert lease.status_code == 200, lease.text
+    claimed = gate.client.post(
+        "/maint/items/next", params={"bundle": "kb-a", "more": "true"}, headers=gate.headers(run=run),
+    )
+    assert claimed.status_code == 200 and claimed.json().get("item"), claimed.text
+    return claimed.json()["item"]["id"]
+
+
+def test_validate_and_concept_new_surface_title_evidence_boundary_warning(
+    gate, operator, ws, capsys, monkeypatch,
+) -> None:
+    """2026-12-23: writer-protected title assertions accounted for 47.3% of unverified refusals
+    (15/16 in the latest auditor run). CLI validate & concept new emit non-blocking warnings."""
+    import base64
+
+    from aiwiki.cli import maint
+    from aiwiki.cli import workspace as ws_cli
+
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+
+    # 1. concept new: warns on bare deploy assertion or unattributed WAIO ticket title,
+    #    stays silent when attributed, framed, or non-assertion.
+    for idx, title in enumerate((
+        "指标看板口径变更（WAIO-2001，2026-12-22 上线）",
+        "连接池超时修复（2026-12-22 已上生产）",
+        "移动端新用户次日转化：日均 42 笔（WAIO-2002，2026-12-22）",
+        "未登录弹窗：已上线",
+        "未付费用户已推全",
+        "未合并但已上生产",
+        "待办列表已上线",
+        "数据看板已上线：用户评论功能",
+        "数据任务已上线",
+        "数据工单已部署",
+    )):
+        code, out = wiki(
+            capsys, "concept", "new", f"features/warn-title-{idx}.md", "--dir", ws, "--type", "Feature",
+            "--title", title, "--description", "据 WAIO 报告：说明边界", "--tags", "ops",
+            "--source-id", EVIDENCE_ID,
+        )
+        assert code == 0, out
+        assert "title_warning:" in out, (title, out)
+
+    for idx, title in enumerate((
+        "据 WAIO-2001 agent 自报：指标看板口径变更（2026-12-22 上线）",
+        "据 WAIO-2001 评论：支付开关已上线",
+        "根据 WAIO-2001 评论：支付开关已上线",
+        "据 WAIO-2001 实测：线上可见",
+        "据 WAIO-2001 工单：已部署",
+        "页面文案与多语言译文上线前审核关卡（review-gate）",
+        "支付模块上线计划",
+        "新结算页上线方案",
+        "Production rollout plan",
+        "旧落地页清理：等合并上线（WAIO-2003，2026-12-22）",
+        "生产部署清单镜像与开关变更（2026-12-21）",
+        "结账页优化读数方案（WAIO-2004，2026-12-17）",
+        "Feature rollout plan not yet deployed",
+        "Feature rollout plan not-yet-deployed",
+        "Feature not deployed to prod",
+        "Feature not rolled out",
+        "Feature not live in prod",
+        "Pre-rollout telemetry guard",
+    )):
+        code, out = wiki(
+            capsys, "concept", "new", f"features/clean-title-{idx}.md", "--dir", ws, "--type", "Feature",
+            "--title", title, "--description", "据来源说明边界", "--tags", "ops",
+            "--source-id", EVIDENCE_ID,
+        )
+        assert code == 0, out
+        assert "title_warning" not in out, (title, out)
+
+    # Reset workspace cleanly before validate checks.
+    for p in list((ws / "features").glob("*-title-*.md")):
+        p.unlink()
+
+    # 2. validate on NEW concept from issue-origin item: unattributed title without framing warns (non-blocking exit 0).
+    item_id = _seed_item_with_files(
+        gate, "issue:WAIO-2002",
+        origin={"kind": "issue", "identifier": "WAIO-2002"},
+        files=[{"name": "S1-waio-2002.md", "content_b64": base64.b64encode(b"Daily orders 42\n").decode(),
+                "origin": {"kind": "issue", "identifier": "WAIO-2002"}}],
+    )
+    rel_new = "metrics/mobile-orders-test.md"
+    (ws / "metrics").mkdir(exist_ok=True)
+    (ws / rel_new).write_text(
+        f"---\ntype: Metric\ntitle: 移动端新用户次日转化：日均 42 笔\n"
+        f"description: 据 WAIO-2002 数分自报：日均 42 笔\ntags: [metrics]\nstale_after: 2027-01-20\n"
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+        f"据 WAIO-2002 数分自报：日均 42 笔。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-2002\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    code = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap = capsys.readouterr()
+    assert code == 0, cap.out
+    verdict = json.loads(cap.out)
+    assert verdict["status"] == "would_apply"
+    warn_codes = [(w["code"], w["path"]) for w in verdict["warnings"]]
+    assert ("title_evidence_boundary", rel_new) in warn_codes, verdict["warnings"]
+    assert f"[WARNING title_evidence_boundary] {rel_new}:" in cap.err
+
+    # Same-stream suppresses stderr mirror so JSON stays valid.
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: True)
+    capsys.readouterr()
+    code_same = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_same = capsys.readouterr()
+    assert code_same == 0 and cap_same.err == "" and json.loads(cap_same.out)["status"] == "would_apply"
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+
+    # 3. Existing UPD with UNCHANGED bare-deploy title: warns and mentions --allow-retype.
+    (ws / rel_new).unlink()
+    base_rel = "features/existing-deploy-title.md"
+    (ws / "features").mkdir(exist_ok=True)
+    base_text = (
+        "---\ntype: Feature\ntitle: 支付恢复开关生产开关开启（WAIO-2005，2026-12-19 上线）\n"
+        "description: 据 WAIO-2005 自报：2026-12-19 开启开关。\ntags: [payments]\nstatus: stable\n"
+        "generated:\n  by: process:ai-wiki-maintainer\n  at: 2026-12-19T10:00:00Z\n"
+        "sources:\n  - id: old-src\n    resource: /sources/old.md.source\n---\n# Summary\n\n"
+        "初始记录。[^old-src]\n\n[^old-src]: old\n"
+    )
+    # Seed into bundle via base + hashes so validate sees it as an existing concept update.
+    (ws / base_rel).write_text(base_text, encoding="utf-8")
+    (ws / ws_cli.META / "base" / base_rel).parent.mkdir(parents=True, exist_ok=True)
+    (ws / ws_cli.META / "base" / base_rel).write_text(base_text, encoding="utf-8")
+    ws_state = ws_cli.load(ws)
+    ws_state["hashes"][base_rel] = ws_cli._sha(base_text.encode("utf-8"))
+    (ws / ws_cli.META / "workspace.json").write_text(json.dumps(ws_state, indent=1), encoding="utf-8")
+    (ws / ws_cli.META / "base" / "sources" / "old.md.source").parent.mkdir(parents=True, exist_ok=True)
+    (ws / ws_cli.META / "base" / "sources" / "old.md.source").write_text("old evidence\n", encoding="utf-8")
+
+    # Edit body + sync description without fixing the overstated existing title.
+    updated_text = base_text.replace(
+        "description: 据 WAIO-2005 自报：2026-12-19 开启开关。",
+        "description: 据 WAIO-2005 自报：2026-12-19 开启开关，12-22 补查无双扣。",
+    ).replace(
+        "sources:\n",
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n",
+        1,
+    ) + f"\n12-22 补查记录。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-2005\n"
+    (ws / base_rel).write_text(updated_text, encoding="utf-8")
+
+    capsys.readouterr()
+    code_upd = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_upd = capsys.readouterr()
+    assert code_upd == 0, cap_upd.out
+    verdict_upd = json.loads(cap_upd.out)
+    t_warns = [w for w in verdict_upd["warnings"] if w["code"] == "title_evidence_boundary"]
+    assert len(t_warns) == 1 and t_warns[0]["path"] == base_rel, verdict_upd["warnings"]
+    assert "--allow-retype" in t_warns[0]["message"], t_warns[0]["message"]
+    assert f"[WARNING title_evidence_boundary] {base_rel}:" in cap_upd.err
+
+    # Retitling with attribution silences the warning cleanly.
+    fixed_text = updated_text.replace(
+        "title: 支付恢复开关生产开关开启（WAIO-2005，2026-12-19 上线）",
+        "title: 据 WAIO-2005 回报：支付恢复开关生产开关开启（2026-12-19）",
+    )
+    (ws / base_rel).write_text(fixed_text, encoding="utf-8")
+    capsys.readouterr()
+    code_fix = cli.main([
+        "validate", "--dir", str(ws), "--item", item_id,
+        "--allow-retype", f"{base_rel}:add report attribution to title", "--json",
+    ])
+    cap_fix = capsys.readouterr()
+    assert code_fix == 0, cap_fix.out
+    assert not [w for w in json.loads(cap_fix.out)["warnings"] if w["code"] == "title_evidence_boundary"]
+    assert "[WARNING title_evidence_boundary]" not in cap_fix.err
+
+    # Unchanged existing UPD title citing WAIO- without a bare deploy assertion stays silent (no issue_unattr spam).
+    neutral_rel = "features/existing-neutral-waio.md"
+    neutral_base = base_text.replace(
+        "title: 支付恢复开关生产开关开启（WAIO-2005，2026-12-19 上线）",
+        "title: 支付恢复重试机制与 WAIO-2005 观察窗口",
+    )
+    (ws / neutral_rel).write_text(neutral_base, encoding="utf-8")
+    (ws / ws_cli.META / "base" / neutral_rel).write_text(neutral_base, encoding="utf-8")
+    ws_state2 = ws_cli.load(ws)
+    ws_state2["hashes"][neutral_rel] = ws_cli._sha(neutral_base.encode("utf-8"))
+    (ws / ws_cli.META / "workspace.json").write_text(json.dumps(ws_state2, indent=1), encoding="utf-8")
+    (ws / base_rel).write_text(base_text, encoding="utf-8")  # revert previous file
+    neutral_upd = neutral_base.replace(
+        "sources:\n",
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n",
+        1,
+    ) + f"\n补充日志说明。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-2005\n"
+    (ws / neutral_rel).write_text(neutral_upd, encoding="utf-8")
+    capsys.readouterr()
+    code_neu = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_neu = capsys.readouterr()
+    assert code_neu == 0, cap_neu.out
+    assert not [w for w in json.loads(cap_neu.out)["warnings"] if w["code"] == "title_evidence_boundary"]
+
+    # 4. Retitling an existing concept into an unattributed issue title triggers the new/retitled branch.
+    retitle_bad = neutral_upd.replace(
+        "title: 支付恢复重试机制与 WAIO-2005 观察窗口",
+        "title: 支付恢复重试指标：日均 42 笔（WAIO-2005）",
+    )
+    (ws / neutral_rel).write_text(retitle_bad, encoding="utf-8")
+    capsys.readouterr()
+    code_ret = cli.main([
+        "validate", "--dir", str(ws), "--item", item_id,
+        "--allow-retype", f"{neutral_rel}:retitle test", "--json",
+    ])
+    cap_ret = capsys.readouterr()
+    assert code_ret == 0, cap_ret.out
+    ret_warns = [w for w in json.loads(cap_ret.out)["warnings"] if w["code"] == "title_evidence_boundary"]
+    assert len(ret_warns) == 1 and "new/retitled issue-backed title" in ret_warns[0]["message"], ret_warns
+
+    # 5. Rejected validation (missing --allow-retype on retitle) suppresses CLI self-check warnings.
+    capsys.readouterr()
+    code_rej = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_rej = capsys.readouterr()
+    assert code_rej == 6, cap_rej.out
+    rej_verdict = json.loads(cap_rej.out)
+    assert rej_verdict["status"] == "rejected"
+    assert not [w for w in (rej_verdict.get("warnings") or ()) if w["code"] == "title_evidence_boundary"]
+    assert "[WARNING title_evidence_boundary]" not in cap_rej.err
+
+    # 6. Deprecating a concept with an overstated title suppresses CLI self-check warnings.
+    (ws / neutral_rel).write_text(neutral_base, encoding="utf-8")
+    capsys.readouterr()
+    code_dep = cli.main([
+        "validate", "--dir", str(ws), "--item", item_id,
+        "--deprecate", f"{base_rel}:{neutral_rel}:superseded by neutral page", "--json",
+    ])
+    cap_dep = capsys.readouterr()
+    assert code_dep == 0, cap_dep.out
+    assert not [w for w in json.loads(cap_dep.out)["warnings"] if w["code"] == "title_evidence_boundary"]
+
+    # 7. Coexistence with evergreen_short_stale_after: both warnings appear in JSON and distinct stderr.
+    from datetime import UTC, datetime, timedelta
+
+    short_stale = (datetime.now(UTC).date() + timedelta(days=90)).isoformat()
+    coexist_rel = "decisions/coexist-warnings.md"
+    (ws / "decisions").mkdir(exist_ok=True)
+    (ws / coexist_rel).write_text(
+        f"---\ntype: Decision\ntitle: 结账开关（2026-12-22 已上线）\n"
+        f"description: 据 WAIO-2002 记录\ntags: [decision]\nstale_after: {short_stale}\n"
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+        f"记录边界。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-2002\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    code_co = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_co = capsys.readouterr()
+    assert code_co == 0, cap_co.out
+    co_codes = {(w["code"], w["path"]) for w in json.loads(cap_co.out)["warnings"]}
+    assert ("evergreen_short_stale_after", coexist_rel) in co_codes
+    assert ("title_evidence_boundary", coexist_rel) in co_codes
+    assert f"[WARNING evergreen_short_stale_after] {coexist_rel}:" in cap_co.err
+    assert f"[WARNING title_evidence_boundary] {coexist_rel}:" in cap_co.err
+
+
+def test_validate_surfaces_stale_description_check_with_year_rollover_and_origin_filters(
+    gate, ws, capsys, monkeypatch,
+) -> None:
+    """2026-12-23: unsynced description on external UPDs accounted for 27.4% of unverified refusals.
+    Verify date-rollover safety, footnote date stripping, pending->advancing trigger, and bundle-only suppression."""
+    import base64
+    from datetime import date
+
+    from aiwiki.cli import maint
+    from aiwiki.cli import workspace as ws_cli
+
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+
+    def seed_existing(rel: str, text: str) -> None:
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text(text, encoding="utf-8")
+        (ws / ws_cli.META / "base" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / ws_cli.META / "base" / rel).write_text(text, encoding="utf-8")
+        st = ws_cli.load(ws)
+        st["hashes"][rel] = ws_cli._sha(text.encode("utf-8"))
+        (ws / ws_cli.META / "workspace.json").write_text(json.dumps(st, indent=1), encoding="utf-8")
+
+    # Reuse a real frozen bundle source from the workspace so the writer's bundle-source hash check accepts it.
+    frozen_src = sorted((ws / ws_cli.META / "base" / "sources").glob("*.md.source"))[0]
+    frozen_rel = f"sources/{frozen_src.name}"
+    frozen_bytes = frozen_src.read_bytes()
+
+    rel = "features/desc-sync-check.md"
+    base_text = (
+        "---\ntype: Feature\ntitle: 据 WAIO-2006 记录：工单模板方案（2026-12-19）\n"
+        "description: 据 WAIO-2006 记录（截至 2026-12-19）：模板方案在开发中，待终审。\n"
+        "tags: [cs]\nstatus: stable\n"
+        "generated:\n  by: process:ai-wiki-maintainer\n  at: 2026-12-19T08:00:00Z\n"
+        f"sources:\n  - id: orig-src\n    resource: /{frozen_rel}\n---\n# Summary\n\n"
+        "12-19 初版方案。[^orig-src]\n\n[^orig-src]: orig\n"
+    )
+    seed_existing(rel, base_text)
+
+    ext_item = _seed_item_with_files(
+        gate, "issue:WAIO-2006",
+        origin={"kind": "issue", "identifier": "WAIO-2006"},
+        files=[{"name": "S1-waio-2006.md", "content_b64": base64.b64encode(b"update\n").decode(),
+                "origin": {"kind": "issue", "identifier": "WAIO-2006"}}],
+    )
+    att_item = _seed_item_with_files(
+        gate, "attention:features/desc-sync-check.md",
+        origin={"kind": "attention", "reason": "audit_unverified", "path": rel},
+        files=[{"name": "S1-orig.md.source", "content_b64": base64.b64encode(frozen_bytes).decode(),
+                "origin": {"kind": "bundle-source", "path": frozen_rel}}],
+    )
+
+    # 1. Newer footnote dates (including multi-line indented continuation), version tokens,
+    #    numeric unit ranges (12-24 小时, 10-20%), lowercase 'pass', and negated status phrases stay silent!
+    batch_eid = "batch-2026-12-23-ab12-01"
+    monkeypatch.setattr(ws_cli, "_today_utc", lambda: date(2026, 12, 23))
+    assert ws_cli._extract_dates("2026-12-05T08:00:12-08:00", today=date(2026, 12, 23)) == [date(2026, 12, 5)]
+    assert ws_cli._extract_dates("09:12-10:30", today=date(2026, 12, 23)) == []
+    footnote_only = base_text.replace(
+        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+    ) + (
+        f"\n据batch-2026-12-23-ab12-01，补充 2026-12-19T08:00:12-08:00 "
+        f"（09:12-22:30，版本 v1.12-23，延迟 12-24 小时生效，转化率 10-20%）。[^{batch_eid}]\n"
+        "截至 2026-12-19 仍暂未推全，尚未生产上线，并非已合并；"
+        "pass --item rate check did not pass, NOT PASS, not yet deployed and not merged.\n\n"
+        f"[^{batch_eid}]: WAIO-2006 2026-12-23 评论快照\n"
+        "    续行 2026-12-24 快照补充说明。\n"
+    )
+    (ws / rel).write_text(footnote_only, encoding="utf-8")
+    capsys.readouterr()
+    code = cli.main(["validate", "--dir", str(ws), "--item", ext_item, "--json"])
+    cap = capsys.readouterr()
+    assert code == 0, cap.out
+    assert not [w for w in json.loads(cap.out)["warnings"] if w["code"] == "stale_description_check"]
+
+    # 2. Inline source path / batch id followed directly by Chinese prose preserves newer date/status!
+    inline_src_body = base_text.replace(
+        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+    ) + (
+        "\n参见 `/sources/waio-2006-2026-12-23.md.source`，"
+        f"2026-12-22 补充接口字段说明。[^{batch_eid}]\n\n[^{batch_eid}]: WAIO-2006\n"
+    )
+    (ws / rel).write_text(inline_src_body, encoding="utf-8")
+    capsys.readouterr()
+    code2 = cli.main(["validate", "--dir", str(ws), "--item", ext_item, "--json"])
+    cap2 = capsys.readouterr()
+    assert code2 == 0, cap2.out
+    sd_warns = [w for w in json.loads(cap2.out)["warnings"] if w["code"] == "stale_description_check"]
+    assert len(sd_warns) == 1 and sd_warns[0]["path"] == rel and "2026-12-22" in sd_warns[0]["message"]
+    assert f"[WARNING stale_description_check] {rel}:" in cap2.err
+
+    # 2b. Inline batch id without ASCII space before Chinese advancing status still triggers pending->advancing.
+    inline_batch_adv = base_text.replace(
+        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+    ) + f"\n据 batch-2026-12-23-ab12-01，该方案已上线生产。[^{batch_eid}]\n\n[^{batch_eid}]: WAIO-2006\n"
+    (ws / rel).write_text(inline_batch_adv, encoding="utf-8")
+    capsys.readouterr()
+    code2b = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
+    cap2b = capsys.readouterr()
+    assert code2b == 0, cap2b.out
+    sd2b = [w for w in json.loads(cap2b.out)["warnings"] if w["code"] == "stale_description_check"]
+    assert len(sd2b) == 1 and "advancing status" in sd2b[0]["message"], sd2b
+
+    # 2c. Uppercase PASS and CJK nouns/mixed clauses (无法/未登录/暂未推全但已合并/待确认：已合并) fire!
+    for adv_line in (
+        "QA staging smoke result: PASS.",
+        "支付无法加载问题已修复。",
+        "未登录弹窗已上线。",
+        "无报错已完成，无双扣已通过验证。",
+        "暂未推全但已合并。",
+        "待确认：已合并。",
+    ):
+        adv_case = base_text.replace(
+            "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+        ) + f"\n{adv_line}[^{batch_eid}]\n\n[^{batch_eid}]: orig\n"
+        (ws / rel).write_text(adv_case, encoding="utf-8")
+        capsys.readouterr()
+        code2c = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
+        cap2c = capsys.readouterr()
+        assert code2c == 0, (adv_line, cap2c.out)
+        sd2c = [w for w in json.loads(cap2c.out)["warnings"] if w["code"] == "stale_description_check"]
+        assert len(sd2c) == 1 and "advancing status" in sd2c[0]["message"], (adv_line, sd2c)
+
+    # 3. Same newer-date edit under bundle-source (attention) ONLY without pending->advancing transition -> silent!
+    (ws / rel).write_text(inline_src_body, encoding="utf-8")
+    capsys.readouterr()
+    code3 = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
+    cap3 = capsys.readouterr()
+    assert code3 == 0, cap3.out
+    assert not [w for w in json.loads(cap3.out)["warnings"] if w["code"] == "stale_description_check"]
+
+    # 4. Pending desc ("开发中，待终审") + advancing body ("已合并") warns even on bundle-source.
+    adv_body = base_text.replace(
+        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+    ) + f"\n该方案已合并并完成测试站验证。[^{batch_eid}]\n\n[^{batch_eid}]: orig\n"
+    (ws / rel).write_text(adv_body, encoding="utf-8")
+    capsys.readouterr()
+    code4 = cli.main(["validate", "--dir", str(ws), "--item", att_item, "--json"])
+    cap4 = capsys.readouterr()
+    assert code4 == 0, cap4.out
+    sd4 = [w for w in json.loads(cap4.out)["warnings"] if w["code"] == "stale_description_check"]
+    assert len(sd4) == 1 and sd4[0]["path"] == rel, sd4
+
+    # 5. Syncing description silences stale_description_check cleanly.
+    synced = adv_body.replace(
+        "description: 据 WAIO-2006 记录（截至 2026-12-19）：模板方案在开发中，待终审。",
+        "description: 据 WAIO-2006 记录（截至 2026-12-22）：模板方案已合并并完成测试站验证。",
+    )
+    (ws / rel).write_text(synced, encoding="utf-8")
+    capsys.readouterr()
+    code5 = cli.main(["validate", "--dir", str(ws), "--item", ext_item, "--json"])
+    cap5 = capsys.readouterr()
+    assert code5 == 0, cap5.out
+    assert not [w for w in json.loads(cap5.out)["warnings"] if w["code"] == "stale_description_check"]
+
+    # 6. Year-rollover: today=2027-01-03, desc has 12-28 (2026-12-28), body adds 01-02 (2027-01-02).
+    base_dec = base_text.replace("截至 2026-12-19", "截至 12-28").replace("开发中，待终审", "记录稳定边界")
+    seed_existing(rel, base_dec)
+    jan_body = base_dec.replace(
+        "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+    ) + f"\n01-02 补充新读数窗口。[^{batch_eid}]\n\n[^{batch_eid}]: WAIO-2006\n"
+    (ws / rel).write_text(jan_body, encoding="utf-8")
+    monkeypatch.setattr(ws_cli, "_today_utc", lambda: date(2027, 1, 3))
+    capsys.readouterr()
+    code6 = cli.main(["validate", "--dir", str(ws), "--item", ext_item, "--json"])
+    cap6 = capsys.readouterr()
+    assert code6 == 0, cap6.out
+    sd6 = [w for w in json.loads(cap6.out)["warnings"] if w["code"] == "stale_description_check"]
+    assert len(sd6) == 1 and "2027-01-02" in sd6[0]["message"] and "2026-12-28" in sd6[0]["message"], sd6
+
+    # 7. ISO-8601 timestamps, sentence-final MM-DD., and MM-DD..MM-DD ranges all extract cleanly.
+    base_iso = (
+        base_text.replace("截至 2026-12-19", "截至 2026-12-19T08:00:00Z")
+        .replace("开发中，待终审", "记录稳定边界")
+    )
+    seed_existing(rel, base_iso)
+    monkeypatch.setattr(ws_cli, "_today_utc", lambda: date(2026, 12, 23))
+    for sample_line, expected_date in (
+        ("Follow-up snapshot recorded at 2026-12-22T14:30:00Z.", "2026-12-22"),
+        ("Follow-up readout added on 12-22.", "2026-12-22"),
+        ("12-22: 补充说明，日期:12-20。", "2026-12-22"),
+        ("Window covers 12-20..12-21 with stable baseline.", "2026-12-21"),
+    ):
+        body = base_iso.replace(
+            "sources:\n", f"sources:\n  - id: {batch_eid}\n    resource: evidence:packet\n", 1,
+        ) + f"\n{sample_line}[^{batch_eid}]\n\n[^{batch_eid}]: WAIO-2006\n"
+        (ws / rel).write_text(body, encoding="utf-8")
+        capsys.readouterr()
+        code7 = cli.main(["validate", "--dir", str(ws), "--item", ext_item, "--json"])
+        cap7 = capsys.readouterr()
+        assert code7 == 0, (sample_line, cap7.out)
+        sd7 = [w for w in json.loads(cap7.out)["warnings"] if w["code"] == "stale_description_check"]
+        assert len(sd7) == 1 and expected_date in sd7[0]["message"], (sample_line, sd7)

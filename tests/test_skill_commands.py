@@ -747,3 +747,26 @@ def test_installed_maintainer_skill_forbids_time_excuse_skip_and_documents_perma
 
     hard = maint_md.split("## 6. Hard prohibitions", 1)[1]
     assert "maint skip" in hard and "timeout" in hard and "deadline" in hard.lower()
+
+
+def test_installed_maintainer_skill_documents_title_description_selfchecks_and_batch_full(tmp_path: Path) -> None:
+    """2026-12-23 (0.3.86): writer-protected title assertions (47.3%) and unsynced descriptions (27.4%)
+    drove the first-audit pass drop while runaway batches exceeded BATCH_TARGET_MAX=6. The installed
+    skill must document `batch_full` (6 open items / 16 changed files), writer-protected `title` +
+    `--allow-retype` + `description` sync in §3.3, and `title_evidence_boundary` / `stale_description_check`
+    / `title_warning` in §3.4 within the 310-line skill budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+
+    claim = _section(maint_md, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch_full" in claim and "6 open items" in claim and "16 changed files" in claim
+
+    curate = _section(maint_md, "### 3.3 Curate in the workspace", "\n### 3.4 Validate, propose, fix")
+    assert "writer-protected" in curate and "--allow-retype" in curate and "stale `description`" in curate
+
+    validate = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "title_evidence_boundary" in validate and "stale_description_check" in validate
+    assert "title_warning" in validate and "evergreen_short_stale_after" in validate
