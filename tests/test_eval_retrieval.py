@@ -1,11 +1,14 @@
 """Tests for the golden retrieval regression evaluator."""
 from __future__ import annotations
 
+import ast
+import datetime
 import importlib.util
 import io
 import json
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "eval_retrieval.py"
 SUITE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "golden_retrieval_solvely.json"
@@ -695,3 +698,54 @@ def test_evaluate_expiring_soon_14d_covers_expect_and_top3_without_changing_gate
     assert "Expiring within 14d (2):" in out
     assert "metrics/soon.md" in out and "expect_any+top3#1" in out
     assert "metrics/unseen-soon.md" in out and "expect_any)" in out
+
+
+def test_eval_retrieval_source_forbids_python311_datetime_utc() -> None:
+    """scripts/eval_retrieval.py runs under macOS /usr/bin/python3 (3.9.6) in LaunchAgent auto_deploy:
+    it must never reference Python 3.11+ datetime.UTC."""
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"), filename=str(SCRIPT))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "UTC":
+            if isinstance(node.value, ast.Name) and node.value.id == "datetime":
+                raise AssertionError(f"scripts/eval_retrieval.py:{node.lineno} uses Python 3.11+ datetime.UTC")
+        if isinstance(node, ast.ImportFrom) and node.module == "datetime":
+            imported = {alias.name for alias in node.names}
+            assert "UTC" not in imported, f"scripts/eval_retrieval.py:{node.lineno} imports Python 3.11+ UTC"
+
+
+def test_eval_retrieval_runs_under_py39_datetime_shim(monkeypatch) -> None:
+    """evaluate() must run cleanly when datetime lacks Python 3.11+ datetime.UTC."""
+    py39_datetime = SimpleNamespace(
+        date=datetime.date,
+        datetime=datetime.datetime,
+        timezone=datetime.timezone,
+    )
+    monkeypatch.setattr(MOD, "datetime", py39_datetime)
+
+    soon_str = (datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(days=3)).isoformat()
+    cases = [{"domain": "ops", "query": "q_py39", "expect_any": ["risks/soon-py39.md"]}]
+
+    def searcher(_query: str, _k: int) -> tuple[list[dict], int]:
+        return [
+            {
+                "path": "risks/soon-py39.md",
+                "status": "stable",
+                "freshness": "fresh",
+                "stale_on": soon_str,
+            }
+        ], 1
+
+    report = MOD.evaluate(cases, searcher)
+    assert report["recall_at_3"] == 1.0
+    assert report["expiring_soon_14d"] == [
+        {
+            "query": "q_py39",
+            "domain": "ops",
+            "path": "risks/soon-py39.md",
+            "stale_on": soon_str,
+            "days_remaining": 3,
+            "freshness": "fresh",
+            "roles": ["expect_any", "top3"],
+            "rank": 1,
+        }
+    ]

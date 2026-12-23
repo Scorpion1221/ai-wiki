@@ -269,7 +269,8 @@ def evaluate(
     meta_cache: dict[str, dict[str, str] | None] = {}
     all_exp_stale_queries: list[str] = []
     expiring_soon: list[dict] = []
-    ref_today = today if today is not None else datetime.datetime.now(datetime.UTC).date()
+    # Use datetime.timezone.utc (not Python 3.11+ datetime.UTC) so system Python 3.9 can run this script.
+    ref_today = today if today is not None else datetime.datetime.now(datetime.timezone.utc).date()  # noqa: UP017
 
     for case in cases:
         query = case["query"]
