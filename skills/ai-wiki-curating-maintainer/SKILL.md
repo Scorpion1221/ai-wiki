@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.84 -->
+<!-- ai-wiki:version 0.3.85 -->
 
 # AI Wiki Curating Maintainer
 
@@ -110,7 +110,11 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   adds QA failures or untested paths, metric denominator or significance boundaries, a distinct root
   cause, or a release/fallback gate; before skipping an issue window holding only a status change,
   `add-evidence issue:<id>` for its history. Never loosen skip or `duplicate_of` judgment to drain
-  a large `ready` queue: unfinished items wait for the next run.
+  a large `ready` queue: unfinished items wait for the next run. `maint skip` **permanently closes**
+  the item (it never returns to the queue; skipping `audit_unverified`/`audit_held` permanently parks
+  the page unverified) and is refused with exit `2` (`skip_time_excuse`) when `--note` cites lack of
+  time, deadline pressure, or deferral to a later run: use `maint park --class timeout` (or `--class context`)
+  when short on time, or call `maint end` directly once `<=10` min (`[WRAP UP]`) remain.
 - Too large for one pass (too much to read, or more than 20 concept files to change):
   `ai-wiki -b "$bundle" maint split <item> --group <file>,<file> --group <file>`, 2 to 20 groups
   placing every file of the item exactly once.
@@ -268,7 +272,7 @@ ai-wiki -b "$bundle" maint end --run "$run" --format md > "${TMPDIR:-/tmp}/ai-wi
 ```
 
 `end` releases the lease and renders the report from the writer's receipts (exit `0`; `3` new
-needs_human items, still done; `4` never collected). Exit `2` (`premature_end`) means the CLI refused an early stop and kept the lease because work, budget and >10 min remain with no recorded unrecoverable fault: do not post that error or close the issue—run the printed `next` command and resume §3. Its first line ends `status=done` or
+needs_human items, still done; `4` never collected). Exit `2` (`premature_end`) means the CLI refused an early stop and kept the lease because work, budget and >10 min remain with no recorded unrecoverable fault: do not post that error or close the issue—run the printed `next` command and resume §3 (never burn time with `maint skip`). Its first line ends `status=done` or
 `status=blocked`: the issue status. Only append to that file (`cat >> … <<'EOF'`), at most 5
 lines on notable knowledge changes (concept paths, what changed, copies of a corrected claim left
 for later; never claim verification). Then:
@@ -294,7 +298,7 @@ file again.
 - No legacy or side writes: no `ai-wiki ingest`, `ai-wiki maintain`, manifests, v4 checkpoints,
   `admin` verbs, token or `~/.ai-wiki/config.json` edits; write `cfg` only as the prompt gives it.
 - No hand-written evidence, no copied secrets, no `stale_after` extension without outside evidence.
-- Never wrap `maint next` + `maint skip` or `maint park` in a `for`/`while` shell loop (to drain budget or wait for exit 11), and never bulk-skip `stale` items with repeated/boilerplate `--note`.
+- Never wrap `maint next` + `maint skip` or `maint park` in a `for`/`while` shell loop (to drain budget or wait for exit 11), never bulk-skip `stale` items with repeated/boilerplate `--note`, and never call `maint skip` for lack of time, deadline pressure, or to defer work to a later run (use `maint park --class timeout` or wait for `<=10` min `[WRAP UP]`).
 - Never end a turn with a plain-text progress update without a tool call before `maint end` + issue close (even after context compaction; never discard stderr with `2>/dev/null` on loop verbs), and never voluntarily call `maint end` early while budget, `ready > 0`, and >10 min remain.
 - No subagents, child issues, background model processes, or monitoring, polling and retries
   of your own. A deterministic watchdog pages humans.
