@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.85 -->
+<!-- ai-wiki:version 0.3.86 -->
 
 # AI Wiki Curating Maintainer
 
@@ -75,7 +75,7 @@ Read `$WS/SCHEMA.md` and `$WS/purpose.md` once per run. Then repeat until §3.1 
 - Exit `10` (queue empty) or `11` (`--max-items`, `--deadline`, or `tail_park_limit` spent): propose any open batch first, then go to §5.
 - Exit `12`: the workspace holds edits. With an `item`, finish it (§3.4) or park it; without
   one, rerun the §2 `begin` command, which resets the workspace.
-- **Batch.** The writer's cost per changeset is fixed (~65 s/commit), so default to batching 3 to 6 items whenever `ready > 0` and budget remains (and under high backlog `ready >= 100`, `propose` enforces `>= 3` items via exit `2` `batch_required`, keeping your edits): use `batch.source_id` from `maint next` as the one shared `<eid>` across all concepts touched in the batch, follow `batch_hint` from `maint next`/`validate` (even after context compaction), and run `maint next --batch --json` to claim the next item while keeping your edits, then pass one `--item` per batch item. Every batch item needs evidence of its own (attention/triage needs `add-evidence` first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a batch under 20 changed files and at most 3 deprecations; on an unfixable refusal, `maint park` the named item and propose the rest. Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop: inspect each item individually.
+- **Batch.** The writer's cost per changeset is fixed (~65 s/commit), so default to batching 3 to 6 items whenever `ready > 0` and budget remains (under high backlog `ready >= 100`, `propose` enforces `>= 3` items via exit `2` `batch_required`, keeping your edits; `maint next --batch` caps at 6 open items or 16 changed files via exit `2` `batch_full`): use `batch.source_id` from `maint next` as the one shared `<eid>` across all concepts touched in the batch, follow `batch_hint` from `maint next`/`validate` (even after context compaction), and run `maint next --batch --json` to claim the next item while keeping your edits, then pass one `--item` per batch item. Every batch item needs evidence of its own (attention/triage needs `add-evidence` first). Skip or park a batch item whenever triage says so; the others keep their edits. Keep a batch under 20 changed files and at most 3 deprecations; on an unfixable refusal, `maint park` the named item and propose the rest. Never wrap `maint next` + `maint skip` in a `for`/`while` shell loop: inspect each item individually.
 
 ### 3.2 Triage
 
@@ -192,11 +192,7 @@ Follow okf-knowledge-curator in its remote maintainer mode. One changeset (singl
   or launch/pre-archive page superseded by a newer readout or archive/rollout decision (except
   rolling/daily readout snapshots retired nightly by `ai-wiki-retire`, or when `deprecations_remaining`
   is `0`) — is deprecated with `--deprecate` (§3.4), never left `stable`.
-- Before `validate`, reread each changed sentence, title and description for the auditor's top four
-  refusals: (1) a report or bounded check stated as fact: the sentence itself says who reported it,
-  a footnote is not enough, and a title or description never states a reported claim as bare fact,
-  or a dev/test-only mock or code-only read as an unqualified production fact (a review cannot retitle); (2) merged or
-  done stated as live or effective; (3) a later comment or `related` source that corrects or retracts it; (4) a number whose unit, window or population differs from the evidence.
+- Before `validate`, reread each changed sentence AND every touched concept's `title` and `description` (existing pages included, not only new ones) for the auditor's top four refusals: (1) a report or bounded check stated as fact: the sentence itself says who reported it, a footnote is not enough, and a title or description never states a reported claim as bare fact, or a dev/test-only mock or code-only read as an unqualified production fact (a review cannot retitle—`title` is writer-protected so Auditor must mark `unverified`: never put unattributed agent reports, metrics, or bare `上线`/`已上生产`/`线上可见`/`推全`/`验收已过`/`已决定`/`已锁定` in a new or retitled `title`; on updates, fix an overstated or outdated existing `title` with `--allow-retype <path>:<reason>`); (2) merged or done stated as live or effective; (3) a stale `description` not synced to the body's latest date/status/scope, or a later comment / `related` source that corrects or retracts it; (4) a number whose unit, window or population differs from the evidence.
 
 ### 3.4 Validate, propose, fix
 
@@ -237,7 +233,7 @@ with a true reason; `path_forbidden`, `service_owned_path`, `delete_forbidden` d
 change; `too_large` shorten the concept or split the item; `notice_not_evidence` add evidence
 (§3.2) and cite it; `stale_after_needs_new_evidence` keep `stale_after` as it was, or add a Git file
 or an issue. `secret_detected` never echoes the value: remove it from your text; if the rule matched
-the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning. `evergreen_short_stale_after`: non-blocking warning on `Decision`/`Contract`/`Data Source`/`Hub` with `stale_after <= generated + 95d`—unless genuinely short-lived, omit `stale_after` (180d default) or extend to `+180d` and re-validate before `propose` (do not strip `warnings` when checking `validate`).
+the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning. Non-blocking `validate` warnings (also check `concept new` `title_warning`; never strip `warnings` when checking `validate`): `evergreen_short_stale_after` (omit `stale_after` for 180d default or use `+180d` on evergreen types unless genuinely short-lived), `title_evidence_boundary` (add attribution/framing to new or retitled `title`, or fix an overstated existing `title` with `--allow-retype`), and `stale_description_check` (sync unchanged `description` to match the body's newer date/status/boundary) — review and fix before `propose`.
 
 ```sh
 ai-wiki -b "$bundle" maint park <item> --class model_output --detail "<codes, what failed>"
