@@ -725,3 +725,25 @@ def test_installed_maintainer_skill_documents_evergreen_short_stale_after_warnin
     propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
     assert "evergreen_short_stale_after" in propose_section
     assert "+180d" in propose_section and "warnings" in propose_section
+
+
+def test_installed_maintainer_skill_forbids_time_excuse_skip_and_documents_permanent_close(tmp_path: Path) -> None:
+    """2026-12-22 (0.3.85): WAIO-10040 hit premature_end and skipped 10 attention items with deadline
+    excuses believing 'They are back in the queue', permanently parking 6 pages. The installed skill
+    must explicitly state that maint skip permanently closes items / parks unverified pages, document
+    the CLI exit-2 `skip_time_excuse` guard, and direct to `maint park --class timeout` within <=310 lines."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+
+    triage = _section(maint_md, "### 3.2 Triage", "\n### 3.3 Curate in the workspace")
+    assert "permanently closes" in triage.lower()
+    assert "skip_time_excuse" in triage and "maint park" in triage and "--class timeout" in triage
+
+    end_section = _section(maint_md, "## 5. End and report", "\n## 6. Hard prohibitions")
+    assert "maint skip" in end_section and "premature_end" in end_section
+
+    hard = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint skip" in hard and "timeout" in hard and "deadline" in hard.lower()
