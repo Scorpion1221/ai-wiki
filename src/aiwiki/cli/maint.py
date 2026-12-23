@@ -781,8 +781,10 @@ def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: in
         if open_count < BATCH_TARGET_MAX:
             sid_part = f" (`{source_id}`)" if (source_id and reuse_source_id) else ""
             return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}): "
-                    f"propose now or run `{cmd}` with the same batch evidence id{sid_part}.")
-        return None
+                    f"propose now or run `{cmd}` with the same batch evidence id{sid_part}; "
+                    "verify every touched title & description.")
+        return (f"Batch full ({open_count}/{BATCH_TARGET_MAX}, ready={ready}): "
+                "validate and propose now (verify every touched title & description) before claiming more.")
     if phase == "validate":
         if open_count < BATCH_TARGET_MIN:
             guard_note = f"; propose requires >={eff_min} items under high backlog" if high_backlog else ""
@@ -1813,14 +1815,17 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
     changed = workspace.changes(root, workspace.load(root))[0]
     pending = workspace.conflicts(root)
     if (changed or pending) and not batch:
-        held = _held(state["bundle"], state["run"])
+        held_all = _held_all(state["bundle"], state["run"])
+        held = held_all[0] if held_all else None
         if held:
             last_ready = state.get("last_ready")
             rem_s_dirty = _remaining_seconds(state.get("deadline"))
             batch_add = ""
+            open_existing = _reconcile_open(state.get("open_items"), held_all)
             if (isinstance(last_ready, int) and not isinstance(last_ready, bool)
                     and last_ready > 0 and _has_budget(state)
-                    and rem_s_dirty is not None and rem_s_dirty > MAINT_END_MARGIN_S):
+                    and rem_s_dirty is not None and rem_s_dirty > MAINT_END_MARGIN_S
+                    and len(open_existing) < BATCH_TARGET_MAX and len(changed) < BATCH_MAX_FILES):
                 bname = state.get("bundle")
                 bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
                 tail = _state_dir_tail(state_dir)
@@ -1858,6 +1863,29 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
             return BUDGET, {"stopped": stop, **stop_extra, "taken": len(state["taken"]),
                             "max_items": state["max_items"], "deadline": state["deadline"], "next": end_cmd,
                             **({"closed": closed} if closed else {})}
+        if batch and (len(state.get("open_items") or ()) >= BATCH_TARGET_MAX or len(changed) >= BATCH_MAX_FILES):
+            open_batch = _reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
+            if open_batch != (state.get("open_items") or []):
+                state["open_items"] = open_batch
+                _save_run(state_dir, state)
+            if open_batch and (len(open_batch) >= BATCH_TARGET_MAX or len(changed) >= BATCH_MAX_FILES):
+                val_cmd, prop_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[:2]
+                why = (f"{len(open_batch)}/{BATCH_TARGET_MAX} open items"
+                       if len(open_batch) >= BATCH_TARGET_MAX
+                       else f"{len(changed)}/{BATCH_MAX_FILES} changed files")
+                raise MaintError(
+                    f"batch is full ({why}); validate and propose open items before claiming more",
+                    USAGE,
+                    detail={
+                        "code": "batch_full",
+                        "open_items": open_batch,
+                        "max_items": BATCH_TARGET_MAX,
+                        "changed_files": len(changed),
+                        "max_files": BATCH_MAX_FILES,
+                        "next": val_cmd,
+                        "then": prop_cmd,
+                    },
+                )
         answer = _call("POST", "/maint/items/next", bundle=state["bundle"], run=state["run"],
                        params={"more": "true"} if batch else None)[1]
         item = answer.get("item")

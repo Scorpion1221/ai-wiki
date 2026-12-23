@@ -1622,10 +1622,11 @@ def test_batch_hint_respects_size_deprecation_budget_and_stale_cleanup_edges(loo
                               state_dir=maint.cli._STATE_DIR.expanduser().resolve())
     assert h_prop and str(st) in h_prop, h_prop
 
-    # Open batch sizes 3..5 in next phase suggest propose-or-claim; size 6 suppresses both hint & commands --batch.
+    # Open batch sizes 3..5 in next phase suggest propose-or-claim; size 6 emits full-batch cue & drops --batch cmd.
     h_mid = maint._batch_hint_text(base_state, st, open_count=4, ready=12, phase="next")
     assert h_mid and "propose now or run" in h_mid and str(st) in h_mid, h_mid
-    assert maint._batch_hint_text(base_state, st, open_count=6, ready=12, phase="next") is None
+    h_full = maint._batch_hint_text(base_state, st, open_count=6, ready=12, phase="next")
+    assert h_full and "Batch full (6/6" in h_full and "validate and propose now" in h_full, h_full
     cmds_5 = maint._commands(base_state, st, "it_1", open_items=[f"it_{i}" for i in range(5)], ready=12)
     cmds_6 = maint._commands(base_state, st, "it_1", open_items=[f"it_{i}" for i in range(6)], ready=12)
     assert any("maint next --batch" in c for c in cmds_5)
@@ -3585,3 +3586,85 @@ def test_skip_time_excuse_regex_boundaries_performance_and_rem_label(monkeypatch
         assert expected_label in str(exc_info.value), (rem_s, str(exc_info.value))
         assert exc_info.value.detail["remaining_s"] == rem_s
         assert exc_info.value.detail["remaining_min"] == rem_s // 60
+
+
+def test_maint_next_batch_enforces_upper_cap_and_updates_batch_hints(loop, capsys) -> None:
+    """2026-12-23: keep 3..6 batching throughput intact while enforcing BATCH_TARGET_MAX (6) and
+    BATCH_MAX_FILES (16) in maint next --batch (exit 2 batch_full), and prompting title/description
+    verification at 3..5 items and explicit full-batch stop at 6 items."""
+    st = Path(loop["st"])
+    ids = [enqueue(loop, f"repo:bcap#{i}", f"Batch cap item {i}.\n") for i in range(1, 9)]
+    code, bg = wiki_json(capsys, "maint", "begin", "--run", "R-BCAP", "--max-items", "20", "--deadline", "150m",
+                         "--only", "inbox", "--state-dir", str(st), "--config", loop["config"])
+    assert code == 0, bg
+    ws = Path(bg["workspace"])
+
+    # Claim 1..6 items; verify batch_hint wording (direct + via _batch_hint_text when temp paths exceed BRIEF_BYTES).
+    claimed: list[str] = []
+    for idx in range(1, maint.BATCH_TARGET_MAX + 1):
+        args = (["maint", "next", "--state-dir", str(st)]
+                if idx == 1 else ["maint", "next", "--batch", "--state-dir", str(st)])
+        code, res = wiki_json(capsys, *args)
+        assert code == 0, (idx, res)
+        claimed.append(res["item"])
+        if idx == 1:
+            # Dirty workspace once to verify edits stay intact through batch_full refusal.
+            (ws / PROBE).parent.mkdir(parents=True, exist_ok=True)
+            (ws / PROBE).write_text("<!-- batch-edit -->\n", encoding="utf-8")
+        st_now = json.loads((maint.run_dir(st, "R-BCAP") / "run.json").read_text(encoding="utf-8"))
+        hint_now = maint._batch_hint_text(st_now, st, open_count=idx, ready=res["ready"], phase="next")
+        if maint.BATCH_TARGET_MIN <= idx < maint.BATCH_TARGET_MAX:
+            assert hint_now and "propose now or run" in hint_now.lower()
+            assert "title" in hint_now.lower() and "description" in hint_now.lower(), hint_now
+        if idx == maint.BATCH_TARGET_MAX:
+            assert hint_now and "batch full" in hint_now.lower() and "6/6" in hint_now, hint_now
+            assert not any("--batch" in c for c in res["commands"]), res["commands"]
+
+    # 7th --batch claim MUST be refused with exit 2 (batch_full), keeping edits & 7th item unclaimed, no active_fault.
+    code7, err7 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", str(st))
+    assert code7 == maint.USAGE, (code7, err7)
+    detail7 = err7.get("detail") or {}
+    assert detail7.get("code") == "batch_full", err7
+    assert detail7.get("open_items") == claimed
+    assert detail7.get("max_items") == maint.BATCH_TARGET_MAX
+    assert "ai-wiki validate" in detail7.get("next", "") and "ai-wiki propose" in detail7.get("then", ""), detail7
+    assert "<!-- batch-edit -->" in (ws / PROBE).read_text(encoding="utf-8")
+    run_state = json.loads((maint.run_dir(st, "R-BCAP") / "run.json").read_text(encoding="utf-8"))
+    assert "active_fault" not in run_state and len(run_state["taken"]) == maint.BATCH_TARGET_MAX
+
+    # Dirty `maint next` (without --batch) at 6 open items returns DIRTY without suggesting --batch.
+    code_dirty, dirty_res = wiki_json(capsys, "maint", "next", "--state-dir", str(st))
+    assert code_dirty == maint.DIRTY and "maint next --batch" not in dirty_res.get("error", ""), dirty_res
+
+    # Skipping 1 of the 6 open items drops open count to 5 -> --batch works again for item #7.
+    code_sk, _ = wiki_json(
+        capsys, "maint", "skip", claimed[-1], "--reason", "no_durable_knowledge", "--state-dir", str(st),
+    )
+    assert code_sk == 0
+    code_ok, res7 = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", str(st))
+    assert code_ok == 0 and res7["batch"]["size"] == maint.BATCH_TARGET_MAX, res7
+
+    # Budget exhaustion at 6 open items still returns BUDGET (11) with propose_first=True (not batch_full).
+    run_file = maint.run_dir(st, "R-BCAP") / "run.json"
+    st_mod = json.loads(run_file.read_text(encoding="utf-8"))
+    st_mod["max_items"] = len(st_mod["taken"])
+    run_file.write_text(json.dumps(st_mod, indent=1), encoding="utf-8")
+    code_bud, bud_res = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", str(st))
+    assert code_bud == maint.BUDGET and bud_res.get("propose_first") is True, (code_bud, bud_res)
+
+    # Restore budget and test BATCH_MAX_FILES (16 changed files with <6 open items) triggers batch_full too.
+    st_mod["max_items"] = 20
+    run_file.write_text(json.dumps(st_mod, indent=1), encoding="utf-8")
+    for extra_id in list(res7["batch"]["open"])[2:]:
+        rc_sk = wiki_json(
+            capsys, "maint", "skip", extra_id, "--reason", "no_durable_knowledge", "--state-dir", str(st),
+        )[0]
+        assert rc_sk == 0
+    (ws / "features").mkdir(exist_ok=True)
+    for n in range(maint.BATCH_MAX_FILES):
+        (ws / "features" / f"bulk-{n:02d}.md").write_text(f"# file {n}\n", encoding="utf-8")
+    code_f, err_f = wiki_json(capsys, "maint", "next", "--batch", "--state-dir", str(st))
+    assert code_f == maint.USAGE and (err_f.get("detail") or {}).get("code") == "batch_full", (code_f, err_f)
+    assert (err_f.get("detail") or {}).get("changed_files", 0) >= maint.BATCH_MAX_FILES
+    assert len(json.loads(run_file.read_text(encoding="utf-8"))["taken"]) == maint.BATCH_TARGET_MAX + 1
+    assert set(ids) - set(json.loads(run_file.read_text(encoding="utf-8"))["taken"])
