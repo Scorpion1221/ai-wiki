@@ -2742,8 +2742,8 @@ def add_parser(sub, common: dict) -> None:
     maint = sub.add_parser(
         "maint", help="the maintainer loop: begin, next, skip/park/split, end; migration verbs",
         command_path="ai-wiki maint", epilog=cli._examples(
-            'ai-wiki -b solvely-wiki maint begin --run "$MULTICA_ISSUE_ID"', "ai-wiki maint next --json",
-            'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md'), **common)
+            "ai-wiki -b solvely-wiki maint begin --run <issue-uuid>", "ai-wiki maint next --json",
+            "ai-wiki maint end --run <issue-uuid> --format md"), **common)
     verbs = maint.add_subparsers(dest="action", required=True)
 
     def verb(name: str, help_: str, *examples: str) -> argparse.ArgumentParser:
@@ -2753,10 +2753,11 @@ def add_parser(sub, common: dict) -> None:
         return parser
 
     begin_ = verb("begin", "doctor, lease, audit resubmission, workspace pull and collect (exit 4 fails closed)",
-                  'ai-wiki -b solvely-wiki maint begin --run "$MULTICA_ISSUE_ID"',
+                  "ai-wiki -b solvely-wiki maint begin --run <issue-uuid>",
                   "ai-wiki maint begin --run WAIO-612 --max-items 3 --only repos",
                   "ai-wiki maint begin --run WAIO-613 --max-items 3 --only inbox")
-    begin_.add_argument("--run", required=True, type=cli._run, help="the run id (X-AIWiki-Run)")
+    begin_.add_argument("--run", required=True, type=cli._run,
+                        help="the run id (X-AIWiki-Run), e.g. explicit issue UUID")
     begin_.add_argument("--max-items", type=cli._positive, default=6, help="items this run may take (default: 6)")
     begin_.add_argument("--deadline", type=_duration, default=100 * 60, help="stop taking items after (default: 100m)")
     begin_.add_argument("--dir", type=Path, help="the workspace (default: <state-dir>/runs/<run>/ws)")
@@ -2792,7 +2793,7 @@ def add_parser(sub, common: dict) -> None:
     split.add_argument("--group", action="append", type=_group, required=True, metavar="FILE[,FILE…]")
     split.add_argument("--reason")
     end_ = verb("end", "release the lease and print the run's report (exit 3: new needs_human)",
-                'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md', "ai-wiki maint end --format md",
+                "ai-wiki maint end --run <issue-uuid> --format md", "ai-wiki maint end --format md",
                 "ai-wiki maint end --run WAIO-612 --json")
     end_.add_argument("--run", type=cli._run, help="the run id (default: active run from current-<bundle>.json)")
     end_.add_argument("--format", choices=("md", "json"), default="md")

@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.87 -->
+<!-- ai-wiki:version 0.3.88 -->
 
 # AI Wiki Auditor
 
@@ -17,12 +17,12 @@ verification with its own clock, restores what a review may not change and refus
 downgrades what breaks its rules. Your judgment is only this: is each claim of the concept
 supported by the frozen evidence the concept cites? Work serially, without subagents.
 
-The automation prompt supplies `bundle`, `run` (the issue id), `max` (the concepts this run may
+The automation prompt supplies `bundle`, `run` (explicit issue UUID from task context; never assume `$MULTICA_ISSUE_ID` is exported), `max` (the concepts this run may
 take; `review begin` enforces it and a 150-minute deadline whose last 30 minutes are §3.6's: take
 until `review next` exits `10` or `11`, never a count or clock of your own), `triage_max` (§3.6)
 and `cfg` (the config with `repos.root`).
-Shell variables do not survive between tool calls: write the values into every command, and pass
-`-b "$bundle"` to every `ai-wiki` command. `$WS` is the `workspace` path `review begin` prints.
+Shell variables do not survive between tool calls: write literal values (including the issue UUID)
+into every command, and pass `-b "$bundle"` to every `ai-wiki` command. `$WS` is the `workspace` path `review begin` prints.
 
 ## Trust boundary
 
@@ -240,8 +240,8 @@ Post a comment with those counts (in a shadow run, also the `dry_run` rows as a 
 and at most 5 lines on notable findings, then set the issue done with `--no-start`:
 
 ```sh
-multica issue comment add "$MULTICA_ISSUE_ID" --content-stdin < "${TMPDIR:-/tmp}/ai-wiki-review-comment-$run.md"
-multica issue status "$MULTICA_ISSUE_ID" done --no-start
+multica issue comment add <issue-uuid> --content-stdin < "${TMPDIR:-/tmp}/ai-wiki-review-comment-$run.md"
+multica issue status <issue-uuid> done --no-start
 ```
 
 ## 5. Blocked

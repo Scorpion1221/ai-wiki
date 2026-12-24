@@ -6,18 +6,18 @@
 
 ## 第 0 步：等本轮 Maintainer 结束（每次运行最先做，在 doctor 之前）
 
-1. 看本 issue 的评论（`multica issue comment list "$MULTICA_ISSUE_ID" --output json`）：已经有你发的「等 Maintainer … 结束后自动开始」，说明这次运行是唤醒来的，直接进入下面的流程。
+1. 看本 issue 的评论（`multica issue comment list <issue-uuid> --output json`，`<issue-uuid>` 从当前任务上下文读取本 issue 的显式 UUID，严禁使用未导出的 `$MULTICA_ISSUE_ID`）：已经有你发的「等 Maintainer … 结束后自动开始」，说明这次运行是唤醒来的，直接进入下面的流程。
 2. 否则 `multica autopilot runs 5c80732b-67a6-4e33-ba22-c620a94e27c1 --output json` 取第一条（最新一轮 Maintainer）的 `issue_id`；取不到就直接进入下面的流程。取到了再 `multica issue get <issue_id> --output json` 看 `status`：
    - `done`、`cancelled` 或 `blocked`：直接进入下面的流程。
    - 其他：执行
-     `multica issue wakeup create "$MULTICA_ISSUE_ID" --until-issue <issue_id> --until-issue-state ended --expires-in 6h --on-timeout wake --instruction "本轮 Maintainer 已结束（或已等满 6 小时）：按本 issue 描述做完整审计"`，
+     `multica issue wakeup create <issue-uuid> --until-issue <issue_id> --until-issue-state ended --expires-in 6h --on-timeout wake --instruction "本轮 Maintainer 已结束（或已等满 6 小时）：按本 issue 描述做完整审计"`，
      成功后只发一行评论「等 Maintainer <identifier> 结束后自动开始」，然后结束本次运行：不跑 ai-wiki，不改 issue 状态（设成 done 会让唤醒失效）。wakeup create 失败时不要等，直接进入下面的流程。
 
 ## 参数
 
 ```sh
 bundle=solvely-wiki                        # 每条 ai-wiki 命令都带 -b "$bundle"
-run="$MULTICA_ISSUE_ID"
+run=<issue-uuid>                           # 从当前任务上下文直接读取本 issue 的显式 UUID，严禁使用未导出的 $MULTICA_ISSUE_ID
 max=100                                    # 每次最多审 100 个概念，每个 changeset 最多 5 条
 triage_max=150                             # 之后最多复核 150 个 Maintainer 的 skip/duplicate（Skill §3.6）
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json" # 只读其中的 repos.root（Maintainer 每次运行写入），用来在本机重读 Git 证据
@@ -41,6 +41,6 @@ cfg="$HOME/.ai-wiki/maint-solvely-wiki.json" # 只读其中的 repos.root（Main
 
 - 先 `review submit` 和 `review triage submit` 把所有结论送出，`review end --json` 里的 `unsubmitted` 和 `triage.unsubmitted` 都必须为空。
 - writer 仍在 `AIWIKI_AUDIT=codex` 时（`review begin` 输出 `mode: codex`）这一轮是影子运行：`review submit` 只做 dry-run，不提交任何东西，照常走完流程即可。
-- 评论先贴 `review end` 的计数（英文，不翻译；影子运行再贴 `dry_run` 各行的 JSON 代码块，用来和 Codex 审计比对），再用中文补最多 5 行发现（概念路径和哪条主张不成立），然后 `multica issue status "$MULTICA_ISSUE_ID" done --no-start`。
+- 评论先贴 `review end` 的计数（英文，不翻译；影子运行再贴 `dry_run` 各行的 JSON 代码块，用来和 Codex 审计比对），再用中文补最多 5 行发现（概念路径和哪条主张不成立），然后 `multica issue status <issue-uuid> done --no-start`。
 - 只有预检或 `review begin` 退出 4 时 issue 设为 blocked 并写明失败的检查项。backlog 积压、unverified、被 drop 的条目都不阻塞，watchdog 负责告警。
 - 不要手工 POST、curl 或轮询 job；不创建子 agent 或子 issue；不运行 Git 改动 workspace。

@@ -1436,7 +1436,7 @@ def add_parser(sub, common: dict) -> None:
     review = sub.add_parser(
         "review", help="the auditor loop: begin, next, evidence, verdict, submit, end",
         command_path="ai-wiki review", epilog=cli._examples(
-            'ai-wiki -b solvely-wiki review begin --run "$MULTICA_ISSUE_ID"', "ai-wiki review next --json",
+            "ai-wiki -b solvely-wiki review begin --run <issue-uuid>", "ai-wiki review next --json",
             "ai-wiki review verdict metrics/x.md verified --note 'every figure is in S1'", "ai-wiki review submit"),
         **common)
     verbs = review.add_subparsers(dest="action", required=True)
@@ -1449,8 +1449,9 @@ def add_parser(sub, common: dict) -> None:
         return parser
 
     begin_ = verb("begin", "doctor, the auditor lease and a workspace (exit 4 fails closed)",
-                  'ai-wiki -b solvely-wiki review begin --run "$MULTICA_ISSUE_ID"')
-    begin_.add_argument("--run", required=True, type=cli._run, help="the run id (X-AIWiki-Run)")
+                  "ai-wiki -b solvely-wiki review begin --run <issue-uuid>")
+    begin_.add_argument("--run", required=True, type=cli._run,
+                        help="the run id (X-AIWiki-Run), e.g. explicit issue UUID")
     begin_.add_argument("--max", type=cli._positive, default=20, help="concepts this run may take (default: 20)")
     begin_.add_argument("--deadline", type=maint._duration, default=DEADLINE_S,
                         help="take no concept or triage item after this, from the first begin (default: 150m)")
@@ -1480,7 +1481,7 @@ def add_parser(sub, common: dict) -> None:
     send.add_argument("--dry-run", action="store_true", help="ask the writer's verdict; commit nothing")
     send.add_argument("--wait", type=cli._positive, default=600, help="seconds to follow a queued job (default: 600)")
     finish = verb("end", "release the lease and summarize the run (exit 2 refuses premature end)",
-                  'ai-wiki review end --run "$MULTICA_ISSUE_ID"')
+                  "ai-wiki review end --run <issue-uuid>")
     finish.add_argument("--run", required=True, type=cli._run)
     finish.add_argument("--early-reason",
                         help="unrecoverable service/runtime error reason to allow ending early")
