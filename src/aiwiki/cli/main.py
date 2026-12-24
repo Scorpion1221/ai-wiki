@@ -296,6 +296,17 @@ def _triple(value: str) -> tuple[str, str, str]:
 
 
 def _run(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise argparse.ArgumentTypeError(
+            "empty value (do not assume $MULTICA_ISSUE_ID is exported in the shell; "
+            "pass the explicit issue UUID or run id, 1-128 of A-Z a-z 0-9 _ . : @ / -)"
+        )
+    if stripped.startswith("$"):
+        raise argparse.ArgumentTypeError(
+            f"unexpanded shell variable {stripped!r} (do not assume $MULTICA_ISSUE_ID is exported in the shell; "
+            "pass the explicit issue UUID or run id, 1-128 of A-Z a-z 0-9 _ . : @ / -)"
+        )
     if not re.fullmatch(r"[\w.:@/-]{1,128}", value):
         raise argparse.ArgumentTypeError("1-128 of A-Z a-z 0-9 _ . : @ / -")
     return value

@@ -824,3 +824,46 @@ def test_installed_reader_skill_forbids_chained_search_and_preflight_on_capped_r
             continue
         verb, unknown = resolve(root, command)
         assert not unknown, f"ai-wiki/SKILL.md: {command!r} passes {unknown} that ai-wiki {verb} does not take"
+
+
+def test_installed_maint_and_auditor_skills_and_prompts_forbid_multica_issue_id_env_var(
+    root, tmp_path: Path
+) -> None:
+    """2026-12-24 (0.3.88): `$MULTICA_ISSUE_ID` is not exported in Multica shell runtimes (6/6
+    probes empty; 10/12 Opus 5.6 Maintainer runs and 7/12 Dec 22-23 Auditor issues tripped on it).
+    Installed skills and production/auditor prompts must never prescribe `"$MULTICA_ISSUE_ID"` in
+    run/multica commands and must direct agents to pass the explicit issue UUID from task context."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    auditor_md = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    assert len(auditor_md.splitlines()) <= 265
+
+    for label, text in (("ai-wiki-curating-maintainer", maint_md), ("ai-wiki-auditor", auditor_md)):
+        preamble = " ".join(text.split("## 1.", 1)[0].split())
+        assert "$MULTICA_ISSUE_ID" in preamble and "never assume" in preamble.lower(), label
+        assert "issue UUID" in preamble, label
+        assert '"$MULTICA_ISSUE_ID"' not in text, f"{label} still passes \"$MULTICA_ISSUE_ID\" in a command"
+        assert "multica issue comment add <issue-uuid>" in text, label
+        assert "multica issue status <issue-uuid>" in text, label
+
+    prod_prompt = (PROMPT.parent / "production-autopilot-prompt.md").read_text(encoding="utf-8")
+    aud_prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    for label, text in (("production-autopilot-prompt", prod_prompt), ("auditor-autopilot-prompt", aud_prompt)):
+        assert 'run="$MULTICA_ISSUE_ID"' not in text, label
+        assert '"$MULTICA_ISSUE_ID"' not in text, label
+        assert "run=<issue-uuid>" in text, label
+        assert "$MULTICA_ISSUE_ID" in text and "UUID" in text, label
+        for command in commands(text):
+            verb, unknown = resolve(root, command)
+            assert not unknown, f"{label}: {command!r} passes {unknown} that ai-wiki {verb} does not take"
+
+    assert "multica issue comment list <issue-uuid>" in aud_prompt
+    assert "multica issue wakeup create <issue-uuid>" in aud_prompt
+    assert "multica issue status <issue-uuid> done --no-start" in aud_prompt
+
+    ext_doc = (ROOT / "docs" / "external-agents.md").read_text(encoding="utf-8")
+    assert "the prompt's `$MULTICA_ISSUE_ID`" not in ext_doc
+    assert "<issue-uuid>" in ext_doc and "$MULTICA_ISSUE_ID" in ext_doc
