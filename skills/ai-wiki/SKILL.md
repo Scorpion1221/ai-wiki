@@ -7,7 +7,7 @@ description: >-
   Cite concept paths, enforce status/trust/freshness gates, and never invent facts that
   the CLI did not return.
 ---
-<!-- ai-wiki:version 0.3.86 -->
+<!-- ai-wiki:version 0.3.87 -->
 
 # ai-wiki — consult curated team knowledge
 
@@ -34,6 +34,9 @@ on with the installed version. A failed `ai-wiki update` → report it in one li
 install by hand; go on only if `ai-wiki skill` shows this file `current`, else stop blocked. Never
 update between `maint begin` or `review begin` and its `end` (the run holds a lease).
 Never copy skills by hand; an ai-wiki without `update` needs the install command above.
+On runtimes that cap command output around ~10 KB (such as Gemini's `run_command`), run
+`ai-wiki update --check` or `ai-wiki skill` in its own tool call rather than chaining it with
+`search` or `cat` (`ai-wiki update && hash -r` is fine alone).
 The token comes from `AIWIKI_TOKEN`, which wins over a saved token: never put a token in a
 command, chat or file. No token (`ai-wiki config show` has `token_source: null`) → stop and ask
 the user to set `AIWIKI_TOKEN`. No endpoint → ask the owner for the URL, then run:
@@ -94,6 +97,13 @@ treating bounded output as complete. Never rerun an identical command to confirm
 Reads already retry a restarting server for about 20 s (`$AIWIKI_RETRY_S`): an error after that is
 final for this run; report it in one line, never loop on it. Flags are never abbreviated (`--lim`
 is not `--limit`); a usage error (exit 2) lists the command's `valid_flags`: fix the flag from it.
+On runtimes that cap command output around ~10 KB (such as Gemini's `run_command`, which keeps the
+start and end and drops the middle), one default `ai-wiki search` is ~3–4 KB (safe alone), so
+chaining 2+ `ai-wiki` commands (`search`, `grep`, `ls`, `cat`, `links`, `update`, `skill`) or
+combining `ai-wiki` with other shell commands via `;`, `&&`, `||`, newlines, loops or `echo`
+quickly exceeds ~10 KB and drops middle results. There, run each `ai-wiki` command alone in its
+own tool call: issue separate parallel tool calls (or sequential single-command calls) when you
+need multiple searches or reads, and pass `--top-k 5` when a shorter search slice suffices.
 
 ### 3. Read the concept, then trace one hop
 
@@ -123,10 +133,11 @@ With `--section`, prefer the 1-based `--toc` index (`--section 2`) or single quo
 shell executes or expands before `ai-wiki` sees it.
 Some runtimes keep only part of a long command output (Gemini's `run_command` keeps about 10 KB, its
 start and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command
-alone in its own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When
-the tool says the output was truncated and saved to a file, read that file with your file-read tool
-in line ranges (printing it through the same shell tool cuts it again) before you use or cite the
-page; the runtime's preview alone is not the page.
+alone in its own tool call: one page per `cat` (including `--save`), no `&&`, `;`, `||`, newline,
+loop or `echo` chains (use separate parallel tool calls for multiple pages). When the tool says the
+output was truncated and saved to a file, read that file with your file-read tool in line ranges
+(printing it through the same shell tool cuts it again) before you use or cite the page; the
+runtime's preview alone is not the page.
 For identity, payment, experiment and attribution questions, and whenever experiment ↔ metric ↔
 decision/risk could change the answer, run `links` and read one relevant hop. Stop when the next hop adds nothing.
 
