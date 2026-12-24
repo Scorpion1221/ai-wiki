@@ -347,7 +347,8 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert "Gemini's `run_command`" in capped and "drops the middle" in capped
     # Scoped to those runtimes: an unconditional rule would also bind runtimes that keep the whole output.
     assert "There, run each `ai-wiki` command alone in its own tool call" in capped
-    assert "one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains" in capped
+    assert "one page per `cat` (including `--save`), no `&&`, `;`, `||`, newline, loop or `echo` chains" in capped
+    assert "separate parallel tool calls" in capped
     # How to read the saved file: printed through the same shell tool it is cut again (9 of 33 such opens).
     assert "read that file with your file-read tool in line ranges" in capped
     assert "printing it through the same shell tool cuts it again" in capped
@@ -357,7 +358,8 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert capped == (  # _section drops its heading ("Some runtimes keep only part of a long command output")
         "(Gemini's `run_command` keeps about 10 KB, its start "
         "and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command alone in its "
-        "own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When the tool says the "
+        "own tool call: one page per `cat` (including `--save`), no `&&`, `;`, `||`, newline, loop or `echo` chains "
+        "(use separate parallel tool calls for multiple pages). When the tool says the "
         "output was truncated and saved to a file, read that file with your file-read tool in line ranges (printing "
         "it through the same shell tool cuts it again) before you use or cite the page; the runtime's preview alone "
         "is not the page.")
@@ -770,3 +772,55 @@ def test_installed_maintainer_skill_documents_title_description_selfchecks_and_b
     validate = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
     assert "title_evidence_boundary" in validate and "stale_description_check" in validate
     assert "title_warning" in validate and "evergreen_short_stale_after" in validate
+
+
+def test_installed_reader_skill_forbids_chained_search_and_preflight_on_capped_runtimes(root, tmp_path: Path) -> None:
+    """2026-12-24 (0.3.87): 72h Gemini Multica backtest measured 127/891 truncated commands (14.3%):
+    standalone search had 0/118 cuts (max 4,401 B; 35 Golden queries 2,897-3,938 B), while 99.2%
+    (126/127) of cuts came from shell chains (chained_search_only 61, chained_cat_only 28,
+    search+cat 16, update/skill+read 9, ai-wiki+other shell 9). Even runs that read full SKILL.md
+    had 31 chained_search_only cuts because the 0.3.47 rule lived only under §3 cat."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(reader.splitlines()) <= 240
+
+    start = _section(reader, "## Start from live context", "\n## Lookup workflow")
+    assert "On runtimes that cap command output around ~10 KB" in start
+    capped_start = _section(start, "On runtimes that cap command output around ~10 KB", "The token comes from")
+    assert capped_start == (
+        "(such as Gemini's `run_command`), run `ai-wiki update --check` or `ai-wiki skill` in its own tool call "
+        "rather than chaining it with `search` or `cat` (`ai-wiki update && hash -r` is fine alone)."
+    )
+
+    retrieve = _section(reader, "### 2. Choose the cheapest retrieval primitive", "\n### 3. Read the concept")
+    assert "On runtimes that cap command output around ~10 KB" in retrieve
+    capped_s2 = retrieve.split("On runtimes that cap command output around ~10 KB", 1)[1].strip()
+    assert "Gemini's `run_command`" in capped_s2 and "drops the middle" in capped_s2
+    assert "~3–4 KB" in capped_s2
+    for verb in ("`search`", "`grep`", "`ls`", "`cat`", "`links`", "`update`", "`skill`"):
+        assert verb in capped_s2, f"§2 capped-runtime rule must name {verb}"
+    assert "combining `ai-wiki` with other shell commands" in capped_s2
+    for op in ("`;`", "`&&`", "`||`", "newlines", "loops", "`echo`"):
+        assert op in capped_s2, f"§2 capped-runtime rule must forbid {op}"
+    assert "There, run each `ai-wiki` command alone in its own tool call" in capped_s2
+    assert "separate parallel tool calls" in capped_s2
+    assert "`--top-k 5`" in capped_s2
+    # Pin exact §2 wording so weakening exceptions cannot slip in unnoticed.
+    assert capped_s2 == (
+        "(such as Gemini's `run_command`, which keeps the start and end and drops the middle), one default "
+        "`ai-wiki search` is ~3–4 KB (safe alone), so chaining 2+ `ai-wiki` commands (`search`, `grep`, `ls`, "
+        "`cat`, `links`, `update`, `skill`) or combining `ai-wiki` with other shell commands via `;`, `&&`, "
+        "`||`, newlines, loops or `echo` quickly exceeds ~10 KB and drops middle results. There, run each "
+        "`ai-wiki` command alone in its own tool call: issue separate parallel tool calls (or sequential "
+        "single-command calls) when you need multiple searches or reads, and pass `--top-k 5` when a shorter "
+        "search slice suffices."
+    )
+    # Every concrete ai-wiki command in the reader skill (excluding bare `ai-wiki` home & `<command>` meta-example)
+    # plus the referenced `--top-k 5` flag parses cleanly against the CLI parser.
+    for command in [*commands(reader), 'ai-wiki search "<q>" --top-k 5']:
+        if command.strip() == "ai-wiki" or "<command>" in command:
+            continue
+        verb, unknown = resolve(root, command)
+        assert not unknown, f"ai-wiki/SKILL.md: {command!r} passes {unknown} that ai-wiki {verb} does not take"
