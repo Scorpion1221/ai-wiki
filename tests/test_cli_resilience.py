@@ -361,6 +361,115 @@ def test_doctor_rides_out_a_tls_handshake_that_timed_out(server, capsys, monkeyp
     assert err.count("retrying in") == 1 and "timed out" in err and "Traceback" not in err
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [502, 503, 504, *((status, CLOUDFLARE_HTML) for status in (520, 521, 522, 523, 524, 530))],
+)
+def test_doctor_rides_out_transient_http_statuses_on_whoami_and_health(
+    server, capsys, tmp_path, failure
+) -> None:
+    """WAIO-10116 (2026-12-21): doctor --role auditor hit a single HTTP 502 on GET /whoami 1s after
+    worker restart and failed closed in 543ms. Both /whoami and /health ride out transient gateway statuses."""
+    server.script["/whoami"] = [failure, failure, WHOAMI]
+    server.script["/health"] = [failure, {"bundle": "kb", "okf_version": "0.2"}]
+
+    code, out, err = run(capsys, "doctor", "--role", "auditor", "--state-dir", tmp_path / "st", "--json")
+
+    report = json.loads(out)
+    assert code == 0 and report["ok"] is True, report
+    assert server.routes("/whoami") == ["GET"] * 3
+    assert server.routes("/health") == ["GET"] * 2
+    assert err.count("retrying in") == 3 and "Traceback" not in err
+
+
+def test_doctor_fails_closed_when_502_exhausts_budget_or_retry_disabled(
+    server, capsys, monkeypatch, tmp_path
+) -> None:
+    server.script["/whoami"] = [(502, b"<html>502 Bad Gateway</html>")]
+    server.script["/health"] = [{"bundle": "kb", "okf_version": "0.2"}]
+    monkeypatch.setenv("AIWIKI_RETRY_S", "0.12")
+    started = time.monotonic()
+
+    code, out, err = run(capsys, "doctor", "--role", "auditor", "--state-dir", tmp_path / "st", "--json")
+
+    assert time.monotonic() - started < 1.5
+    report = json.loads(out)
+    checks = {row["check"]: row for row in report["checks"]}
+    assert code == 4 and report["ok"] is False
+    assert checks["whoami"]["ok"] is False and checks["whoami"]["detail"] == "GET /whoami answered 502"
+    assert checks["okf_version"]["ok"] is True
+    assert len(server.routes("/whoami")) >= 2 and "status 502; retrying" in err
+
+    monkeypatch.setenv("AIWIKI_RETRY_S", "0")
+    server.requests.clear()
+    server.script["/whoami"] = [502, WHOAMI]
+    server.script["/health"] = [503, {"bundle": "kb", "okf_version": "0.2"}]
+    code, out, err = run(capsys, "doctor", "--role", "auditor", "--state-dir", tmp_path / "st", "--json")
+    assert code == 4 and server.routes("/whoami") == ["GET"] and server.routes("/health") == ["GET"]
+    assert "retrying" not in err
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 500])
+def test_doctor_does_not_retry_non_transient_statuses(server, capsys, tmp_path, status) -> None:
+    server.script["/whoami"] = [(status, {"detail": "refused"}), WHOAMI]
+    server.script["/health"] = [(status, {"detail": "refused"}), {"bundle": "kb", "okf_version": "0.2"}]
+
+    code, out, err = run(capsys, "doctor", "--role", "auditor", "--state-dir", tmp_path / "st", "--json")
+
+    report = json.loads(out)
+    assert code == 4 and report["ok"] is False
+    assert server.routes("/whoami") == ["GET"]
+    assert server.routes("/health") == ["GET"]
+    assert "retrying" not in err
+
+
+def test_http_retry_statuses_shares_budget_with_network_errors_and_never_retries_post(
+    server, capsys, monkeypatch
+) -> None:
+    server.script["/whoami"] = ["reset", 502, "drop", (524, CLOUDFLARE_HTML), WHOAMI]
+    status, _headers, body = cli._http("GET", "/whoami", retry_statuses=cli._RETRY_STATUSES)
+    assert status == 200 and json.loads(body) == WHOAMI and server.routes("/whoami") == ["GET"] * 5
+
+    # Mixed transport + status failures share one $AIWIKI_RETRY_S deadline.
+    server.requests.clear()
+    server.script["/health"] = ["reset", 502, "reset", 502]
+    monkeypatch.setenv("AIWIKI_RETRY_S", "0.12")
+    started = time.monotonic()
+    status, _headers, _body = cli._http("GET", "/health", retry_statuses=cli._RETRY_STATUSES)
+    assert time.monotonic() - started < 1.5 and status == 502 and len(server.routes("/health")) >= 3
+
+    # Writes are never resent even when retry_statuses and retry_s are passed.
+    monkeypatch.delenv("AIWIKI_RETRY_S", raising=False)
+    capsys.readouterr()
+    server.script["/changesets"] = [502, {"id": "j1"}]
+    status, _headers, _body = cli._http(
+        "POST", "/changesets", data=b"{}", retry_s=5, retry_statuses=cli._RETRY_STATUSES
+    )
+    assert status == 502 and server.routes("/changesets") == ["POST"] and "retrying" not in capsys.readouterr().err
+
+
+def test_a_writer_get_with_retry_statuses_is_a_new_request_each_attempt(server, monkeypatch) -> None:
+    cli.CONFIG.write_text(json.dumps({"endpoint": "https://writer.example", "token": "fixture-token"}))
+    proxy, sent = cli.urllib.request.ProxyHandler({"https": "http://127.0.0.1:9"}), []
+
+    class Answer(io.BytesIO):
+        status, headers = 200, {}
+
+    def urlopen(request, timeout=None):
+        proxy.proxy_open(request, "http://127.0.0.1:9", request.type)
+        sent.append((request.type, request.selector, request.get_header("Authorization")))
+        if len(sent) < 3:
+            raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, io.BytesIO(b""))
+        return Answer(b"{}")
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cli.urllib.request, "proxy_bypass", lambda _host: False)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+
+    assert cli._http("GET", "/whoami", retry_statuses={502})[0] == 200
+    assert sent == [("https", "/whoami", "Bearer fixture-token")] * 3
+
+
 @pytest.mark.parametrize("failure", ["reset", "drop", ("sleep", 0.4, {"bundle": "kb"})])
 def test_a_writer_get_rides_out_a_lost_connection(server, monkeypatch, failure) -> None:
     """A timeout outlasting the window is resent too: the window starts at the first failure."""

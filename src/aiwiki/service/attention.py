@@ -3,8 +3,8 @@
 Two states reach no work item otherwise. An auditor's ``unverified`` verdict leaves a concept
 stable, unverified in its current version and off the audit backlog until a new generation or
 a push changes it; and a concept whose effective freshness elapsed (``engine.document``: a
-declared ``stale_after``, else 180 days for ``Decision``/``Contract`` or 90 days otherwise after
-its generation) still reads stable to every consumer. When a maintainer run starts,
+declared ``stale_after``, else 180 days for ``Decision``/``Contract``/``Data Source``/``Hub``
+or 90 days otherwise after its generation) still reads stable to every consumer. When a maintainer run starts,
 ``maint_state.acquire_lease`` queues one item per such concept through the ordinary enqueue path,
 from the specs ``plan`` returns.
 

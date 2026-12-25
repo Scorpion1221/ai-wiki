@@ -1060,3 +1060,84 @@ def test_review_end_guard_honors_reserve_concept_deadline_triage_deadline_and_un
     clock["now"] = start + timedelta(minutes=65)
     code, rep_dl = wiki(capsys, "review", "end", "--run", "AUD-DL", "--state-dir", state)
     assert code == 0 and rep_dl["lease"]["released"] is True and rep_dl["triage"]["backlog_remaining"] == 2, rep_dl
+
+
+def test_review_triage_faults_record_recover_and_gate_early_reason(
+    gate, capsys, monkeypatch, tmp_path,
+) -> None:
+    """2026-12-14 (0.3.69): triage phase enforces fault-backed --early-reason:
+    (1) healthy unfinished triage refuses fabricated --early-reason;
+    (2) concept `next` fault clears once `triage next` progresses after concept_deadline;
+    (3) `triage next` 502 records fault and clears on next success;
+    (4) `triage submit` exit 8 (TRANSIENT) records fault and unlocks --early-reason even with pending verdicts."""
+    from aiwiki.cli import maint
+    from aiwiki.cli import review as review_cli
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tools / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    monkeypatch.setattr(review_cli, "TRIAGE_RETRY_DELAYS_S", (0, 0))
+    gate.app(AIWIKI_TRIAGE_EPOCH=EPOCH, AIWIKI_AUDIT="external", AIWIKI_BACKLOG_EPOCH="2026-09-20T00:00:00Z")
+    first = skipped(gate)
+    second = skipped(gate, "repo:x#second", {"S1.md": b"second\n"}, run="WAIO-2")
+    skipped(gate, "repo:x#third", {"S1.md": b"third\n"}, run="WAIO-3")
+    gate.connect("auditor")
+    state = tmp_path / "auditor-state"
+    start = datetime(2026, 12, 14, 4, 0, tzinfo=UTC)
+    clock = {"now": start}
+    monkeypatch.setattr(maint, "_now", lambda: clock["now"])
+    real_call = maint._call
+
+    assert wiki(capsys, "review", "begin", "--run", "AUD-TF", "--max", 10, "--triage-max", 10,
+                "--deadline", "60m", "--triage-reserve", "20m", "--state-dir", state)[0] == 0
+
+    # Concept `next` hits 524 at +35m -> concept_deadline passes at +45m -> triage next succeeds and clears old fault!
+    clock["now"] = start + timedelta(minutes=35)
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog answered 524", status=524)) if r == "/audit/backlog"
+        else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+    clock["now"] = start + timedelta(minutes=45)
+    picked1 = wiki(capsys, "review", "triage", "next", "--state-dir", state)[1]["item"]
+    assert picked1 == first
+    rec_path = review_cli._folder(state, "AUD-TF") / "review.json"
+    assert "active_fault" not in json.loads(rec_path.read_text(encoding="utf-8"))
+    assert wiki(capsys, "review", "triage", "verdict", picked1, "upheld", "--note", "ok", "--state-dir", state)[0] == 0
+    assert wiki(capsys, "review", "triage", "submit", "--state-dir", state)[0] == 0
+
+    # Healthy unfinished triage refuses fabricated --early-reason with actionable triage next command.
+    code, ref_tf = wiki(capsys, "review", "end", "--run", "AUD-TF", "--early-reason", "triage 502 outage",
+                        "--state-dir", state)
+    assert code == 2 and ref_tf["detail"]["code"] == "early_reason_unverified", ref_tf
+    assert ref_tf["detail"]["next"] == "ai-wiki -b kb-a review triage next --json"
+    assert M.active_lease(gate.writer, "auditor")["run"] == "AUD-TF"
+
+    # `triage next` 502 records fault and clears when `triage next` succeeds.
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog/triage answered 502", status=502)) if r == "/audit/backlog/triage"
+        else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "triage", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+    assert json.loads(rec_path.read_text(encoding="utf-8"))["active_fault"]["verb"] == "triage next"
+    picked2 = wiki(capsys, "review", "triage", "next", "--state-dir", state)[1]["item"]
+    assert picked2 == second
+    assert "active_fault" not in json.loads(rec_path.read_text(encoding="utf-8"))
+
+    # `triage submit` exit 8 (TRANSIENT) records fault and allows ending early even with unsubmitted verdict.
+    assert wiki(capsys, "review", "triage", "verdict", picked2, "upheld", "--note", "ok", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("POST /audit/backlog/triage answered 502", status=502))
+        if m == "POST" and r == "/audit/backlog/triage" else real_call(m, r, **kw))
+    code, tsub = wiki(capsys, "review", "triage", "submit", "--state-dir", state)
+    assert code == 8 and tsub["pending"] == 1, tsub
+    monkeypatch.setattr(maint, "_call", real_call)
+    saved_ts = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved_ts["active_fault"]["verb"] == "triage submit" and saved_ts["active_fault"]["code"] == 8
+    code, end_tf = wiki(capsys, "review", "end", "--run", "AUD-TF", "--early-reason", "triage submit 502",
+                        "--state-dir", state)
+    assert code == 0 and end_tf["lease"]["released"] is True and end_tf["triage"]["unsubmitted"] == [picked2], end_tf
+    assert end_tf["early_fault"]["verb"] == "triage submit" and end_tf["early_fault"]["status"] == 502

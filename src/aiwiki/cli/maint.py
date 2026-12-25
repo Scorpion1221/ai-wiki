@@ -43,7 +43,9 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -65,6 +67,23 @@ AUDIT_ATTEMPTS = 3  # failed Codex audits of one parent before it needs a human 
 BATCH = 20  # items per POST /maint/items
 LIST_LIMIT = 1000  # the most items GET /maint/items returns at once
 BRIEF_BYTES = 2048
+MAINT_END_MARGIN_S = 600  # allow maint end within 10 minutes of deadline without exit 10/11
+TAIL_PARK_STOP_CLASSES = frozenset({"timeout", "context"})
+TAIL_PARK_STOP_LIMIT = 2  # consecutive timeout/context parks in <=MAINT_END_MARGIN_S stop maint next
+STOPPED_TERMINAL = frozenset({"queue_empty", "budget", "deadline"})
+FAULT_KINDS = frozenset({"quota_exhausted", "auth_failed", "service_error"})
+TRANSIENT_FAULT_KINDS = frozenset({"auth_failed", "service_error"})
+LOOP_FAULT_VERBS = frozenset({"next", "add-evidence", "skip", "park", "split"})
+CHANGESET_QUOTA_KEYS = ("changesets_per_hour", "changesets_per_day")
+STALE_SKIP_NOTE_MIN = 40  # matches maint_state.TRIAGE_NOTE
+STALE_SKIP_SPECIFIC_MIN = 2  # concept-specific non-boilerplate tokens required after stripping path/id
+BATCH_TARGET_MIN = 3
+BATCH_TARGET_MAX = 6
+BATCH_MAX_FILES = 16
+BATCH_MAX_DEPRECATIONS = 3
+BATCH_ENFORCE_READY = 100  # deterministically gate under-sized proposes once backlog reaches this level
+BATCH_ENFORCE_MAX_EVIDENCE_BYTES = 512 * 1024  # half of changeset packet_text_bytes (1 MiB)
+BATCH_ENFORCE_MAX_AGE_S = 900  # 15 min open-batch escape so complex items or skip streaks never stall
 SKIP_REASONS = ("no_durable_knowledge", "insufficient_evidence", "out_of_scope")
 # The writer's retryable park classes; a non-retryable one (auth, disk, input) is not the agent's call.
 PARK_CLASSES = ("model_output", "context", "transient", "capacity", "conflict", "timeout", "internal")
@@ -74,6 +93,138 @@ _GIT_REF = re.compile(
     r"(?P<remote>[^-].*)@(?P<commit>[0-9a-f]{7,40}):(?P<path>[^#]+)(?:#L(?P<first>\d+)(?:-L?(?P<last>\d+))?)?")
 _ISSUE_REF = re.compile(r"issue:(?P<issue>[^#\s-][^#\s]*)(?:#(?P<comment>[^\s-]\S*))?")
 _SOURCE_REF = re.compile(r"source:(?P<path>sources/[^\s]+)")
+_STALE_NOTICE_REASON = re.compile(r"(?m)^-\s*reason:\s*stale\s*$")
+_STALE_NOTICE_CONCEPT = re.compile(r"(?m)^-\s*concept:\s*`([^`]+)`\s*$")
+_ITEM_ID_RE = re.compile(r"\bit_[0-9a-f]{12}\b", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{2}-\d{2}\b")
+_LATIN_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CJK_BOILERPLATE_RE = re.compile(
+    r"已过期|到达过期日?|超过有效期|无新证据|没有新证据|暂无新证据|无更新证据|未发现更新|未找到更新|"
+    r"暂无更新|不批量续期|批量续期|跳过|外部记录|外部证据|引用来源|原文|已核对|概念|页面|本轮|保持原状|保留原状"
+)
+# Generic phrases observed in shell-loop stale blind skips (2026-12-01..16 backtest: 98/98 caught, 0/231 FP).
+_STALE_BOILERPLATE_WORDS = frozenset({
+    "stale", "stale_after", "reached", "declared", "default", "date", "expired", "lapsed",
+    "per", "its", "by", "on", "of", "in", "to", "for", "and", "or", "the", "a", "an", "is", "are",
+    "was", "were", "be", "not", "no", "none", "only", "this", "that", "these", "those", "with", "without",
+    "as", "at", "from", "than", "so", "it", "they", "them", "their", "has", "have", "had",
+    "newer", "new", "evidence", "frozen", "non", "bundle", "non-bundle", "outside", "external",
+    "hand", "run", "item", "attention", "notice", "notice.md", "carries", "holds", "page", "pages",
+    "concept", "claims", "claim", "refreshed", "refresh", "re-check", "recheck", "check", "checked",
+    "contradicted", "contradict", "contradicting", "bulk", "renewed", "bulk-renewed", "renew",
+    "gathered", "collected", "found", "available", "unchanged", "left", "stays", "kept", "keep",
+    "neither", "nor", "generation", "generated", "git", "file", "files", "issue", "issues",
+    "topic", "deadline", "near", "dated", "reading", "readings", "readout", "snapshot", "plan",
+    "since", "past", "due", "review", "skip", "skipped", "skipping", "insufficient", "insufficient_evidence",
+    "path", "still", "more", "other", "cannot", "can", "could", "would", "nothing", "else", "here",
+    "been", "being", "any", "all", "into", "about", "after", "before", "when", "where", "which",
+    "source", "sources", "md", "never",
+})
+# Maintainer time/deadline/budget/deferral excuses on `maint skip` (2026-12-22 backtest across all 8,789
+# historical skipped+duplicate items: 31/31 recall, 0/8,758 FP; 10/10 WAIO-10040 caught, 9 parked pages).
+_QUOTED_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])'((?:[^'\n]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*)'(?![A-Za-z0-9])"
+    r'|"([^"\n]*)"'
+    r"|“([^“”\n]*)”"
+    r"|‘([^‘’\n]*)’"
+    r"|「([^「」\n]*)」"
+    r"|『([^『』\n]*)』"
+)
+_INLINE_CODE_RE = re.compile(r"(?<!`)`++([^`\n]++)`++")
+_EXPLICIT_RUN_DEADLINE = r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+deadline(?:\s+guard)?|deadline\s+guard)"
+_BARE_DEADLINE = (
+    r"(?:(?:the|this)\s+)?(?:run['’]?s?\s+)?deadline(?:\s+guard)?"
+    r"(?![\s-]+(?:exceeded|timeout)|\s+\d{4}-\d{2})"
+)
+_ZH_DEADLINE = (
+    r"(?<![A-Za-z0-9_])deadline(?:\s*guard)?(?![A-Za-z0-9_])"
+    r"(?![\s-]+(?:exceeded|timeout)|\s+\d{4}-\d{2})"
+)
+_ZH_PREMATURE = r"(?<![A-Za-z0-9_])premature[_\s]end(?![A-Za-z0-9_])"
+_SKIP_TIME_EXCUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "en_no_time",
+        re.compile(
+            r"(?:^|[.;,!?:—–(，。；：！？\n][ \t]*)ran\s+out\s+of\s+time\b|"
+            r"\b(?:"
+            r"(?:(?:don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t)|(?:do|does|did|will|would|could|may|might)\s+not)"
+            r"\s+have\s+enough\s+time"
+            r"|(?:not|wasn['’]?t|isn['’]?t|aren['’]?t|weren['’]?t|hadn['’]?t|hasn['’]?t|haven['’]?t|without)"
+            r"\s+enough\s+time"
+            r"|insufficient\s+time"
+            r"|too\s+little\s+time"
+            r"|(?:short|low)\s+on\s+time"
+            r"|(?:there\s+(?:is|was|were)\s+|have\s+|had\s+|with\s+)?no\s+time\s+"
+            r"(?:left|remaining|before|to|for|in\s+this\s+run|this\s+run)"
+            r"|running\s+(?:out\s+of|low\s+on)\s+time"
+            r"|(?:i|we|maintainer|this\s+(?:maintenance\s+)?run)\s+ran\s+out\s+of\s+time"
+            rf"|(?<!ran )out\s+of\s+time\s+(?:in\s+this\s+run|before\s+{_BARE_DEADLINE}|to)"
+            r"|(?:can['’]?t|cannot|won['’]?t|unable\s+to)\s+(?!be\b)[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s+in\s+time"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_deadline_excuse",
+        re.compile(
+            r"\b(?:"
+            rf"(?:triggered|tripped|at|past|before)\s+{_EXPLICIT_RUN_DEADLINE}"
+            rf"|(?:hit|hitting|reached|reaching|blocked\s+by|near|nearing|approaching|"
+            rf"(?:too\s+)?close\s+to|due\s+to|because\s+of|against)\s+{_BARE_DEADLINE}"
+            r"|(?:skipped|deferred|unfinished|unverified|not\s+(?:feasible|checked|verified|researched|re-?cited)|"
+            rf"cannot|can['’]?t|won['’]?t|unable\s+to)[^.;,\n]{{0,40}}\bbefore\s+{_BARE_DEADLINE}"
+            r"|deadline\s+(?:is\s+)?(?:near|approaching|imminent|reached|hit|pressure)"
+            r"|(?:hit|hitting|blocked\s+by|refused\s+by)\s+premature[_\s]end"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_run_budget_excuse",
+        re.compile(
+            r"\b(?:"
+            r"(?:within|in|beyond|outside|exceed(?:s|ed|ing)?|out\s+of)\s+"
+            r"(?:this\s+|the\s+)?(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget"
+            r"|(?:run['’]?s?|item['’]?s?)\s+(?:time\s+)?budget\s+(?:is\s+|was\s+)?(?:exhausted|spent|reached|near|tight)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_defer_later_run",
+        re.compile(
+            r"(?:(?:^|[.;,!?:—–(\n][ \t]*)"
+            r"|(?:\b(?:this|it|item|task|work|page|concept|fix|check|update)\s+(?:is\s+|was\s+)?)"
+            r"|\bso\s+(?:this|it)\s+(?:is\s+|was\s+)?)"
+            r"(?:left|leave|leaving|defer(?:red|ring)?|push(?:ed|ing)?|postpon(?:e[ds]?|ing))\s+"
+            r"(?:(?:(?:(?:this|the|that)\s+)?(?:item|page|concept|task|work|fix|check|update)|this|it|them|unchanged)"
+            r"(?:\s+unchanged)?\s+)?"
+            r"(?:for|to|until)\s+(?:a\s+|the\s+)?(?:later|next|future|another|subsequent)\s+run\b"
+            r"(?!\s+(?:with\s+(?:new|fresh|primary|current|newer)"
+            r"|that\s+can\s+(?:freeze|read|fetch|access|pull)\s+"
+            r"(?:the\s+)?(?:new|fresh|primary|current|newer|original)))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "zh_time_deadline_defer",
+        re.compile(
+            r"时间不够|时间不足|没时间|没有时间|时间来不及|本轮来不及|时间紧张|时间所剩无几|剩余时间不足|"
+            r"(?:还?没|未(?:能)?)来得及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            r"来不及(?:处理|冻结|核对|核验|修改|检查|完成|验证|更新|收窄)|"
+            rf"(?:快到|临近|接近|已到|撞上?|触发)[^，。；;\n]{{0,6}}"
+            rf"(?:截止(?!日期)|{_ZH_DEADLINE}|{_ZH_PREMATURE}|(?:本轮|运行)时间(?:上限|限制))|"
+            rf"(?:因|由于)[^，。；;\n]{{0,6}}"
+            rf"(?:截止(?!日期)|{_ZH_DEADLINE}|{_ZH_PREMATURE}|本轮(?:时间|预算)|时间(?:不够|不足|紧张|上限))|"
+            r"截止(?:时间|前)(?:没时间|无法|来不及)|"
+            r"(?:本轮|单条)(?:时间)?预算(?:不足|不够|用尽|超限)|超出本轮时间|"
+            r"(?:留给|留到|推给|推迟到|延后到|交由)(?:下一轮|下轮|后续轮次)|"
+            r"(?:下一轮|下轮)(?:再处理|再做|再修|再看|再核)",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 
 class MaintError(Exception):
@@ -343,11 +494,838 @@ def _validate_duplicate_target(root: Path, reason: str) -> None:
                          "instead", USAGE)
 
 
-def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
+def _is_stale_attention(item: dict) -> str | None:
+    """Return the concept path when ``item`` is a stale attention work item, else None."""
+    origin = item.get("origin") or {}
+    if origin.get("kind") != "attention":
+        return None
+    brief = item.get("brief") or ""
+    if origin.get("reason") != "stale" and not brief.startswith("Stale since"):
+        return None
+    path = origin.get("path")
+    if isinstance(path, str) and path.strip():
+        return path.strip()
+    topic = item.get("topic_key") or ""
+    return topic[len("attention:"):].strip() if topic.startswith("attention:") else ""
+
+
+def _stale_item_path(state: dict, item_id: str) -> str | None:
+    """Resolve whether ``item_id`` is a stale attention item via ``run.json`` or workspace ``notice.md``."""
+    from aiwiki.cli import workspace
+
+    stale_map = state.get("stale_items")
+    if isinstance(stale_map, dict) and item_id in stale_map:
+        cached = stale_map[item_id]
+        return cached if isinstance(cached, str) else ""
+    if not isinstance(item_id, str) or not item_id or "/" in item_id or "\\" in item_id or "\0" in item_id:
+        return None
+    if item_id in (".", ".."):
+        return None
+    try:
+        items_dir = Path(state["workspace"]) / workspace.META / "items"
+        if items_dir.is_symlink():
+            return None
+        items_root = items_dir.resolve()
+        item_dir = items_dir / item_id
+        if item_dir.is_symlink():
+            return None
+        notice = item_dir / "notice.md"
+        if notice.is_symlink() or not notice.is_file():
+            return None
+        resolved_notice = notice.resolve()
+        if not resolved_notice.is_relative_to(items_root):
+            return None
+        text = resolved_notice.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    if not _STALE_NOTICE_REASON.search(text):
+        return None
+    match = _STALE_NOTICE_CONCEPT.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def _strip_stale_identity(note: str, concept_path: str) -> str:
+    """Strip concept path, filename, stem (>=6 chars) and item ids so path-templated loops normalize alike."""
+    text = note.lower()
+    if concept_path:
+        text = text.replace(concept_path.lower(), " ")
+        pure = PurePosixPath(concept_path)
+        if len(pure.name) >= 6:
+            text = text.replace(pure.name.lower(), " ")
+        if len(pure.stem) >= 6:
+            text = text.replace(pure.stem.lower(), " ")
+    return _ITEM_ID_RE.sub(" ", text)
+
+
+def _stale_note_template(note: str, concept_path: str) -> str:
+    return re.sub(r"\s+", " ", _strip_stale_identity(note, concept_path)).strip()
+
+
+def _stale_specific_tokens(note: str, concept_path: str) -> list[str]:
+    """Extract unique concept-specific non-boilerplate tokens remaining after stripping path and item id."""
+    stripped = _strip_stale_identity(note, concept_path)
+    seen: set[str] = set()
+    specific: list[str] = []
+
+    def add(tok: str) -> None:
+        if tok not in seen:
+            seen.add(tok)
+            specific.append(tok)
+
+    # Preserve ISO/short dates as single atomic tokens so a bare date alone never counts as >=2 tokens.
+    dates: list[str] = []
+
+    def _stash_date(match: re.Match) -> str:
+        dates.append(match.group(0))
+        return " "
+
+    without_dates = _ISO_DATE_RE.sub(_stash_date, stripped)
+    for dt in dates:
+        add(dt)
+    # Split Latin text on whitespace and punctuation (including :, ., /, _) so 'stale_after:reached' or
+    # 'no.newer' cannot evade boilerplate filtering, while long hyphenated source slugs contribute parts.
+    for raw in _LATIN_TOKEN_RE.findall(re.sub(r"[_.:/\\]+", " ", without_dates)):
+        if len(raw) < 2 or raw in _STALE_BOILERPLATE_WORDS:
+            continue
+        parts = [part for part in raw.split("-") if part]
+        if parts and all(part in _STALE_BOILERPLATE_WORDS for part in parts):
+            continue
+        if len(parts) >= 3:
+            for part in parts:
+                if len(part) >= 2 and part not in _STALE_BOILERPLATE_WORDS:
+                    add(part)
+        else:
+            add(raw)
+    # Handle CJK clauses: strip generic CJK boilerplate phrases and chunk remaining text into 4-char units
+    # so legitimate unpunctuated Chinese explanations are not collapsed into a single token.
+    for run in _CJK_RUN_RE.findall(without_dates):
+        cleaned = _CJK_BOILERPLATE_RE.sub(" ", run)
+        for seg in _CJK_RUN_RE.findall(cleaned):
+            for idx in range(0, len(seg), 4):
+                chunk = seg[idx:idx + 4]
+                if len(chunk) >= 2:
+                    add(chunk)
+    return specific
+
+
+def _strip_short_quoted(match: re.Match[str]) -> str:
+    """Replace <=60-char quoted snippets with a space while preserving longer spans intact (prevents cross-pairing)."""
+    inner = next((g for g in match.groups() if g is not None), "")
+    return " " if len(inner) <= 60 else match.group(0)
+
+
+def _prepare_skip_note(note: str) -> str:
+    """Normalize whitespace, unwrap inline code, and strip short quoted snippets when context remains."""
+    collapsed = re.sub(r"[ \t\r\f\v]+", " ", note)
+    collapsed = re.sub(r"\n+", "\n", collapsed)
+    unwrapped = _INLINE_CODE_RE.sub(r"\1", collapsed)
+    unquoted = _QUOTED_SPAN_RE.sub(_strip_short_quoted, unwrapped)
+    unquoted_norm = re.sub(r"[ \t]+", " ", unquoted).strip()
+    stripped = re.sub(r"[\s.,;:!?()（）—–\-，。；：！？、]", "", unquoted_norm)
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", stripped))
+    alpha_words = re.findall(r"[A-Za-z]{2,}", unquoted_norm)
+    if cjk_count >= 4 or (len(alpha_words) >= 2 and len(stripped) >= 8):
+        return unquoted_norm
+    return unwrapped.strip()
+
+
+def _skip_time_excuse_matches(note: object) -> list[str]:
+    """Return rule names matched when ``note`` cites lack of time, deadline pressure, or deferral to a later run."""
+    if not isinstance(note, str) or not note.strip():
+        return []
+    prepared = _prepare_skip_note(note)
+    return [name for name, pattern in _SKIP_TIME_EXCUSE_PATTERNS if pattern.search(prepared)]
+
+
+def _validate_skip_no_time_excuse(state: dict, state_dir: Path, item_id: str, note: object) -> None:
+    """Refuse ``maint skip`` notes citing lack of time/deadline/later-run deferral (keeps item in_progress).
+
+    ``maint skip`` permanently closes an item (and permanently parks ``audit_unverified``/``audit_held``
+    attention items as unverified); agents short on time must use ``maint park --class timeout`` (or
+    ``--class context``) or finish via ``maint end`` once <=10m remain.
+    """
+    matched = _skip_time_excuse_matches(note)
+    if not matched:
+        return
+    rem_s = _remaining_seconds(state.get("deadline"))
+    in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+    bname = state.get("bundle")
+    bundle_flag = f"-b {shlex.quote(bname)} " if isinstance(bname, str) and bname else ""
+    tail = _state_dir_tail(state_dir)
+    park_detail = "deferred near deadline" if in_tail else "deferred for next run"
+    park_cmd = (
+        f"ai-wiki {bundle_flag}maint park {shlex.quote(item_id)} "
+        f"--class timeout --detail {shlex.quote(park_detail)}{tail}"
+    )
+    end_cmd = f"ai-wiki {bundle_flag}maint end --run {shlex.quote(str(state['run']))}{tail} --format md"
+    other_open = [oid for oid in (state.get("open_items") or ()) if isinstance(oid, str) and oid and oid != item_id]
+    ws = state.get("workspace")
+    if in_tail and other_open and isinstance(ws, str) and ws:
+        flags = " ".join(f"--item {shlex.quote(oid)}" for oid in other_open)
+        then_cmd = f"ai-wiki {bundle_flag}propose --dir {shlex.quote(ws)} {flags}{tail}"
+        tail_note = (
+            f" <=10m remain ([WRAP UP]): park {item_id} with `{park_cmd}`, then propose the remaining open "
+            f"batch item(s) with `{then_cmd}` before calling `{end_cmd}`."
+        )
+    elif in_tail:
+        then_cmd = end_cmd
+        tail_note = f" <=10m remain ([WRAP UP]): park it with `{park_cmd}` and then call `{end_cmd}` directly."
+    else:
+        then_cmd = None
+        tail_note = (
+            f" To defer an item when short on time, park it with `{park_cmd}` (or `--class context`), "
+            "or wait for the <=10m [WRAP UP] window to call `maint end` directly."
+        )
+    detail: dict = {
+        "code": "skip_time_excuse",
+        "item": item_id,
+        "matched_rules": matched,
+        "in_tail_window": in_tail,
+        "next": park_cmd,
+        **({"then": then_cmd} if then_cmd else {}),
+    }
+    raise MaintError(
+        f"refusing skip for {item_id}: --note cites time/deadline/later-run deferral ({', '.join(matched)}). "
+        "`maint skip` permanently closes this item (for audit_unverified/audit_held attention items, it "
+        "permanently parks the page as unverified—it does NOT return to the queue)." + tail_note,
+        USAGE,
+        detail=detail,
+    )
+
+
+def _validate_stale_skip(state: dict, item_id: str, concept_path: str, note: object) -> str:
+    """Guard stale attention skips against shell-loop blind skipping and repeated boilerplate notes.
+
+    Returns the normalized template string so ``resolve()`` records it after the writer accepts the skip.
+    """
+    target = concept_path or "the concept"
+    guidance = (
+        "Do not use a for/while shell loop around `maint next` + `maint skip`. "
+        f"Open {target} and its cited sources (notice.md), check the workspace and referenced issues/repos "
+        "for superseding concepts, retirements, or omitted boundaries, and skip only with a unique --note "
+        f"(>={STALE_SKIP_NOTE_MIN} chars) naming the specific source, issue, date, or claim checked."
+    )
+    text = note.strip() if isinstance(note, str) else ""
+    if len(text) < STALE_SKIP_NOTE_MIN:
+        raise MaintError(
+            f"refusing stale attention skip for {item_id} ({target}): --note must be at least "
+            f"{STALE_SKIP_NOTE_MIN} characters (got {len(text)}). {guidance}",
+            USAGE,
+        )
+    template = _stale_note_template(text, concept_path)
+    seen = state.get("stale_skip_templates")
+    if isinstance(seen, dict) and template:
+        prev = seen.get(template)
+        if isinstance(prev, str) and prev != item_id:
+            raise MaintError(
+                f"refusing stale attention skip for {item_id} ({target}): --note duplicates an earlier "
+                f"stale skip template in this run ({prev}). {guidance}",
+                USAGE,
+            )
+    if len(_stale_specific_tokens(text, concept_path)) < STALE_SKIP_SPECIFIC_MIN:
+        raise MaintError(
+            f"refusing stale attention skip for {item_id} ({target}): --note is generic boilerplate "
+            f"without concept-specific verification details. {guidance}",
+            USAGE,
+        )
+    return template
+
+
+def _remaining_seconds(deadline_iso: object) -> int | None:
+    """Whole seconds left until ``deadline_iso`` (negative once past); None when missing or invalid."""
+    if not isinstance(deadline_iso, str) or not deadline_iso:
+        return None
+    try:
+        target = datetime.fromisoformat(deadline_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if target.tzinfo is None:
+        return None
+    return int((target - _now()).total_seconds())
+
+
+def _remaining_minutes(deadline_iso: object) -> int | None:
+    rem_s = _remaining_seconds(deadline_iso)
+    return None if rem_s is None else max(0, rem_s // 60)
+
+
+def _has_budget(state: dict) -> bool:
+    return (len(state.get("taken") or ()) < state.get("max_items", 0)
+            and _iso(_now()) < state.get("deadline", ""))
+
+
+def _state_dir_tail(state_dir: Path) -> str:
+    default_dir = cli._STATE_DIR.expanduser().resolve()
+    resolved = state_dir.expanduser().resolve()
+    return "" if resolved == default_dir else f" --state-dir {shlex.quote(str(resolved))}"
+
+
+def _batch_hint_text(state: dict, state_dir: Path, *, open_count: int, ready: int, phase: str,
+                     source_id: str | None = None, reuse_source_id: bool = False) -> str | None:
+    """Concise, context-compaction-resistant batching cue emitted by maint next, validate, and propose."""
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if ready <= 0 or not _has_budget(state) or rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return None
+    bundle = state.get("bundle")
+    bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
+    tail = _state_dir_tail(state_dir)
+    cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
+    eff_min = _effective_min_batch(state, open_count=open_count)
+    high_backlog = _batch_guard_enforced(state, ready=ready) and eff_min > open_count
+    if phase == "next":
+        if open_count < BATCH_TARGET_MIN:
+            guard_note = f", min={eff_min}" if high_backlog else ""
+            sid_part = f"reuse source-id `{source_id}`" if (source_id and reuse_source_id) else "share batch source-id"
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}{guard_note}): "
+                    f"run `{cmd}` before proposing; {sid_part}.")
+        if open_count < BATCH_TARGET_MAX:
+            sid_part = f" (`{source_id}`)" if (source_id and reuse_source_id) else ""
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}): "
+                    f"propose now or run `{cmd}` with the same batch evidence id{sid_part}; "
+                    "verify every touched title & description.")
+        return (f"Batch full ({open_count}/{BATCH_TARGET_MAX}, ready={ready}): "
+                "validate and propose now (verify every touched title & description) before claiming more.")
+    if phase == "validate":
+        if open_count < BATCH_TARGET_MIN:
+            guard_note = f"; propose requires >={eff_min} items under high backlog" if high_backlog else ""
+            sid_note = (f"reuse source-id `{source_id}`" if (source_id and reuse_source_id)
+                        else f"use shared batch source-id `{source_id}`" if source_id
+                        else "reuse the same batch evidence id")
+            return (f"Batch {open_count}/{BATCH_TARGET_MIN}..{BATCH_TARGET_MAX} (ready={ready}, ~65s/commit fixed "
+                    f"cost{guard_note}): before proposing, claim the next item with `{cmd}` and {sid_note}.")
+        return None
+    if phase == "propose":
+        if open_count == 1:
+            return (f"Committed 1-item changeset (ready={ready}, ~65s/commit fixed cost): batch "
+                    f"{BATCH_TARGET_MIN}-{BATCH_TARGET_MAX} items next time via `{cmd}` with one shared batch "
+                    "evidence id.")
+        return None
+    return None
+
+
+def _suggested_batch_source_id(state: dict) -> str:
+    """Run-unique shared batch evidence id (``batch-YYYY-MM-DD-<run4>-<seq>``) that never collides across runs."""
+    run = str(state.get("run") or "run")
+    tag = hashlib.sha256(run.encode("utf-8")).hexdigest()[:4]
+    raw_seq = state.get("batch_seq")
+    seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else 1
+    return f"batch-{_now().strftime('%Y-%m-%d')}-{tag}-{seq:02d}"
+
+
+def _active_workspace_source_id(root: Path) -> str | None:
+    """Single ``evidence:packet`` source id already cited by modified/new concepts in ``root``, else None."""
+    from aiwiki.cli import workspace
+
+    try:
+        ws_state = workspace.load(root)
+        changed, _local = workspace.changes(root, ws_state)
+    except (workspace.WorkspaceError, OSError, ValueError):
+        return None
+    if not changed:
+        return None
+    files: list[dict] = []
+    for rel, change in changed.items():
+        if change == "deleted":
+            continue
+        try:
+            content = (root / rel).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        files.append({"path": rel, "op": "put", "content": content})
+    if not files:
+        return None
+    cited = workspace._cited(files)
+    return cited[0] if len(cited) == 1 else None
+
+
+def _effective_min_batch(state: dict, *, open_count: int) -> int:
+    """Target batch floor clamped by remaining run budget so final items never stall."""
+    max_items = state.get("max_items")
+    taken_raw = state.get("taken")
+    taken = len(taken_raw) if isinstance(taken_raw, list) else 0
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return 1
+    rem_budget = max(0, max_items - taken)
+    return min(BATCH_TARGET_MIN, open_count + rem_budget)
+
+
+def _batch_age_seconds(opened_iso: object) -> float | None:
+    """Seconds elapsed since ``opened_iso`` (UTC ISO-8601); None when missing or invalid."""
+    if not isinstance(opened_iso, str) or not opened_iso:
+        return None
+    try:
+        opened = datetime.fromisoformat(opened_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if opened.tzinfo is None:
+        return None
+    return (_now() - opened).total_seconds()
+
+
+def _batch_guard_enforced(state: dict, *, ready: int | None = None) -> bool:
+    """True when high-backlog batch enforcement is active (ready >= 100 and no run-level escape applies)."""
+    eff_ready = ready if isinstance(ready, int) and not isinstance(ready, bool) else state.get("last_ready")
+    if not isinstance(eff_ready, int) or isinstance(eff_ready, bool) or eff_ready < BATCH_ENFORCE_READY:
+        return False
+    if state.get("stopped") in STOPPED_TERMINAL:
+        return False
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return False
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return False
+    if state.get("batch_parked"):
+        return False
+    age_s = _batch_age_seconds(state.get("batch_opened_at"))
+    return not (age_s is not None and age_s >= BATCH_ENFORCE_MAX_AGE_S)
+
+
+def _has_prior_failed_propose(state_dir: Path, run: str, items: list[str], *,
+                              run_folder: Path | None = None) -> bool:
+    """True when any item in ``items`` already had a sent non-OK ``propose`` record in this run."""
+    item_set = set(items)
+    if not item_set:
+        return False
+    paths: list[Path] = [run_dir(state_dir, run) / "proposals.jsonl"]
+    if run_folder is not None:
+        alt = run_folder / "proposals.jsonl"
+        if alt != paths[0]:
+            paths.append(alt)
+    for path in paths:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict) or row.get("exit") == OK or row.get("sent") is False:
+                continue
+            row_items = row.get("items")
+            if isinstance(row_items, list) and any(item_id in item_set for item_id in row_items):
+                return True
+    return False
+
+
+def check_propose_batch_guard(root: Path, bundle: str | None, request: dict, evidence, *,
+                              state_dir: Path | None = None, local_status: str | None = None) -> dict | None:
+    """Deterministically refuse under-sized ``propose`` calls under high backlog before hitting the writer.
+
+    Returns ``None`` (allow) whenever outside an active run, local validation is not ``would_apply``,
+    ``last_ready < BATCH_ENFORCE_READY``, budget/deadline/queue/fault/size/deprecation/evidence-size/
+    conflict/park/age/retry escape conditions apply, or ``len(work_items)`` meets the effective floor.
+    """
+    from aiwiki.cli import workspace
+
+    if local_status != "would_apply":
+        return None
+    items = request.get("work_items") or []
+    if not isinstance(items, list) or not items or request.get("close_items", True) is False:
+        return None
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    state, resolved_dir = found
+    if "collect" not in state or state.get("stopped") in STOPPED_TERMINAL:
+        return None
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return None
+    ready = state.get("last_ready")
+    if not isinstance(ready, int) or isinstance(ready, bool) or ready < BATCH_ENFORCE_READY:
+        return None
+    max_items = state.get("max_items")
+    taken_raw = state.get("taken")
+    taken = len(taken_raw) if isinstance(taken_raw, list) else 0
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return None
+    rem_budget = max(0, max_items - taken)
+    if rem_budget <= 0:
+        return None
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return None
+    eff_min = min(BATCH_TARGET_MIN, len(items) + rem_budget)
+    if len(items) >= eff_min:
+        return None
+    files = request.get("files") or ()
+    if len(files) >= BATCH_MAX_FILES:
+        return None
+    dep_ops = sum(1 for entry in files if isinstance(entry, dict) and entry.get("op") == "deprecate")
+    dep_rem = _dep_remaining(state)
+    if dep_ops >= BATCH_MAX_DEPRECATIONS or (dep_ops > 0 and dep_rem is not None and dep_ops >= dep_rem):
+        return None
+    ev_bytes = sum(len(file.data) for file in evidence)
+    if ev_bytes >= BATCH_ENFORCE_MAX_EVIDENCE_BYTES:
+        return None
+    if workspace.conflicts(root):
+        return None
+    if state.get("batch_parked"):
+        return None
+    age_s = _batch_age_seconds(state.get("batch_opened_at"))
+    if age_s is not None and age_s >= BATCH_ENFORCE_MAX_AGE_S:
+        return None
+    run_id = state.get("run")
+    resolved_root = root.resolve()
+    direct_folder = resolved_root.parent if (resolved_root.parent / "run.json").is_file() else None
+    if isinstance(run_id, str) and run_id and _has_prior_failed_propose(
+        resolved_dir, run_id, items, run_folder=direct_folder
+    ):
+        return None
+
+    active_sid = ((request.get("evidence") or {}).get("id")
+                  or _active_workspace_source_id(root)
+                  or _suggested_batch_source_id(state))
+    bundle_name = state.get("bundle")
+    bundle_flag = f"-b {bundle_name} " if isinstance(bundle_name, str) and bundle_name else ""
+    tail = _state_dir_tail(resolved_dir)
+    next_cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
+    open_items = [item_id for item_id in (state.get("open_items") or ()) if isinstance(item_id, str) and item_id]
+    unlisted_open = [item_id for item_id in open_items if item_id not in set(items)]
+    rem_min = max(0, rem_s // 60)
+    l_hint = _loop_hint_text(state, ready=ready, open_count=len(open_items) or len(items))
+    item_flags = " ".join(f"--item {item_id}" for item_id in items)
+    if unlisted_open:
+        extra = ", ".join(unlisted_open)
+        all_flags = " ".join(f"--item {item_id}" for item_id in open_items)
+        hint = (f"Finish/include already-open batch item(s) ({extra}) or claim more with `{next_cmd}`, "
+                f"reusing source-id `{active_sid}`, then propose with `{all_flags}`.")
+        error = (
+            f"refusing {len(items)}-item propose under high backlog (ready={ready} >= {BATCH_ENFORCE_READY}, "
+            f"need >={eff_min} items in batch): already holding open item(s) {extra}; pass all open `--item` "
+            f"flags (`{all_flags}`) or claim more with `{next_cmd}` (reuse source-id `{active_sid}`)"
+        )
+    else:
+        hint = (f"Run `{next_cmd}` to claim another item (keep current edits, reuse source-id `{active_sid}`), "
+                f"then propose `{item_flags} --item <next> ...` once >= {eff_min} items are ready.")
+        error = (
+            f"refusing {len(items)}-item propose under high backlog (ready={ready} >= {BATCH_ENFORCE_READY}, "
+            f"need >={eff_min} items in batch; ~65s fixed commit cost): run `{next_cmd}` and reuse "
+            f"source-id `{active_sid}`"
+        )
+    detail = {
+        "code": "batch_required",
+        "batch_size": len(items),
+        "min_batch": eff_min,
+        "ready": ready,
+        "threshold_ready": BATCH_ENFORCE_READY,
+        "items": list(items),
+        "open_items": open_items,
+        "active_source_id": active_sid,
+        "next": next_cmd,
+        "remaining_min": rem_min,
+        "remaining_budget": rem_budget,
+    }
+    return {
+        "status": "batch_required",
+        "error": error,
+        "hint": hint,
+        "detail": detail,
+        "remaining_min": rem_min,
+        **({"loop_hint": l_hint} if l_hint else {}),
+    }
+
+
+def emit_batch_refusal(message: str | None, *, as_json: bool) -> None:
+    """Mirror a ``batch_required`` refusal to stderr whenever stdout and stderr are distinct."""
+    del as_json  # distinct streams never collide with stdout JSON; same stream already shows stdout payload
+    if not message or _same_stream(sys.stdout, sys.stderr):
+        return
+    print(message, file=sys.stderr)
+
+
+def _run_for_workspace(root: Path, bundle: str | None, state_dir: Path | None) -> tuple[dict, Path] | None:
+    """Locate the currently active run record and state_dir for ``root`` without network calls."""
+    resolved_root = root.resolve()
+    direct = _read(resolved_root.parent / "run.json")
+    if isinstance(direct, dict):
+        ws, run_id, run_bundle = direct.get("workspace"), direct.get("run"), direct.get("bundle")
+        if (isinstance(ws, str) and isinstance(run_id, str) and run_id
+                and isinstance(run_bundle, str) and run_bundle
+                and Path(ws).resolve() == resolved_root
+                and (not bundle or run_bundle == bundle)):
+            inferred = (resolved_root.parent.parent.parent
+                        if resolved_root.parent.parent.name == "runs"
+                        else (state_dir or cli._STATE_DIR.expanduser()))
+            cur = _read(_pointer(inferred, run_bundle))
+            if isinstance(cur, dict) and cur.get("run") == run_id:
+                return direct, inferred
+    eff_state_dir = state_dir or cli._STATE_DIR.expanduser()
+    try:
+        current = _current(eff_state_dir, bundle)
+    except MaintError:
+        return None
+    run = current.get("run")
+    if not isinstance(run, str) or not run:
+        return None
+    state = _read(run_dir(eff_state_dir, run) / "run.json")
+    if not isinstance(state, dict):
+        return None
+    ws = state.get("workspace")
+    if not isinstance(ws, str) or Path(ws).resolve() != resolved_root:
+        return None
+    if bundle and state.get("bundle") != bundle:
+        return None
+    return state, eff_state_dir
+
+
+def batch_hint(root: Path, bundle: str | None, *, items: list[str], phase: str,
+               state_dir: Path | None = None, changed_files: int = 0, deprecations: int = 0,
+               source_id: str | None = None) -> str | None:
+    """Compute a batching hint for ``validate`` or ``propose`` from the local ``run.json``."""
+    if phase == "validate" and (changed_files >= BATCH_MAX_FILES or deprecations >= BATCH_MAX_DEPRECATIONS):
+        return None
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    state, resolved_state_dir = found
+    ready = state.get("last_ready")
+    if not isinstance(ready, int) or ready <= 0:
+        return None
+    if phase == "validate":
+        if state.get("batch_parked") or state.get("stopped") in STOPPED_TERMINAL:
+            return None
+        fault = state.get("active_fault")
+        if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+            return None
+        rem_s = _remaining_seconds(state.get("deadline"))
+        if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+            return None
+        age_s = _batch_age_seconds(state.get("batch_opened_at"))
+        if age_s is not None and age_s >= BATCH_ENFORCE_MAX_AGE_S:
+            return None
+        dep_rem = _dep_remaining(state)
+        if deprecations > 0 and dep_rem is not None and deprecations >= dep_rem:
+            return None
+    active_sid = source_id if phase == "validate" else None
+    if phase == "validate" and not active_sid:
+        active_sid = _active_workspace_source_id(root)
+    return _batch_hint_text(state, resolved_state_dir, open_count=len(items), ready=ready, phase=phase,
+                            source_id=active_sid, reuse_source_id=bool(active_sid))
+
+
+def run_remaining_min(root: Path, bundle: str | None, *, state_dir: Path | None = None) -> int | None:
+    """Remaining minutes until the active run's deadline for ``root``, without network calls."""
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    return _remaining_minutes(found[0].get("deadline"))
+
+
+def _tail_parked_items(state: dict) -> list[str]:
+    raw = state.get("tail_parked_items")
+    if not isinstance(raw, list):
+        return []
+    return [item_id for item_id in raw if isinstance(item_id, str) and item_id]
+
+
+def _loop_hint_text(state: dict, *, ready: int | None = None, open_count: int | None = None) -> str | None:
+    """Concise, context-compaction-resistant anti-text-drop guard (and <=10m wrap-up cue)."""
+    if "collect" not in state or state.get("stopped") in STOPPED_TERMINAL:
+        return None
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return None
+    max_items = state.get("max_items")
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return None
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None:
+        return None
+    taken = len(state.get("taken") or ())
+    eff_open = open_count if open_count is not None else len(state.get("open_items") or ())
+    rem_min = max(0, rem_s // 60)
+    if rem_s <= MAINT_END_MARGIN_S:
+        if eff_open > 0:
+            return (
+                f"[WRAP UP] <=10m left ({rem_min}m, {taken}/{max_items} taken): "
+                "finish/propose or park current item (never maint skip for lack of time), "
+                "then call maint end directly; "
+                "NEVER emit text without a tool call or loop maint park+next."
+            )
+        return (
+            f"[WRAP UP] <=10m left ({rem_min}m, {taken}/{max_items} taken): "
+            "call maint end directly now (no exit 10/11 needed); "
+            "NEVER emit text without a tool call or loop maint park+next."
+        )
+    eff_ready = ready if isinstance(ready, int) and not isinstance(ready, bool) else state.get("last_ready")
+    has_ready = isinstance(eff_ready, int) and not isinstance(eff_ready, bool) and eff_ready > 0
+    if eff_open <= 0 and (taken >= max_items or not has_ready):
+        return None
+    ready_part = f", ready={eff_ready}" if isinstance(eff_ready, int) and not isinstance(eff_ready, bool) else ""
+    return (
+        f"[KEEP LOOPING] status=running ({rem_min}m left, {taken}/{max_items} taken{ready_part}): "
+        "NEVER emit text without a tool call (locks Auditor 6h); "
+        "call next tool; maint end at exit 10/11 or [WRAP UP] (<=10m left)."
+    )
+
+
+def loop_hint(root: Path, bundle: str | None, *, state_dir: Path | None = None) -> str | None:
+    """Compute the active run's anti-text-drop ``loop_hint`` for ``validate`` or ``propose`` locally."""
+    found = _run_for_workspace(root, bundle, state_dir)
+    if found is None:
+        return None
+    return _loop_hint_text(found[0])
+
+
+def _same_stream(a, b) -> bool:
+    """True when two Python streams share the same underlying OS file/pipe (e.g. shell ``2>&1``)."""
+    if a is b:
+        return True
+    try:
+        fa, fb = a.fileno(), b.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if fa == fb:
+        return True
+    try:
+        sa, sb = os.fstat(fa), os.fstat(fb)
+    except OSError:
+        return False
+    return sa.st_ino != 0 and (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def emit_loop_hint(hint: str | None, *, as_json: bool, in_stdout: bool) -> None:
+    """Mirror ``loop_hint`` to stderr whenever safe: survives stdout pipes/captures (``| python3``,
+    ``out=$(...)``, ``> file``) while never corrupting ``--json 2>&1`` or duplicating TOON stdout."""
+    if not hint:
+        return
+    same = _same_stream(sys.stdout, sys.stderr)
+    if same and (as_json or in_stdout):
+        return
+    if same:
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+    print(hint, file=sys.stderr)
+
+
+def _detect_previous_unended(state_dir: Path, bundle: str, run: str) -> dict | None:
+    """Record read-only telemetry when ``current-<bundle>.json`` still names a different prior run
+    that never finished ``maint end`` (e.g. a post-compaction plain-text drop or crash)."""
+    prev = _read(_pointer(state_dir, bundle))
+    if not isinstance(prev, dict):
+        return None
+    prev_run = prev.get("run")
+    if not isinstance(prev_run, str) or not prev_run or prev_run == run:
+        return None
+    prev_dir = run_dir(state_dir, prev_run)
+    prev_state = _read(prev_dir / "run.json")
+    info: dict[str, object] = {"run": prev_run, "has_report": (prev_dir / "report.json").is_file()}
+    if isinstance(prev_state, dict):
+        raw_taken = prev_state.get("taken")
+        info.update(
+            started_at=prev_state.get("started_at"),
+            taken=len(raw_taken) if isinstance(raw_taken, list) else None,
+            max_items=prev_state.get("max_items"),
+            deadline=prev_state.get("deadline"),
+            stopped=prev_state.get("stopped"),
+            had_fault=bool(prev_state.get("active_fault")),
+        )
+    return info
+
+
+def _set_fault(state: dict, *, kind: str, verb: str, code: int, status: int | None, error: str) -> None:
+    state["active_fault"] = {
+        "kind": kind,
+        "verb": verb,
+        "code": code,
+        "status": status,
+        "error": error[:300],
+        "at": _iso(_now()),
+    }
+
+
+def _clear_transient_fault(state: dict) -> bool:
+    """Drop a recovered service/auth fault while preserving a run-terminal quota_exhausted fault."""
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in TRANSIENT_FAULT_KINDS:
+        state.pop("active_fault", None)
+        return True
+    return False
+
+
+def _fault_text(result: dict, fallback: str) -> str:
+    for key in ("error", "detail"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:300]
+    for err in result.get("errors") or ():
+        if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+            return err["message"].strip()[:300]
+    return fallback
+
+
+def _fault_kind_for(code: int, status: object) -> str | None:
+    """Map an exit code + HTTP status to an unrecoverable fault kind, excluding 4xx client errors."""
+    if code == PREFLIGHT:
+        return "auth_failed"
+    is_5xx = isinstance(status, int) and not isinstance(status, bool) and status >= 500
+    if code == FAILED and (status is None or is_5xx):
+        return "service_error"
+    return None
+
+
+def _record_cli_fault(state_dir: Path, bundle: str | None, *, verb: str, code: int, status: int | None,
+                      error: str) -> None:
+    """Persist an unrecovered loop-verb service/auth failure into the active run's ``run.json``."""
+    kind = _fault_kind_for(code, status)
+    if kind is None:
+        return
+    with contextlib.suppress(Exception):
+        current = _current(state_dir, bundle)
+        run = current.get("run")
+        if not isinstance(run, str) or not run:
+            return
+        state = _read(run_dir(state_dir, run) / "run.json")
+        if state is None or "collect" not in state:
+            return
+        _set_fault(state, kind=kind, verb=verb, code=code, status=status, error=error)
+        _save_run(state_dir, state)
+
+
+def record_propose_exception(state_dir: Path, request: dict, exc: Exception, *,
+                             root: Path | None = None, bundle: str | None = None) -> None:
+    """Persist a pre-response ``propose`` service/auth exception so ``maint end`` stays unblocked."""
+    from aiwiki.cli import workspace
+
+    code = FAILED if isinstance(exc, OSError) else getattr(exc, "code", FAILED)
+    status = None if isinstance(exc, OSError) else getattr(exc, "status", None)
+    kind = _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code, status)
+    if kind is None:
+        return
+    with contextlib.suppress(Exception):
+        resolved_dir, run = state_dir, request.get("run")
+        current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == run), None)
+        if current is None and root is not None:
+            found = _run_for_workspace(root, bundle, state_dir)
+            if found is not None and (not run or found[0].get("run") == run):
+                resolved_dir, run = found[1], found[0].get("run")
+        elif current is not None:
+            run = current["run"]
+        else:
+            return
+        if not isinstance(run, str) or not run:
+            return
+        state = _read(run_dir(resolved_dir, run) / "run.json")
+        if state is None or "collect" not in state:
+            return
+        _set_fault(state, kind=kind, verb="propose", code=code, status=status, error=str(exc))
+        _save_run(resolved_dir, state)
+
+
+def record(state_dir: Path, request: dict, code: int, result: dict, *,
+           root: Path | None = None, bundle: str | None = None) -> None:
     """Note what ``propose`` sent during a current run, for its report; outside a run, nothing."""
     from aiwiki.cli import workspace
 
+    resolved_dir = state_dir
     current = next((c for c in _currents(state_dir) if c.get("run") and c["run"] == request.get("run")), None)
+    if current is None and root is not None:
+        found = _run_for_workspace(root, bundle, state_dir)
+        if found is not None and (not request.get("run") or found[0].get("run") == request.get("run")):
+            resolved_dir = found[1]
+            current = {"run": found[0]["run"], "bundle": found[0].get("bundle")}
     if current is None:
         return
     row = {"at": _iso(_now()), "items": request.get("work_items") or [], "exit": code, "job": result.get("id"),
@@ -356,16 +1334,20 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
            "sent": bool(result.get("id")) or "validation" not in result,
            "errors": sorted({error["code"] for error in result.get("errors") or []
                              if isinstance(error, dict) and isinstance(error.get("code"), str)})}
-    path = run_dir(state_dir, current["run"]) / "proposals.jsonl"
+    path = run_dir(resolved_dir, current["run"]) / "proposals.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as out:
         out.write(json.dumps(row, ensure_ascii=False) + "\n")
-    state = _read(run_dir(state_dir, current["run"]) / "run.json")
+    state = _read(run_dir(resolved_dir, current["run"]) / "run.json")
     if state is None:
         return
     dirty = False
     committed = code == OK or (code == workspace.CONFLICT and result.get("status") == "done")
     if committed:
+        if state.pop("active_fault", None) is not None:
+            dirty = True
+        if state.pop("tail_parked_items", None) is not None:
+            dirty = True
         if isinstance(result.get("closed_items"), list):
             closed = set(result["closed_items"])
         elif request.get("close_items", True) is False:
@@ -376,6 +1358,22 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
             remaining_open = [item_id for item_id in state["open_items"] if item_id not in closed]
             if remaining_open != state["open_items"]:
                 state["open_items"] = remaining_open
+                dirty = True
+            if not remaining_open:
+                if state.pop("batch_opened_at", None) is not None:
+                    dirty = True
+                if state.pop("batch_parked", None) is not None:
+                    dirty = True
+        if not result.get("deduplicated"):
+            raw_seq = state.get("batch_seq")
+            seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else 1
+            state["batch_seq"] = seq + 1
+            dirty = True
+        if closed and isinstance(state.get("stale_items"), dict):
+            stale_before = len(state["stale_items"])
+            for item_id in closed:
+                state["stale_items"].pop(item_id, None)
+            if len(state["stale_items"]) != stale_before:
                 dirty = True
         dep_count = sum(1 for entry in request.get("files") or []
                         if isinstance(entry, dict) and entry.get("op") == "deprecate")
@@ -391,6 +1389,11 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
             if remaining_open != state["open_items"]:
                 state["open_items"] = remaining_open
                 dirty = True
+            if not remaining_open:
+                if state.pop("batch_opened_at", None) is not None:
+                    dirty = True
+                if state.pop("batch_parked", None) is not None:
+                    dirty = True
     elif result.get("quota_scope") == "deprecations_per_day":
         dep = (state.get("quotas") or {}).get("deprecations_per_day") if isinstance(state.get("quotas"), dict) else None
         if isinstance(dep, dict):
@@ -398,8 +1401,18 @@ def record(state_dir: Path, request: dict, code: int, result: dict) -> None:
             if isinstance(dep.get("limit"), int):
                 dep["used"] = max(int(dep.get("used") or 0), dep["limit"])
             dirty = True
+    elif code == workspace.RATE_LIMITED:
+        _set_fault(state, kind="quota_exhausted", verb="propose", code=code,
+                   status=result.get("http_status") or 429, error=_fault_text(result, "propose rate limited"))
+        dirty = True
+    elif (kind := _fault_kind_for(PREFLIGHT if code == workspace.PREFLIGHT else code,
+                                  result.get("http_status"))) is not None:
+        fallback = "propose authentication failed" if kind == "auth_failed" else "propose failed"
+        _set_fault(state, kind=kind, verb="propose", code=code,
+                   status=result.get("http_status"), error=_fault_text(result, fallback))
+        dirty = True
     if dirty:
-        _save_run(state_dir, state)
+        _save_run(resolved_dir, state)
 
 
 def _proposals(state_dir: Path, run: str) -> list[dict]:
@@ -658,10 +1671,15 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     if isinstance(lease.get("quotas"), dict):
         state["quotas"] = lease["quotas"]
     state.setdefault("open_items", [])
+    state.setdefault("batch_seq", 1)
     # What the run start queued (design §5.3); a begin repeated within the run keeps those counts.
     if (lease.get("attention") or {}).get("status") != "not_run" or "attention" not in state:
         state["attention"] = lease.get("attention")
     try:
+        if "previous_unended_run" not in state:
+            prev_unended = _detect_previous_unended(state_dir, bundle, run)
+            if prev_unended is not None:
+                state["previous_unended_run"] = prev_unended
         if "cursors_before" not in state:  # where the run found the cursors, over repeated begins
             state["cursors_before"] = {name: _cursor(bundle, name) for name in COLLECTORS}
         _save_run(state_dir, state)
@@ -676,12 +1694,19 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
         if (Path(state["workspace"]) / workspace.META / "workspace.json").is_file() and _held(bundle, run) is None:
             reclaimed = _reset(state)  # edits of an item the writer took back (an expired lease)
             state["open_items"] = []
+            state.pop("batch_opened_at", None)
+            state.pop("batch_parked", None)
         pulled = workspace.pull(Path(state["workspace"]), bundle)
     except (MaintError, workspace.WorkspaceError, OSError) as exc:
         with contextlib.suppress(MaintError):  # let the next run take the lease at once
             _call("DELETE", "/maint/lease/maintainer", bundle=bundle, run=run)
-        _pointer(state_dir, bundle).unlink(missing_ok=True)
-        return PREFLIGHT, {"run": run, "failed": "workspace", "error": str(exc)}
+        if (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
+            with contextlib.suppress(OSError):
+                _pointer(state_dir, bundle).unlink(missing_ok=True)
+        return PREFLIGHT, {
+            "run": run, "failed": "workspace", "error": str(exc),
+            **({"previous_unended_run": state["previous_unended_run"]} if state.get("previous_unended_run") else {}),
+        }
     finally:
         started.release()
     collected = collect(bundle, run=run, work=folder / "collect", state_dir=state_dir, config=settings, only=only,
@@ -691,7 +1716,9 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
     queue = _status(bundle, unread)  # only the summary's ready counts: unread, they are null
     if isinstance((queue or {}).get("quotas"), dict) and "quotas" not in state:
         state["quotas"] = queue["quotas"]
+    state.pop("active_fault", None)
     _save_run(state_dir, state)
+    rem_min = _remaining_minutes(state.get("deadline"))
     # A summary of at most ~2 KB; the lists behind its counts are in run.json.
     return _collect_code(collected), {
         "run": run, "bundle": bundle, "workspace": state["workspace"], "base_revision": pulled["base_revision"],
@@ -706,7 +1733,9 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
             kind: group["count"] for kind, group in sorted((queue.get("ready_by_origin") or {}).items())},
         **({"quotas": state["quotas"]} if isinstance(state.get("quotas"), dict) else {}),
         **({"status_error": unread[0]} if unread else {}),
-        "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"])},
+        **({"previous_unended_run": state["previous_unended_run"]} if state.get("previous_unended_run") else {}),
+        "budget": {"max_items": state["max_items"], "deadline": state["deadline"], "taken": len(state["taken"]),
+                   **({"remaining_min": rem_min} if rem_min is not None else {})},
         "record": str(folder / "run.json"),
         "next": f"ai-wiki maint next --state-dir {state_dir} --json",
     }
@@ -717,15 +1746,23 @@ def begin(bundle: str, *, run: str, state_dir: Path, config: Path | None, max_it
 
 def _commands(state: dict, state_dir: Path, item_id: str, *, open_items: list[str] | None = None,
               ready: int | None = None) -> list[str]:
-    tail = "" if state_dir == cli._STATE_DIR.expanduser() else f" --state-dir {state_dir}"
+    tail = _state_dir_tail(state_dir)
     ws = state["workspace"]
     items = open_items if open_items else [item_id]
     flags = " ".join(f"--item {i}" for i in items)
-    cmds = [f"ai-wiki validate --dir {ws} {flags}", f"ai-wiki propose --dir {ws} {flags}{tail}",
-            f"ai-wiki maint skip {item_id} --reason <reason>{tail}"]
-    has_budget = len(state.get("taken") or ()) < state.get("max_items", 0) and _iso(_now()) < state.get("deadline", "")
-    if ready and len(items) < 4 and has_budget:
-        cmds.append(f"ai-wiki maint next --batch{tail} --json")
+    val_cmd = f"ai-wiki validate --dir {ws} {flags}"
+    prop_cmd = f"ai-wiki propose --dir {ws} {flags}{tail}"
+    skip_cmd = f"ai-wiki maint skip {item_id} --reason <reason>{tail}"
+    batch_cmd = f"ai-wiki maint next --batch{tail} --json"
+    rem_s = _remaining_seconds(state.get("deadline"))
+    can_batch = (bool(ready) and len(items) < BATCH_TARGET_MAX and _has_budget(state)
+                 and rem_s is not None and rem_s > MAINT_END_MARGIN_S)
+    if (can_batch and _batch_guard_enforced(state, ready=ready)
+            and len(items) < _effective_min_batch(state, open_count=len(items))):
+        return [val_cmd, batch_cmd, prop_cmd, skip_cmd]
+    cmds = [val_cmd, prop_cmd, skip_cmd]
+    if can_batch:
+        cmds.append(batch_cmd)
     return cmds
 
 
@@ -748,6 +1785,10 @@ def _fit_brief(brief: dict) -> dict:
 
     if size() > BRIEF_BYTES and len(brief.get("brief", "")) > 120:
         brief["brief"] = brief["brief"][:120]
+    if size() > BRIEF_BYTES and "loop_hint" in brief:
+        brief.pop("loop_hint", None)
+    if size() > BRIEF_BYTES and "batch_hint" in brief:
+        brief.pop("batch_hint", None)
     if size() > BRIEF_BYTES and "triage_hints" in brief:
         brief.pop("triage_hints", None)
     while size() > BRIEF_BYTES and len(brief.get("files") or []) > 1:
@@ -761,7 +1802,8 @@ def _fit_brief(brief: dict) -> dict:
     return brief
 
 
-def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tuple[int, dict]:
+def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False,
+              loop_hint_out: list[str] | None = None) -> tuple[int, dict]:
     """Claim the next item within the run's budget and fetch its evidence into the workspace.
 
     ``batch`` claims one more beside the items the run already holds, with their edits still in
@@ -773,34 +1815,83 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
     changed = workspace.changes(root, workspace.load(root))[0]
     pending = workspace.conflicts(root)
     if (changed or pending) and not batch:
-        held = _held(state["bundle"], state["run"])
-        return DIRTY, {"error": f"the workspace holds changes of item {held}: propose them, or skip or park it"
-                       if held else f"the workspace holds changes but run {state['run']} has no item in progress; "
-                                    f"run ai-wiki maint begin --run {state['run']} to reset it",
-                       "item": held, "changes": sorted(changed), "conflicts": pending}
+        held_all = _held_all(state["bundle"], state["run"])
+        held = held_all[0] if held_all else None
+        if held:
+            last_ready = state.get("last_ready")
+            rem_s_dirty = _remaining_seconds(state.get("deadline"))
+            batch_add = ""
+            open_existing = _reconcile_open(state.get("open_items"), held_all)
+            if (isinstance(last_ready, int) and not isinstance(last_ready, bool)
+                    and last_ready > 0 and _has_budget(state)
+                    and rem_s_dirty is not None and rem_s_dirty > MAINT_END_MARGIN_S
+                    and len(open_existing) < BATCH_TARGET_MAX and len(changed) < BATCH_MAX_FILES):
+                bname = state.get("bundle")
+                bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
+                tail = _state_dir_tail(state_dir)
+                batch_add = f", or claim another batch item with `ai-wiki {bundle_flag}maint next --batch{tail} --json`"
+            err = f"the workspace holds changes of item {held}: propose them, skip or park it{batch_add}"
+        else:
+            err = (f"the workspace holds changes but run {state['run']} has no item in progress; "
+                   f"run ai-wiki maint begin --run {state['run']} to reset it")
+        return DIRTY, {"error": err, "item": held, "changes": sorted(changed), "conflicts": pending}
     closed = []  # member links this host could not read, closed (or parked) on the way
     while True:
+        rem_s = _remaining_seconds(state.get("deadline"))
+        tail_parked = _tail_parked_items(state)
+        tail_park_stop = (
+            rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+            and len(tail_parked) >= TAIL_PARK_STOP_LIMIT
+        )
+        past_deadline = _iso(_now()) >= state["deadline"]
         stop = ("budget" if len(state["taken"]) >= state["max_items"]
-                else "deadline" if _iso(_now()) >= state["deadline"] else None)
+                else "deadline" if past_deadline or tail_park_stop else None)
         if stop:
             state["stopped"] = stop
             _save_run(state_dir, state)
             open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
                           if batch else [])
             end_cmd = "ai-wiki maint end --run " + state["run"]
+            stop_extra = ({"reason": "tail_park_limit", "tail_parked": tail_parked}
+                          if stop == "deadline" and not past_deadline and tail_park_stop else {})
             if open_batch:
                 propose_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[1]
-                return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
-                                "deadline": state["deadline"], "open_items": open_batch, "propose_first": True,
+                return BUDGET, {"stopped": stop, **stop_extra, "taken": len(state["taken"]),
+                                "max_items": state["max_items"], "deadline": state["deadline"],
+                                "open_items": open_batch, "propose_first": True,
                                 "next": propose_cmd, "then": end_cmd, **({"closed": closed} if closed else {})}
-            return BUDGET, {"stopped": stop, "taken": len(state["taken"]), "max_items": state["max_items"],
-                            "deadline": state["deadline"], "next": end_cmd,
+            return BUDGET, {"stopped": stop, **stop_extra, "taken": len(state["taken"]),
+                            "max_items": state["max_items"], "deadline": state["deadline"], "next": end_cmd,
                             **({"closed": closed} if closed else {})}
+        if batch and (len(state.get("open_items") or ()) >= BATCH_TARGET_MAX or len(changed) >= BATCH_MAX_FILES):
+            open_batch = _reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
+            if open_batch != (state.get("open_items") or []):
+                state["open_items"] = open_batch
+                _save_run(state_dir, state)
+            if open_batch and (len(open_batch) >= BATCH_TARGET_MAX or len(changed) >= BATCH_MAX_FILES):
+                val_cmd, prop_cmd = _commands(state, state_dir, open_batch[0], open_items=open_batch, ready=0)[:2]
+                why = (f"{len(open_batch)}/{BATCH_TARGET_MAX} open items"
+                       if len(open_batch) >= BATCH_TARGET_MAX
+                       else f"{len(changed)}/{BATCH_MAX_FILES} changed files")
+                raise MaintError(
+                    f"batch is full ({why}); validate and propose open items before claiming more",
+                    USAGE,
+                    detail={
+                        "code": "batch_full",
+                        "open_items": open_batch,
+                        "max_items": BATCH_TARGET_MAX,
+                        "changed_files": len(changed),
+                        "max_files": BATCH_MAX_FILES,
+                        "next": val_cmd,
+                        "then": prop_cmd,
+                    },
+                )
         answer = _call("POST", "/maint/items/next", bundle=state["bundle"], run=state["run"],
                        params={"more": "true"} if batch else None)[1]
         item = answer.get("item")
         if not item:
             state["stopped"] = "queue_empty"
+            state["last_ready"] = 0
             _save_run(state_dir, state)
             open_batch = (_reconcile_open(state.get("open_items"), _held_all(state["bundle"], state["run"]))
                           if batch else [])
@@ -832,28 +1923,68 @@ def next_item(state_dir: Path, bundle: str | None, *, batch: bool = False) -> tu
             open_items.insert(0, item["id"])
     else:
         open_items = [item["id"]]
+    dirty = False
+    prev_open = state.get("open_items") or []
+    if state.get("stopped") is not None:
+        state["stopped"] = None
+        dirty = True
+    if _clear_transient_fault(state):
+        dirty = True
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
+        dirty = True
+    if open_items and (not prev_open or not state.get("batch_opened_at")):
+        state["batch_opened_at"] = _iso(_now())
+        if not prev_open:
+            state.pop("batch_parked", None)
+        dirty = True
+    ready = answer.get("ready")
+    if isinstance(ready, int) and state.get("last_ready") != ready:
+        state["last_ready"] = ready
+        dirty = True
+    stale_path = _is_stale_attention(item)
+    if stale_path is not None:
+        stale_items = state.setdefault("stale_items", {})
+        if isinstance(stale_items, dict) and stale_items.get(item["id"]) != stale_path:
+            stale_items[item["id"]] = stale_path
+            dirty = True
+    if dirty:
         _save_run(state_dir, state)
     files, _claimed = workspace._item_evidence(root, state["bundle"], item["id"])
     history = item["attempts"]["history"]
     dep_rem = _dep_remaining(state)
     hints = _triage_hints(item, len(files))
+    active_sid = _active_workspace_source_id(root)
+    batch_sid = active_sid or _suggested_batch_source_id(state)
+    eff_min = _effective_min_batch(state, open_count=len(open_items))
+    b_hint = (_batch_hint_text(state, state_dir, open_count=len(open_items), ready=ready, phase="next",
+                               source_id=batch_sid, reuse_source_id=bool(active_sid))
+              if isinstance(ready, int) else None)
+    l_hint = _loop_hint_text(state, ready=ready, open_count=len(open_items))
+    if l_hint and loop_hint_out is not None:
+        loop_hint_out.append(l_hint)
+    rem_min = _remaining_minutes(state.get("deadline"))
+    batch_info: dict = {"open": open_items, "size": len(open_items), "source_id": batch_sid}
+    if _batch_guard_enforced(state, ready=ready):
+        batch_info["min"] = eff_min
     brief = {
         "item": item["id"], "topic_key": item["topic_key"], "origin": item["origin"].get("kind"),
         "priority": item["priority"], "brief": item["brief"][:300], "resumed": answer.get("resumed"),
         "attempts": {"started": item["attempts"]["started"], "counted": item["attempts"]["counted"],
                      **({"last_class": history[-1].get("class")} if history else {})},
-        "ready": answer.get("ready"), "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
-                                                 "deadline": state["deadline"]},
-        "batch": {"open": open_items, "size": len(open_items)},
+        "ready": ready, "budget": {"taken": len(state["taken"]), "max_items": state["max_items"],
+                                   "deadline": state["deadline"],
+                                   **({"remaining_min": rem_min} if rem_min is not None else {})},
+        "batch": batch_info,
+        **({"batch_hint": b_hint} if b_hint else {}),
+        **({"loop_hint": l_hint} if l_hint else {}),
         **({"quotas": {"deprecations_remaining": dep_rem}} if dep_rem is not None else {}),
         **({"deprecation_hint": ("deprecations_per_day=0: omit --deprecate/--retire "
                                  "(park deprecation-only items as capacity; keep running).")} if dep_rem == 0 else {}),
         **({"triage_hints": hints} if hints else {}),
         "evidence_dir": str(root / workspace.META / "items" / item["id"]), "files_total": len(files),
         "files": [{"name": file.name.split("/", 1)[1], "bytes": len(file.data)} for file in files],
-        "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=answer.get("ready")),
+        "commands": _commands(state, state_dir, item["id"], open_items=open_items, ready=ready),
         **({"closed": closed} if closed else {}),
     }
     return OK, _fit_brief(brief)
@@ -921,6 +2052,13 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     if (body.get("outcome") in ("duplicate", "skipped")
             and isinstance(body.get("reason"), str) and body["reason"].startswith("duplicate_of:")):
         _validate_duplicate_target(Path(state["workspace"]), body["reason"])
+    if body.get("outcome") in ("skipped", "duplicate"):
+        _validate_skip_no_time_excuse(state, state_dir, item_id, body.get("note"))
+    stale_template: str | None = None
+    if body.get("outcome") == "skipped":
+        stale_path = _stale_item_path(state, item_id)
+        if stale_path is not None:
+            stale_template = _validate_stale_skip(state, item_id, stale_path, body.get("note"))
     route = f"/maint/items/{quote(item_id, safe='')}"
     try:
         item = _call("POST", f"{route}/resolve", bundle=state["bundle"], run=state["run"], body=body)[1]
@@ -933,16 +2071,92 @@ def resolve(state_dir: Path, bundle: str | None, item_id: str, body: dict) -> tu
     resolution = item.get("resolution") or {}
     held = _held_all(state["bundle"], state["run"])
     open_items = _reconcile_open(state.get("open_items"), held) if held else []
+    dirty = False
     if state.get("open_items") != open_items:
         state["open_items"] = open_items
+        dirty = True
+    if not open_items:
+        if state.pop("batch_opened_at", None) is not None:
+            dirty = True
+        if state.pop("batch_parked", None) is not None:
+            dirty = True
+    elif body.get("outcome") == "parked" and not state.get("batch_parked"):
+        state["batch_parked"] = True
+        dirty = True
+    if stale_template is not None:
+        templates = state.setdefault("stale_skip_templates", {})
+        if isinstance(templates, dict) and templates.get(stale_template) != item_id:
+            templates[stale_template] = item_id
+            dirty = True
+    if isinstance(state.get("stale_items"), dict) and item_id in state["stale_items"]:
+        state["stale_items"].pop(item_id, None)
+        dirty = True
+    eff_ready: int | None = None
+    if body.get("outcome") == "split":
+        children = resolution.get("children")
+        child_count = len(children) if isinstance(children, list) else 0
+        last_ready = state.get("last_ready")
+        base_ready = last_ready if isinstance(last_ready, int) and not isinstance(last_ready, bool) else 0
+        if child_count > 0:
+            eff_ready = max(base_ready, child_count)
+            if state.get("last_ready") != eff_ready:
+                state["last_ready"] = eff_ready
+                dirty = True
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if (body.get("outcome") == "parked"
+            and body.get("class") in TAIL_PARK_STOP_CLASSES
+            and rem_s is not None and rem_s <= MAINT_END_MARGIN_S):
+        tail_parked = _tail_parked_items(state)
+        if item["id"] not in tail_parked:
+            tail_parked.append(item["id"])
+            state["tail_parked_items"] = tail_parked
+            dirty = True
+    # Preserve active_fault across `maint park` (SKILL.md §3.4: propose exit 11/4/1 -> park -> maint end).
+    if body.get("outcome") != "parked" and _clear_transient_fault(state):
+        dirty = True
+    if dirty:
         _save_run(state_dir, state)
     else:
         _touch_run(state_dir, state["run"])
     # An item closed out of a batch leaves the edits of the items the run still holds.
     reverted = [] if held else _reset(state)
+    rem_min = None if rem_s is None else max(0, rem_s // 60)
+    l_hint = _loop_hint_text(state, ready=eff_ready, open_count=len(open_items))
+    bname = state.get("bundle")
+    bundle_flag = f"-b {bname} " if isinstance(bname, str) and bname else ""
+    tail = _state_dir_tail(state_dir)
+    if open_items:
+        in_tail = rem_s is not None and rem_s <= MAINT_END_MARGIN_S
+        if ((body.get("outcome") == "parked" or in_tail)
+                and isinstance(state.get("workspace"), str) and state["workspace"]):
+            flags = " ".join(f"--item {oid}" for oid in open_items)
+            next_cmd = f"ai-wiki {bundle_flag}propose --dir {state['workspace']} {flags}{tail}"
+        else:
+            next_cmd = f"ai-wiki {bundle_flag}maint next --batch{tail} --json"
+        active_sid = _active_workspace_source_id(Path(state["workspace"]))
+    else:
+        should_end = (
+            rem_s is not None and (
+                rem_s <= 0
+                or (rem_s <= MAINT_END_MARGIN_S
+                    and body.get("outcome") == "parked"
+                    and body.get("class") in TAIL_PARK_STOP_CLASSES)
+                or (rem_s <= MAINT_END_MARGIN_S
+                    and len(_tail_parked_items(state)) >= TAIL_PARK_STOP_LIMIT)
+            )
+        )
+        if should_end:
+            next_cmd = f"ai-wiki {bundle_flag}maint end --run {state['run']}{tail} --format md"
+        else:
+            next_cmd = "ai-wiki maint next --json"
+        active_sid = None
     return OK, {"item": item["id"], "status": item["status"], "reverted": reverted,
                 **{key: resolution[key] for key in ("reason", "children") if resolution.get(key)},
-                "next": "ai-wiki maint next --json"}
+                **({"open_items": open_items} if open_items else {}),
+                **({"batch_source_id": active_sid} if active_sid else {}),
+                **({"remaining_min": rem_min} if rem_min is not None else {}),
+                **({"loop_hint": l_hint} if l_hint else {}),
+                "next": next_cmd}
 
 
 def _git_evidence(bundle: str, state_dir: Path, match: re.Match, repos: object,
@@ -1108,7 +2322,10 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str,
                          "source:sources/<file>", USAGE)
     _call("POST", f"/maint/items/{quote(item_id, safe='')}/files", bundle=state["bundle"], run=state["run"],
           body={"name": file["name"], "origin": file["origin"], "content_b64": base64.b64encode(file["data"]).decode()})
-    _touch_run(state_dir, state["run"])
+    if _clear_transient_fault(state):
+        _save_run(state_dir, state)
+    else:
+        _touch_run(state_dir, state["run"])
     root = Path(state["workspace"])
     workspace._item_evidence(root, state["bundle"], item_id)
     result = {"item": item_id, "file": file["name"], "bytes": file["bytes"], "sha256": file["sha256"],
@@ -1123,6 +2340,112 @@ def add_evidence(state_dir: Path, bundle: str | None, item_id: str, ref: str,
 
 
 # --- end and status ------------------------------------------------------------------------------
+
+
+def _workspace_has_changes(state: dict) -> bool:
+    """True when the run's local workspace holds uncommitted edits or unresolved conflicts."""
+    from aiwiki.cli import workspace
+
+    ws = state.get("workspace")
+    if not isinstance(ws, str) or not ws:
+        return False
+    root = Path(ws)
+    if not (root / workspace.META / "workspace.json").is_file():
+        return False
+    try:
+        changed = workspace.changes(root, workspace.load(root))[0]
+        pending = workspace.conflicts(root)
+    except (workspace.WorkspaceError, OSError, ValueError):
+        return False
+    return bool(changed or pending)
+
+
+def _live_changeset_quota_exhausted(snapshot: dict) -> bool:
+    quotas = snapshot.get("quotas")
+    if not isinstance(quotas, dict):
+        return False
+    for key in CHANGESET_QUOTA_KEYS:
+        row = quotas.get(key)
+        if isinstance(row, dict):
+            rem = row.get("remaining")
+            if isinstance(rem, int) and not isinstance(rem, bool) and rem <= 0:
+                return True
+    return False
+
+
+def _check_end_guard(state: dict, state_dir: Path, run: str, bundle: str | None,
+                     snapshot: dict, unread: list[str]) -> None:
+    """Refuse a voluntary premature ``maint end`` while budget, queue work and deadline margin remain.
+
+    Never traps a lease on incomplete begin, genuine terminal stops, near-deadline close-out
+    (<= ``MAINT_END_MARGIN_S``), empty clean queue, live status outage (0.3.38), expired/moved lease,
+    exhausted changeset quotas, or a deterministically recorded CLI fault in ``run.json``.
+    """
+    if "collect" not in state:
+        return
+    max_items = state.get("max_items")
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return
+    if state.get("stopped") in STOPPED_TERMINAL:
+        return
+    taken = len(state.get("taken") or ())
+    if taken >= max_items:
+        return
+    rem_s = _remaining_seconds(state.get("deadline"))
+    if rem_s is None or rem_s <= MAINT_END_MARGIN_S:
+        return
+    fault = state.get("active_fault")
+    if isinstance(fault, dict) and fault.get("kind") in FAULT_KINDS:
+        return
+    if unread:
+        return
+    if "leases" in snapshot and isinstance(snapshot.get("leases"), dict):
+        lease = snapshot["leases"].get("maintainer")
+        if not isinstance(lease, dict) or not lease.get("active") or lease.get("run") != run:
+            return
+    if _live_changeset_quota_exhausted(snapshot):
+        return
+    items_map = snapshot.get("items") if isinstance(snapshot.get("items"), dict) else {}
+    live_ready = int(((items_map.get("ready") or {}).get("count")) or 0)
+    open_items = [item_id for item_id in (state.get("open_items") or ()) if isinstance(item_id, str) and item_id]
+    dirty_ws = _workspace_has_changes(state) if open_items else False
+    if live_ready <= 0 and not (dirty_ws and open_items):
+        return
+    rem_min = max(0, rem_s // 60)
+    bundle_flag = f"-b {bundle} " if isinstance(bundle, str) and bundle else ""
+    tail = _state_dir_tail(state_dir)
+    if dirty_ws and open_items and isinstance(state.get("workspace"), str) and state["workspace"]:
+        flags = " ".join(f"--item {item_id}" for item_id in open_items)
+        next_cmd = f"ai-wiki {bundle_flag}propose --dir {state['workspace']} {flags}{tail}"
+    else:
+        next_cmd = f"ai-wiki {bundle_flag}maint next{tail} --json"
+    detail = {
+        "code": "premature_end",
+        "run": run,
+        "bundle": bundle,
+        "taken": taken,
+        "max_items": max_items,
+        "remaining_budget": max(0, max_items - taken),
+        "deadline": state.get("deadline"),
+        "remaining_min": rem_min,
+        "remaining_s": rem_s,
+        "margin_s": MAINT_END_MARGIN_S,
+        "ready": live_ready,
+        "open_items": open_items,
+        "dirty_workspace": dirty_ws,
+        "next": next_cmd,
+    }
+    dirty_note = (f", {len(open_items)} open item(s) with uncommitted workspace edits"
+                  if dirty_ws and open_items else "")
+    rem_label = f"{rem_min}m{rem_s % 60:02d}s" if rem_s < MAINT_END_MARGIN_S + 60 else f"~{rem_min}m"
+    raise MaintError(
+        f"refusing to end run {run} early (lease kept): {taken}/{max_items} items taken "
+        f"({max_items - taken} budget left), {rem_label} remaining before deadline {state.get('deadline')} "
+        f"(guard margin {MAINT_END_MARGIN_S // 60}m), {live_ready} ready in queue{dirty_note}; "
+        f"continue with `{next_cmd}`; NEVER use maint skip for lack of time (skip permanently closes items and "
+        f"parks unverified pages—use `maint park --class timeout` if an item cannot finish before wrap-up)",
+        USAGE, detail=detail,
+    )
 
 
 def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[int, dict, str]:
@@ -1152,14 +2475,22 @@ def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[in
     # Neither status read may stop the release: an unread one leaves its fields unknown in the report.
     unread: list[str] = []
     snapshot = _status(bundle, unread) or {}
+    _check_end_guard(state, state_dir, run, bundle, snapshot, unread)
+    lease_delete_failed = False
     try:
         released = _call("DELETE", "/maint/lease/maintainer", bundle=bundle, run=run)[1]
     except MaintError as exc:
+        lease_delete_failed = True
         released = {"released": False, "error": str(exc)}
+        kind = _fault_kind_for(exc.code, exc.status)
+        if kind is not None and "collect" in state:
+            _set_fault(state, kind=kind, verb="end", code=exc.code, status=exc.status, error=str(exc))
+            with contextlib.suppress(OSError):
+                _save_run(state_dir, state)
     # needs_human as the release leaves it: an interrupted item may reach its attempt cap there.
     # Not after a failed read: a writer that just took ~100 s to answer 524 would take as long
     # again, and the report would wait on it (round-1 review R1-1).
-    after = None if unread else _status(bundle, unread)
+    after = None if (unread or lease_delete_failed) else _status(bundle, unread)
     snapshot["needs_human"] = None if after is None else after.get("needs_human") or []
     items = []
     for item_id in state["taken"]:
@@ -1178,8 +2509,13 @@ def end(state_dir: Path, bundle: str | None, run: str | None = None) -> tuple[in
     folder = run_dir(state_dir, run)
     _write(folder / "report.json", built)
     (folder / "report.md").write_text(markdown, encoding="utf-8")
-    if bundle and (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
-        _pointer(state_dir, bundle).unlink()
+    if not lease_delete_failed:
+        if "collect" in state and state.pop("active_fault", None) is not None:
+            with contextlib.suppress(OSError):
+                _save_run(state_dir, state)
+        if bundle and (_read(_pointer(state_dir, bundle)) or {}).get("run") == run:
+            with contextlib.suppress(OSError):
+                _pointer(state_dir, bundle).unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # disk housekeeping never fails the run's report
         built["workspaces_pruned"] = prune_workspaces(state_dir, "runs")
     code = PREFLIGHT if "collect" not in state else NEEDS_HUMAN if built["needs_human"] else OK
@@ -1406,8 +2742,8 @@ def add_parser(sub, common: dict) -> None:
     maint = sub.add_parser(
         "maint", help="the maintainer loop: begin, next, skip/park/split, end; migration verbs",
         command_path="ai-wiki maint", epilog=cli._examples(
-            'ai-wiki -b solvely-wiki maint begin --run "$MULTICA_ISSUE_ID"', "ai-wiki maint next --json",
-            'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md'), **common)
+            "ai-wiki -b solvely-wiki maint begin --run <issue-uuid>", "ai-wiki maint next --json",
+            "ai-wiki maint end --run <issue-uuid> --format md"), **common)
     verbs = maint.add_subparsers(dest="action", required=True)
 
     def verb(name: str, help_: str, *examples: str) -> argparse.ArgumentParser:
@@ -1417,10 +2753,11 @@ def add_parser(sub, common: dict) -> None:
         return parser
 
     begin_ = verb("begin", "doctor, lease, audit resubmission, workspace pull and collect (exit 4 fails closed)",
-                  'ai-wiki -b solvely-wiki maint begin --run "$MULTICA_ISSUE_ID"',
+                  "ai-wiki -b solvely-wiki maint begin --run <issue-uuid>",
                   "ai-wiki maint begin --run WAIO-612 --max-items 3 --only repos",
                   "ai-wiki maint begin --run WAIO-613 --max-items 3 --only inbox")
-    begin_.add_argument("--run", required=True, type=cli._run, help="the run id (X-AIWiki-Run)")
+    begin_.add_argument("--run", required=True, type=cli._run,
+                        help="the run id (X-AIWiki-Run), e.g. explicit issue UUID")
     begin_.add_argument("--max-items", type=cli._positive, default=6, help="items this run may take (default: 6)")
     begin_.add_argument("--deadline", type=_duration, default=100 * 60, help="stop taking items after (default: 100m)")
     begin_.add_argument("--dir", type=Path, help="the workspace (default: <state-dir>/runs/<run>/ws)")
@@ -1456,7 +2793,7 @@ def add_parser(sub, common: dict) -> None:
     split.add_argument("--group", action="append", type=_group, required=True, metavar="FILE[,FILE…]")
     split.add_argument("--reason")
     end_ = verb("end", "release the lease and print the run's report (exit 3: new needs_human)",
-                'ai-wiki maint end --run "$MULTICA_ISSUE_ID" --format md', "ai-wiki maint end --format md",
+                "ai-wiki maint end --run <issue-uuid> --format md", "ai-wiki maint end --format md",
                 "ai-wiki maint end --run WAIO-612 --json")
     end_.add_argument("--run", type=cli._run, help="the run id (default: active run from current-<bundle>.json)")
     end_.add_argument("--format", choices=("md", "json"), default="md")
@@ -1508,6 +2845,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
 
     state_dir = Path(a.state_dir).expanduser().resolve()
     as_json = getattr(a, "json", False)
+    stderr_loop_hint: str | None = None
     try:
         if a.action == "begin":
             code, result = begin(_bundle(selected), run=a.run, state_dir=state_dir, config=a.config,
@@ -1527,7 +2865,10 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
                 _save_run(state_dir, state)
             code, result = _collect_code(results), {"bundle": bundle, "run": run, "collect": results}
         elif a.action == "next":
-            code, result = next_item(state_dir, selected, batch=a.batch)
+            hint_out: list[str] = []
+            code, result = next_item(state_dir, selected, batch=a.batch, loop_hint_out=hint_out)
+            if code == OK and hint_out:
+                stderr_loop_hint = hint_out[0]
         elif a.action == "add-evidence":
             code, result = add_evidence(state_dir, selected, a.item, a.ref, a.config)
         elif a.action == "skip":
@@ -1537,13 +2878,19 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = resolve(state_dir, selected, a.item, {
                 "outcome": "duplicate" if duplicate else "skipped", "reason": a.reason,
                 **({"note": a.note} if a.note else {})})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "park":
             code, result = resolve(state_dir, selected, a.item,
                                    {"outcome": "parked", "class": a.cls, "reason": a.detail})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "split":
             code, result = resolve(state_dir, selected, a.item, {
                 "outcome": "split", "children": [{"files": group} for group in a.group],
                 **({"reason": a.reason} if a.reason else {})})
+            if code == OK and isinstance(result.get("loop_hint"), str):
+                stderr_loop_hint = result["loop_hint"]
         elif a.action == "end":
             code, result, markdown = end(state_dir, selected, a.run)
             if a.json or a.format == "json":
@@ -1578,10 +2925,19 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = OK, import_ledger(_bundle(selected), a.ledger.expanduser())
     except (MaintError, workspace.WorkspaceError, OSError) as exc:  # OSError: the writer or a file unreachable
         code = FAILED if isinstance(exc, OSError) else exc.code
+        if a.action in LOOP_FAULT_VERBS:
+            _record_cli_fault(state_dir, selected, verb=a.action, code=code,
+                              status=getattr(exc, "status", None), error=str(exc))
+        detail = getattr(exc, "detail", None)
         if as_json:
             print(json.dumps({"error": str(exc), "status": getattr(exc, "status", None),
-                              "detail": getattr(exc, "detail", None)}, ensure_ascii=False))
+                              "detail": detail}, ensure_ascii=False))
             return code
-        cli._fail(str(exc), help_command=f"ai-wiki maint {a.action} --help", code=code)
+        if isinstance(detail, dict) and detail.get("code") == "premature_end":
+            print(f"ai-wiki: {exc}", file=sys.stderr)
+        help_cmd = (detail["next"] if isinstance(detail, dict) and isinstance(detail.get("next"), str)
+                    and detail["next"] else f"ai-wiki maint {a.action} --help")
+        cli._fail(str(exc), help_command=help_cmd, code=code)
     _print(result, as_json, a.action.replace("-", "_"))
+    emit_loop_hint(stderr_loop_hint, as_json=as_json, in_stdout=isinstance(result, dict) and "loop_hint" in result)
     return code

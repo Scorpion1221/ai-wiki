@@ -989,22 +989,42 @@ def test_non_identity_phrase_keeps_bm25_bonus_and_single_scaling_in_hybrid(
     assert hyb_by_path[tags_phrase]["score"] < lex_by_path[tags_phrase]["score"]
 
 
-def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monkeypatch) -> None:
-    """2026-12-07 (0.3.57): only deprecated concepts are excluded from active_phrase; stale and
-    draft concepts with exact identity-field phrase matches stay pinned (e.g. exact error-message
-    alias lookups), while deprecated identity-field hits stay excluded."""
-    stale_doc = "risks/empty-provider-output-2026-09.md"
+def test_stale_draft_and_deprecated_identity_phrase_hits_are_not_pinned(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.79): active_phrase aligns with RRF_INACTIVE_CAP (0.65), excluding
+    deprecated (0.20), stale (0.60, declared or default-expired), and draft (0.65) concepts
+    from exact-phrase pinning while keeping active stable concepts (>= 0.704) pinned and
+    preserving truthful match['phrase'] + BM25 phrase_score for inactive fallback recall."""
+    for i in range(12):
+        _write_concept(tmp_path, f"references/bg-{i}.md", f"Background {i}", "Unrelated filler note.")
+
+    declared_stale = "risks/empty-provider-output-2026-09.md"
+    default_stale = "risks/default-expired-output-2026-08.md"
     draft_doc = "features/winter-pause-draft.md"
     dep_doc = "risks/empty-provider-deprecated.md"
-    other_doc = "risks/unrelated-gemini-note.md"
+    active_other = "risks/active-gemini-retry-overview.md"
 
     _write_concept(
         tmp_path,
-        stale_doc,
+        declared_stale,
         "Provider Output Gap",
         "Semantic empty provider output details.",
         stale_after="2020-01-01",
         aliases=["gemini MAX_TOKENS"],
+    )
+    # Default-expiry stale (no stale_after, generated >90d ago -> freshness='stale', basis='default', mult=0.60)
+    default_stale_path = _write_concept(
+        tmp_path,
+        default_stale,
+        "Gemini MAX_TOKENS Legacy Gap",
+        "Legacy default-expired provider note.",
+        stale_after=None,
+    )
+    default_stale_path.write_text(
+        default_stale_path.read_text(encoding="utf-8").replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            "generated: {by: process:curator, at: '2020-01-01T00:00:00Z'}",
+        ),
+        encoding="utf-8",
     )
     _write_concept(
         tmp_path,
@@ -1023,9 +1043,10 @@ def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monk
     )
     _write_concept(
         tmp_path,
-        other_doc,
+        active_other,
         "Gemini Retry Overview",
-        "Handles gemini retries and max tokens caps across providers.",
+        "Handles gemini retries and max tokens caps across providers. " * 6,
+        description="Current gemini retry handling for max tokens caps.",
     )
 
     seen_phrase: list[set[str]] = []
@@ -1035,15 +1056,193 @@ def test_stale_and_draft_identity_phrase_hits_remain_pinned(tmp_path: Path, monk
         seen_phrase.append(set(phrase))
         return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
 
-    vec_order = [other_doc, dep_doc, draft_doc, stale_doc]
+    # Even with all inactive docs present in vector, none may enter fuse()'s phrase set or beat active_other.
+    vec_order = [active_other, declared_stale, default_stale, draft_doc, dep_doc]
     monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store(vec_order))
     monkeypatch.setattr(B._vectors, "fuse", spy_fuse)
 
-    rows, _, retrieval = B.hybrid_search_page(tmp_path, "gemini MAX_TOKENS", top_k=5)
+    rows, _, retrieval = B.hybrid_search_page(tmp_path, "gemini MAX_TOKENS", top_k=10)
     assert retrieval and retrieval["mode"] == "hybrid"
-    assert seen_phrase == [{stale_doc, draft_doc}]
-    assert set(r["path"] for r in rows[:2]) == {stale_doc, draft_doc}
+    assert seen_phrase == [set()]
+    assert rows[0]["path"] == active_other
     assert rows[-1]["path"] == dep_doc
+    by_path = {r["path"]: r for r in rows}
+    assert by_path[declared_stale]["freshness"] == "stale"
+    assert by_path[default_stale]["freshness"] == "stale"
+    assert by_path[default_stale]["freshness_basis"] == "default"
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert by_path[p]["match"]["phrase"] is True
+
+    # Pure lexical mode also demotes stale/draft/deprecated below a stronger active match
+    # instead of promoting them via active_phrase=True.
+    lex_rows, _ = B._lexical_search_page(tmp_path, "gemini MAX_TOKENS", top_k=10)
+    lex_by_path = {r["path"]: r for r in lex_rows}
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert lex_by_path[p]["match"]["phrase"] is True
+    assert lex_rows[-1]["path"] == dep_doc
+    # Verify scored active_phrase flag is strictly False for every inactive concept (mult <= 0.65).
+    scored = B._lexical_scored(tmp_path, "gemini MAX_TOKENS")
+    scored_by_path = {entry[5][0]: entry for entry in scored}
+    for p in (declared_stale, default_stale, draft_doc, dep_doc):
+        assert scored_by_path[p][2] <= V.RRF_INACTIVE_CAP
+        assert scored_by_path[p][0] is False
+
+
+def test_inactive_phrase_keeps_fallback_recall_and_lowest_active_stable_stays_pinned(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """2026-12-20 (0.3.79): (a) stale concepts retain BM25 phrase_score + fallback recall when
+    no active competitor matches a unique identifier; (b) a stale concept with high raw BM25
+    loses #1 to a fresh active identity-phrase match; (c) the lowest-multiplier active stable
+    concept (dated unverified unspecified, mult=0.704 > RRF_INACTIVE_CAP=0.65) stays pinned."""
+    for i in range(12):
+        _write_concept(tmp_path, f"references/filler-{i}.md", f"Filler {i}", "Unrelated background text.")
+
+    # (a) Unique stale identifier: stale phrase hit still beats split stale hit via preserved phrase_score
+    #     and stays #1 when no active doc matches the identifier.
+    stale_exact = "risks/unique-waio-2678-stale.md"
+    stale_split = "risks/unique-2678-split-stale.md"
+    _write_concept(
+        tmp_path,
+        stale_exact,
+        "Legacy Incident",
+        "Details for ticket.",
+        stale_after="2020-01-01",
+        aliases=["WAIO-2678"],
+    )
+    _write_concept(
+        tmp_path,
+        stale_split,
+        "Legacy 2678 Note",
+        "Details for WAIO ticket 2678 split.",
+        stale_after="2020-01-01",
+    )
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store([stale_exact, stale_split]))
+    rows_id, _, _ = B.hybrid_search_page(tmp_path, "WAIO-2678", top_k=5)
+    assert rows_id[0]["path"] == stale_exact
+    assert rows_id[0]["match"]["phrase"] is True
+    assert rows_id[0]["score"] > rows_id[1]["score"]
+
+    # (b) Stale doc with higher damped score (matches exact phrase across path+title+aliases+description+body)
+    #     vs fresh active doc matching exact phrase only in aliases (reproducing the 'Humanizer paywall'
+    #     production hijack where stale score*0.60 > fresh score): fresh active MUST win #1 in both modes.
+    stale_pw = "risks/humanizer-paywall-gap-2026-08.md"
+    fresh_pw = "experiments/humanizer-tg-ab-2026-11.md"
+    _write_concept(
+        tmp_path,
+        stale_pw,
+        "Humanizer Paywall Old Gap",
+        "Humanizer paywall funnel gap observation. " * 12,
+        description="Humanizer paywall old gap description.",
+        stale_after="2020-01-01",
+        aliases=["Humanizer Paywall funnel gap"],
+        tags=["humanizer paywall"],
+    )
+    _write_concept(
+        tmp_path,
+        fresh_pw,
+        "Humanizer TG Style Experiment",
+        "Current checkout experiment with humanizer and paywall metrics. " + ("Unrelated note. " * 20),
+        description="Current experiment.",
+        stale_after="2099-01-01",
+        aliases=["Humanizer Paywall"],
+    )
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _make_fake_vector_store([fresh_pw, stale_pw]))
+    hyb_pw, _, _ = B.hybrid_search_page(tmp_path, "Humanizer paywall", top_k=5)
+    assert hyb_pw[0]["path"] == fresh_pw
+    lex_pw, _ = B._lexical_search_page(tmp_path, "Humanizer paywall", top_k=5)
+    assert lex_pw[0]["path"] == fresh_pw
+    # Also confirm stale doc really has a higher lexical score than fresh_pw (proving active_phrase separation matters)
+    lex_pw_by_path = {r["path"]: r for r in lex_pw}
+    assert lex_pw_by_path[stale_pw]["score"] > lex_pw_by_path[fresh_pw]["score"]
+
+    # (c) Boundary check: lowest active stable concept (dated >=90d ago, unverified, unspecified freshness,
+    #     mult = 0.80 * 0.88 = 0.704 > RRF_INACTIVE_CAP = 0.65) MUST stay pinned, while draft (mult = 0.65)
+    #     must NOT be pinned (kills >= and over-strict threshold mutants).
+    # Use a 60d-old dated slug (not 90d+ which would trigger default-stale) with verified=False, stale_after=None.
+    old_active_date = (date.today() - timedelta(days=60)).isoformat()
+    low_active = f"experiments/canary-edge-{old_active_date}.md"
+    draft_edge = "experiments/canary-edge-draft.md"
+    high_vec = "features/canary-overview.md"
+    low_active_path = _write_concept(
+        tmp_path,
+        low_active,
+        "Canary Edge Token",
+        "Short note.",
+        status="stable",
+        stale_after=None,
+        verified=False,
+    )
+    # Ensure generated_at is recent (not default-stale >90d) so freshness='unspecified' and mult ≈ 0.736 (0.80 * 0.92)
+    recent_iso = f"{date.today().isoformat()}T00:00:00Z"
+    low_active_path.write_text(
+        low_active_path.read_text(encoding="utf-8").replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            f"generated: {{by: process:curator, at: '{recent_iso}'}}",
+        ),
+        encoding="utf-8",
+    )
+    _write_concept(
+        tmp_path,
+        draft_edge,
+        "Canary Edge Token Draft",
+        "Draft note with canary edge token repeated. " * 6,
+        status="draft",
+    )
+    _write_concept(
+        tmp_path,
+        high_vec,
+        "Canary System Overview",
+        "Discusses canary and edge and token separately.",
+    )
+    # Also construct a Decision (180d default TTL) dated 100d ago -> recency floor 0.88, base 0.80 -> exact 0.704!
+    floor_date = (date.today() - timedelta(days=100)).isoformat()
+    floor_active = f"decisions/canary-edge-floor-{floor_date}.md"
+    floor_path = _write_concept(
+        tmp_path,
+        floor_active,
+        "Canary Edge Token Floor",
+        "Short decision note.",
+        status="stable",
+        stale_after=None,
+        verified=False,
+    )
+    floor_path.write_text(
+        floor_path.read_text(encoding="utf-8")
+        .replace("type: Reference", "type: Decision")
+        .replace(
+            "generated: {by: process:curator, at: '2026-11-20T00:00:00Z'}",
+            f"generated: {{by: process:curator, at: '{recent_iso}'}}",
+        ),
+        encoding="utf-8",
+    )
+
+    seen_edge: list[set[str]] = []
+    real_fuse = B._vectors.fuse
+
+    def spy_edge(lexical, phrase, vector, query, multipliers=None):
+        seen_edge.append(set(phrase))
+        return real_fuse(lexical, phrase, vector, query, multipliers=multipliers)
+
+    monkeypatch.setattr(
+        B._vectors,
+        "store",
+        lambda _root: _make_fake_vector_store([high_vec, draft_edge, low_active, floor_active]),
+    )
+    monkeypatch.setattr(B._vectors, "fuse", spy_edge)
+
+    edge_scored = {e[5][0]: e for e in B._lexical_scored(tmp_path, "canary edge token")}
+    assert edge_scored[floor_active][2] == pytest.approx(0.704, abs=1e-4)
+    assert edge_scored[draft_edge][2] == pytest.approx(V.RRF_INACTIVE_CAP, abs=1e-4)
+    assert edge_scored[floor_active][0] is True
+    assert edge_scored[low_active][0] is True
+    assert edge_scored[draft_edge][0] is False
+
+    edge_rows, _, _ = B.hybrid_search_page(tmp_path, "canary edge token", top_k=5)
+    assert seen_edge == [{low_active, floor_active}]
+    assert set(r["path"] for r in edge_rows[:2]) == {low_active, floor_active}
+    assert draft_edge not in {r["path"] for r in edge_rows[:2]}
 
 
 # --- lexical RRF noise floor & zero-pollution CamelCase retrieval (2026-12-13, 0.3.66) ------------
@@ -1312,3 +1511,732 @@ def test_camelcase_subphrase_snippet_boundaries_and_postings_edge_cases(tmp_path
     long_term = "a" * (B._MEMO_TERM_CHARS + 5)
     idx.camel_term_postings(long_term)
     assert f"\x01c:{long_term}" not in idx.memo
+
+
+# --- subphrase prefilter + bounded memo & boolean OR/AND stripping (2026-12-20, 0.3.78) ----------
+
+
+def test_subphrase_prefilter_memo_skips_unrelated_docs_and_preserves_exact_scores(tmp_path: Path) -> None:
+    """2026-12-20 (0.3.78): subphrase scoring prefilters via postings+field-mask intersection and
+    per-snapshot LRU memo without scanning unrelated docs' bodies, preserves CamelCase cross-match
+    and short-part / dated subphrases, and matches exact weight semantics (max across fields + camel)."""
+    exact_doc = "analytics/web-exp-exposure-contract.md"
+    camel_doc = "analytics/web-exp-camel-alias.md"
+    both_doc = "analytics/web-exp-body-and-camel-alias.md"
+    short_doc = "features/gpt-6-3-astra-dev-1.md"
+    single_char_doc = "references/single-char-subphrase.md"
+    dated_12 = "references/daily-spend-2026-12-12.md"
+    dated_07 = "references/daily-spend-2026-12-07.md"
+
+    _write_concept(
+        tmp_path,
+        exact_doc,
+        "Web_Exp_Exposure Spec",
+        "Logs experiment_key and variation_id on web exposure.",
+    )
+    _write_concept(
+        tmp_path,
+        camel_doc,
+        "Web Experiment Telemetry",
+        "Captures experimentKey payload on web clients.",
+        aliases=["webExpExposure"],
+    )
+    _write_concept(
+        tmp_path,
+        both_doc,
+        "Web Experiment Hybrid",
+        "Mentions web_exp_exposure in body only while alias carries CamelCase.",
+        aliases=["webExpExposure"],
+    )
+    _write_concept(
+        tmp_path,
+        short_doc,
+        "GPT-6.3-Astra Dev-1",
+        "Model patrol for gpt-6.3-astra on dev-1 environment.",
+    )
+    _write_concept(
+        tmp_path,
+        single_char_doc,
+        "Alpha Beta Connector",
+        "Alpha beta pipeline uses a-b routing.",
+    )
+    _write_concept(
+        tmp_path,
+        dated_12,
+        "Daily Spend Handoff 2026-12-12",
+        "Daily spend report for 2026-12-12 web campaigns.",
+    )
+    _write_concept(
+        tmp_path,
+        dated_07,
+        "Daily Spend Handoff 2026-12-07",
+        "Daily spend report for 2026-12-07 web campaigns.",
+    )
+    distractors = []
+    for i in range(15):
+        rel = f"notes/web-experiment-distractor-{i:02d}.md"
+        _write_concept(
+            tmp_path,
+            rel,
+            f"Web Experiment Note {i}",
+            f"Generic web experiment discussion {i} without target identifier.",
+        )
+        distractors.append(rel)
+    # Cross-field distractor: carries 'web' in title ONLY, 'exp' in tags ONLY, and 'exposure' in body ONLY,
+    # so per-field mask AND is 0 and body must NOT be scanned for ' web exp exposure '.
+    split_field_doc = "notes/split-field-distractor.md"
+    _write_concept(
+        tmp_path,
+        split_field_doc,
+        "Web Summary",
+        "Unrelated exposure overview without other tokens.",
+        tags=["exp"],
+    )
+    # Single-term twin docs: match ONLY 'alpha' in dfields (len(mterms)==1) while one also carries
+    # CamelCase webExpExposure in cfields; sub_score must stay 0.0 when len(mterms) < 2.
+    single_term_camel = "notes/single-term-camel-a.md"
+    single_term_plain = "notes/single-term-plain-b.md"
+    _write_concept(tmp_path, single_term_camel, "Alpha Marker", "Alpha marker with webExpExposure mention.")
+    _write_concept(tmp_path, single_term_plain, "Alpha Marker", "Alpha marker with plainPlaceholder mention.")
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+
+    # Guard helper: only subphrases with all parts len>=2 and parts[1:] starting with [a-z] can match camel_fields.
+    assert B._sub_can_match_camel("web exp exposure") is True
+    assert B._sub_can_match_camel("v5 dual") is True
+    assert B._sub_can_match_camel("waio 7908") is False
+    assert B._sub_can_match_camel("2026 12 12") is False
+    assert B._sub_can_match_camel("dev 1") is False
+    assert B._sub_can_match_camel("cross t") is False
+    assert B._sub_can_match_camel("a beta") is False
+    assert B._sub_can_match_camel("gpt 6 3 astra") is False
+
+    # Pre-warm base postings so only subphrase_weights / _lexical_scored body scanning is measured.
+    q = "Web_Exp_Exposure experiment_key variation_id"
+    for t in B._tokens(q):
+        idx.postings(t)
+
+    # Instrument both a missing-token distractor and the cross-field distractor on this exact snapshot:
+    # neither has all subphrase tokens in the same field, so prefilter must skip both bodies completely.
+    scans: list[str] = []
+
+    class _TrackedStr(str):
+        def __contains__(self, item: object) -> bool:
+            if isinstance(item, str) and "exposure" in item:
+                scans.append(item)
+            return super().__contains__(item)
+
+    for target_rel in (distractors[0], split_field_doc):
+        dist_i = next(i for i, rec in enumerate(idx.records) if rec[1] == target_rel)
+        orig_fields = idx.fields[dist_i]
+        idx.fields[dist_i] = (*orig_fields[:5], _TrackedStr(orig_fields[5]))
+
+    ranked_exact = B._lexical_ranking(tmp_path, q, snap)
+    assert scans == [], f"prefilter must not scan distractor body lacking co-located tokens: {scans}"
+    assert ranked_exact and ranked_exact[0][4][0] == exact_doc
+    ranked_paths = {e[4][0] for e in ranked_exact}
+    assert camel_doc in ranked_paths and both_doc in ranked_paths
+
+    # Single-matched-term doc (len(mterms)==1) must NOT receive sub_score even when camel subphrase matches.
+    single_hits = {r["path"]: r["score"] for r in B.search(tmp_path, "alpha Web_Exp_Exposure", top_k=20)}
+    assert single_hits[single_term_camel] == single_hits[single_term_plain]
+
+    # Both body-literal (w=1.0) and camel-alias (w=4.0) yield max weight 4.0 in subphrase_weights.
+    sdocs, sws = idx.subphrase_weights("web exp exposure")
+    w_by_path = {idx.records[d][1]: w for d, w in zip(sdocs, sws, strict=True)}
+    assert w_by_path[exact_doc] == 4.0
+    assert w_by_path[camel_doc] == 4.0
+    assert w_by_path[both_doc] == 4.0
+    assert distractors[0] not in w_by_path
+
+    # Repeated lookup hits _sub_memo (identical cached tuple object).
+    assert idx.subphrase_weights("web exp exposure") is idx.subphrase_weights("web exp exposure")
+    assert "web exp exposure" in idx._sub_memo
+
+    # Short-part subphrases (gpt-6.3-astra, dev-1) and all-len-1 subphrases (a-b) still score accurately.
+    short_hits = B.search(tmp_path, "gpt-6.3-astra dev-1", top_k=5)
+    assert short_hits and short_hits[0]["path"] == short_doc
+    ab_docs, ab_ws = idx.subphrase_weights("a b")
+    assert {idx.records[d][1]: w for d, w in zip(ab_docs, ab_ws, strict=True)} == {single_char_doc: 1.0}
+
+    # Pure calendar dates remain active in _subphrases() so exact-date lookups outrank wrong dates.
+    assert "2026 12 12" in B._subphrases("daily spend 2026-12-12", B._normalize_search_text("daily spend 2026-12-12"))
+    dated_hits = B.search(tmp_path, "daily spend 2026-12-12", top_k=5)
+    assert dated_hits and dated_hits[0]["path"] == dated_12
+
+
+def test_subphrase_and_camel_field_postings_memo_bounds_and_thread_safety(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.78): _sub_memo and _camel_memo enforce LRU capacity and _MEMO_TERM_CHARS
+    limits, and concurrent subphrase_weights lookups stay thread-safe and deterministic."""
+    import concurrent.futures
+
+    _write_concept(
+        tmp_path,
+        "features/alpha-beta.md",
+        "Alpha Beta",
+        "Tracks alpha_beta gamma_delta epsilon_zeta and alphaBeta gammaDelta.",
+    )
+    B.drop_snapshots()
+    idx = B._derived(B._snapshot(tmp_path), B._SearchIndex)
+
+    # camel_field_postings caches normal tokens and skips > _MEMO_TERM_CHARS.
+    c1 = idx.camel_field_postings("alpha")
+    c2 = idx.camel_field_postings("alpha")
+    assert c1 is c2 and len(c1[0]) == 1 and "alpha" in idx._camel_memo
+    long_tok = "a" * (B._MEMO_TERM_CHARS + 5)
+    idx.camel_field_postings(long_tok)
+    assert long_tok not in idx._camel_memo
+
+    # subphrase_weights skips > _MEMO_TERM_CHARS.
+    long_sub = " ".join(["longtoken"] * 10)
+    assert len(long_sub) > B._MEMO_TERM_CHARS
+    idx.subphrase_weights(long_sub)
+    assert long_sub not in idx._sub_memo
+
+    # LRU eviction honors _SUBPHRASE_MEMO and _CAMEL_POSTINGS_MEMO bounds.
+    monkeypatch.setattr(B, "_SUBPHRASE_MEMO", 2)
+    monkeypatch.setattr(B, "_CAMEL_POSTINGS_MEMO", 2)
+    idx._sub_memo.clear()
+    idx._camel_memo.clear()
+    for sub in ("alpha beta", "gamma delta", "epsilon zeta"):
+        idx.subphrase_weights(sub)
+    assert list(idx._sub_memo.keys()) == ["gamma delta", "epsilon zeta"]
+    for tok in ("alpha", "beta", "gamma"):
+        idx.camel_field_postings(tok)
+    assert list(idx._camel_memo.keys()) == ["beta", "gamma"]
+
+    # Concurrent calls on a fresh index produce identical deterministic results.
+    B.drop_snapshots()
+    idx2 = B._derived(B._snapshot(tmp_path), B._SearchIndex)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: idx2.subphrase_weights("alpha beta"), range(16)))
+    first_docs, first_ws = list(results[0][0]), list(results[0][1])
+    assert first_docs and first_ws == [4.0]
+    assert all(list(d) == first_docs and list(w) == first_ws for d, w in results)
+
+
+def test_strip_boolean_operators_tokens_lexical_and_hybrid_search(tmp_path: Path, monkeypatch) -> None:
+    """2026-12-20 (0.3.78): flanked standalone uppercase OR/AND operators are stripped from lexical
+    tokens and hybrid vector queries without mutating non-boolean queries, lowercase prose, single
+    operators, edge-position operators, attached identifiers, or punctuation-only flanks."""
+    # Flanked uppercase OR / AND stripped cleanly.
+    assert B._strip_boolean_operators("es_prose_sft_v9 退订 OR 留存 OR 评分") == (
+        "es_prose_sft_v9 退订 留存 评分",
+        True,
+    )
+    assert B._strip_boolean_operators("Stripe AND Klarna") == ("Stripe Klarna", True)
+    assert B._strip_boolean_operators("alpha OR OR beta AND gamma") == ("alpha beta gamma", True)
+    assert B._strip_boolean_operators("(Stripe OR Adyen)") == ("(Stripe Adyen)", True)
+    assert B._strip_boolean_operators("退订\u3000OR\u3000留存") == ("退订 留存", True)
+    assert B._strip_boolean_operators("OR alpha OR beta OR") == ("OR alpha beta OR", True)
+    assert "or" not in B._tokens("es_prose_sft_v9 退订 OR 留存 OR 评分")
+    assert "and" not in B._tokens("Stripe AND Klarna")
+
+    # Non-boolean / boundary inputs preserved verbatim (stripped=False).
+    unchanged_cases = (
+        "OR",
+        "AND",
+        "OR checkout",
+        "checkout OR",
+        "OR checkout flow",
+        "checkout flow OR",
+        "AND payment",
+        "payment AND",
+        "AND payment flow",
+        "payment flow AND",
+        "Stripe or Adyen",
+        "ORDER or payment",
+        "ANDROID and iOS",
+        "how traces are stored and kept",
+        "PayPal Or Apple Pay",
+        "This And That",
+        "test_OR_prod",
+        "flag-AND-gate",
+        "( OR )",
+        "- OR -",
+        "OR OR",
+        "免费用户每天能解几题？",
+    )
+    for raw_q in unchanged_cases:
+        cleaned, stripped = B._strip_boolean_operators(raw_q)
+        assert stripped is False and cleaned == raw_q, raw_q
+    assert "or" in B._tokens("Stripe or Adyen")
+    assert "and" in B._tokens("how traces are stored and kept")
+    assert "or" in B._tokens("test_OR_prod")
+
+    # Lexical end-to-end: high-IDF English 'or' page must NOT hijack a Chinese boolean OR query,
+    # and a literal "alpha or beta" title must NOT trigger active_phrase pinning on "alpha OR beta".
+    target = "experiments/es-prose-sft-v9-retention.md"
+    or_noise = "references/english-policy-or-notes.md"
+    literal_or_title = "references/alpha-or-beta-literal.md"
+    alpha_beta_target = "features/alpha-beta-core.md"
+
+    _write_concept(
+        tmp_path,
+        target,
+        "西语 es_prose_sft_v9 退订与留存读数",
+        "es_prose_sft_v9 实验退订率与留存评分复盘。",
+    )
+    _write_concept(
+        tmp_path,
+        or_noise,
+        "English Policy Notes",
+        "Either option A or option B or option C for es_prose_sft_v9 prose.",
+    )
+    _write_concept(
+        tmp_path,
+        literal_or_title,
+        "alpha or beta",
+        "Brief placeholder note.",
+    )
+    _write_concept(
+        tmp_path,
+        alpha_beta_target,
+        "Alpha Beta Core",
+        "Detailed alpha and beta architecture " * 5,
+    )
+    for i in range(18):
+        _write_concept(tmp_path, f"notes/cn-filler-{i:02d}.md", f"中文记录 {i}", f"业务指标与实验记录 {i}。")
+
+    lex_hits = B.search(tmp_path, "es_prose_sft_v9 退订 OR 留存 OR 评分", top_k=5)
+    assert lex_hits and lex_hits[0]["path"] == target
+    assert all("or" not in r["match"]["terms"] for r in lex_hits)
+
+    # Boolean OR query must disable exact-phrase pinning on literal "alpha or beta".
+    bool_hits = B.search(tmp_path, "alpha OR beta", top_k=5)
+    by_p = {r["path"]: r for r in bool_hits}
+    assert by_p[literal_or_title]["match"]["phrase"] is False
+
+    # Hybrid end-to-end: vstore.rank receives stripped query only when a boolean operator was stripped;
+    # non-boolean queries pass verbatim to vstore.rank.
+    seen_vec_queries: list[str] = []
+
+    class _SpyVectorStore:
+        def ensure(self, _snapshot, _inputs, restart=True):
+            return object()
+
+        def state(self, _index):
+            return {"model": "test", "chunks": 1, "embedded": 1, "ready": True}
+
+        def rank(self, _index, query: str):
+            seen_vec_queries.append(query)
+            return [target, or_noise], None
+
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _SpyVectorStore())
+    hyb_rows, _, retrieval = B.hybrid_search_page(tmp_path, "es_prose_sft_v9 退订 OR 留存", top_k=5)
+    assert retrieval and retrieval["mode"] == "hybrid"
+    assert hyb_rows and hyb_rows[0]["path"] == target
+    assert all("or" not in r["match"]["terms"] for r in hyb_rows)
+    assert seen_vec_queries[-1] == "es_prose_sft_v9 退订 留存"
+
+    verbatim_q = "Stripe or Adyen？"
+    B.hybrid_search_page(tmp_path, verbatim_q, top_k=5)
+    assert seen_vec_queries[-1] == verbatim_q
+
+
+def test_ai_wiki_skill_documents_plain_keywords_no_boolean_syntax() -> None:
+    """2026-12-20 (0.3.78): skills/ai-wiki/SKILL.md tells readers to pass plain keywords instead of OR/AND."""
+    skill_path = Path(__file__).resolve().parents[1] / "skills" / "ai-wiki" / "SKILL.md"
+    text = skill_path.read_text(encoding="utf-8")
+    assert "OR" in text and "AND" in text and "plain keywords" in text.lower()
+
+
+# --- inverted postings index + incremental pull memo carry-over (2026-12-23, 0.3.84) ------------
+
+
+def _force_linear_index(snap: B._Snapshot, monkeypatch) -> B._SearchIndex:
+    """Build a reference _SearchIndex with inverted prefilters disabled (pure linear scan)."""
+    orig_sf = B._search_fields
+    with monkeypatch.context() as mp:
+        mp.setattr(B, "_search_fields", lambda rel, fm, body: orig_sf(rel, fm, body))
+        return B._SearchIndex(snap)
+
+
+def test_postings_inverted_index_avoids_unrelated_doc_scans_and_matches_linear_exactness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): cold postings(), camel_field_postings(), phrase_postings(), and
+    camel_term_postings() use _InvertedIndex to skip unrelated docs while matching linear-scan
+    scores bit-for-bit across single-field, multi-field, >1023 overflow TF, consecutive duplicates,
+    1-char Latin, CJK bigrams, and mixed ASCII+CJK strings."""
+    _write_concept(
+        tmp_path,
+        "features/alpha-core.md",
+        "Alpha Core Raretoken",
+        "raretoken alpha alpha alpha beta 测试验证 overflowtok " + ("overflowtok " * 1025) + "alphaBeta",
+        aliases=["raretokenAlias", "alphaBeta"],
+        tags=["raretoken", "alpha"],
+        description="Raretoken multi-field 测试描述",
+    )
+    _write_concept(
+        tmp_path,
+        "features/beta-only.md",
+        "Beta Only",
+        "only body raretoken once and 独特双字 with mixed a中文b and x single char",
+    )
+    _write_concept(
+        tmp_path,
+        "features/gamma-camel.md",
+        "Gamma Camel",
+        "Uses gammaDelta and alphaBeta connectors in body.",
+    )
+    distractors = []
+    for i in range(12):
+        rel = f"notes/unrelated-distractor-{i:02d}.md"
+        _write_concept(
+            tmp_path,
+            rel,
+            f"Unrelated Note {i}",
+            f"Ordinary placeholder content number {i} with plain prose.",
+        )
+        distractors.append(rel)
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+    ref = _force_linear_index(snap, monkeypatch)
+
+    # Instrument a distractor's body + camel body BEFORE any cold postings lookup.
+    scanned: list[str] = []
+
+    class _ScanTrap(str):
+        def __contains__(self, item: object) -> bool:
+            scanned.append(str(item))
+            return super().__contains__(item)
+
+    dist_i = next(i for i, rec in enumerate(idx.records) if rec[1] == distractors[0])
+    idx.fields[dist_i] = (*idx.fields[dist_i][:5], _ScanTrap(idx.fields[dist_i][5]))
+    idx.camel_fields[dist_i] = (*idx.camel_fields[dist_i][:5], _ScanTrap(idx.camel_fields[dist_i][5]))
+
+    # Cold lookups on Latin, CJK bigram, CamelCase field/phrase/term must not touch distractor body.
+    assert idx.postings("raretoken") == ref.postings("raretoken")
+    assert idx.postings("overflowtok") == ref.postings("overflowtok")
+    assert idx.postings("alpha") == ref.postings("alpha")
+    assert idx.postings("独特") == ref.postings("独特")
+    assert idx.postings("不存在词") == ref.postings("不存在词")
+    assert idx.camel_field_postings("alpha") == ref.camel_field_postings("alpha")
+    assert idx.phrase_postings("alpha beta") == ref.phrase_postings("alpha beta")
+    assert idx.camel_term_postings("gamma") == ref.camel_term_postings("gamma")
+    assert scanned == [], f"inverted index must not scan unrelated distractor body: {scanned}"
+
+    # Edge cases: 1-char Latin, mixed ASCII+CJK, non-ASCII single char, non-Latin ASCII punctuation,
+    # missing Latin/camel terms, and 1-char phrase parts all match linear reference bit-for-bit.
+    for term in ("x", "a中文", "中", "a-b", "absenttoken", "beta", "测试", "验证"):
+        assert idx.postings(term) == ref.postings(term), term
+    for phrase in ("alpha beta", "gamma delta", "x single", "missing phrase"):
+        assert idx.phrase_postings(phrase) == ref.phrase_postings(phrase), phrase
+    for cterm in ("alpha", "gamma", "x", "absentcamel"):
+        assert idx.camel_term_postings(cterm) == ref.camel_term_postings(cterm), cterm
+        assert idx.camel_field_postings(cterm) == ref.camel_field_postings(cterm), cterm
+
+    # Full lexical scoring matches linear reference identically.
+    for q in (
+        "raretoken overflowtok 测试验证",
+        "alpha_beta gammaDelta",
+        "独特双字",
+    ):
+        assert B._lexical_scored(tmp_path, q, snap) == B._lexical_scored(
+            tmp_path, q, B._Snapshot(
+                root=snap.root,
+                fingerprint=snap.fingerprint,
+                okf_version=snap.okf_version,
+                records=snap.records,
+                began=snap.began,
+                settled=snap.settled,
+                derived={B._SearchIndex: ref},
+            )
+        ), q
+
+
+def test_incremental_pull_preserves_memos_and_base_overlay_across_mutations_and_compaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): incremental pulls reuse immutable base _InvertedIndex via Base+Overlay,
+    preserve/delta-patch memos and characters across frontmatter-only edits, inserts, deletes,
+    multi-field dead-doc skips, repeated overlay edits, and compaction without pinning old snapshots."""
+    import gc
+    import time as _time
+    import weakref
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    # Three docs with multi-field 'sharedtok' so deleting the middle one specifically exercises
+    # skipping a dead base doc's multi-field extra_tfs before a surviving multi-field base doc.
+    _write_concept(
+        tmp_path,
+        "features/doc-b-first.md",
+        "Sharedtok First Doc",
+        "sharedtok web_exp_exposure 支付留存 核心指标 a-b",
+        tags=["sharedtok"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-m-middle.md",
+        "Sharedtok Middle Doc",
+        "sharedtok middle web_exp_exposure 支付留存 独有汉词 冷词 alphaBeta",
+        tags=["sharedtok", "middle"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-z-last.md",
+        "Sharedtok Last Doc",
+        "sharedtok sharedtok last web_exp_exposure 支付留存 alphaBeta",
+        tags=["sharedtok"],
+        description="Sharedtok last description",
+    )
+    for j in range(15):
+        _write_concept(
+            tmp_path,
+            f"notes/doc-u-unchanged-{j:02d}.md",
+            f"Unchanged Distractor {j}",
+            f"Completely unrelated unchanged body text {j}.",
+        )
+    # Tail unchanged doc shares cold CJK bigram '冷词' with deleted middle doc to guard _inv_surviving_mask.
+    _write_concept(
+        tmp_path,
+        "notes/doc-z-tail-unchanged.md",
+        "Tail Unchanged Doc",
+        "Tail unchanged body containing 冷词 for cold bitmap guard.",
+    )
+
+    def take_settled_snap() -> B._Snapshot:
+        return B._snapshot(tmp_path)
+
+    B.drop_snapshots()
+    snap0 = take_settled_snap()
+    idx0 = B._derived(snap0, B._SearchIndex)
+    # Warm all memos on snap0
+    idx0.postings("sharedtok")
+    idx0.postings("支付")
+    idx0.postings("留存")
+    idx0.postings("独有")
+    idx0.subphrase_weights("web exp exposure")
+    idx0.subphrase_weights("a b")
+    idx0.camel_field_postings("alpha")
+    assert "sharedtok" in idx0.memo and "支付" in idx0.memo
+    assert "web exp exposure" in idx0._sub_memo and "a b" in idx0._sub_memo
+
+    # Pull 1: frontmatter-only change (verified timestamp toggled; searchable fields identical).
+    _write_concept(
+        tmp_path,
+        "features/doc-z-last.md",
+        "Sharedtok Last Doc",
+        "sharedtok sharedtok last web_exp_exposure 支付留存 alphaBeta",
+        tags=["sharedtok"],
+        description="Sharedtok last description",
+        verified=False,
+    )
+    snap1 = take_settled_snap()
+    idx1 = B._derived(snap1, B._SearchIndex)
+    assert idx1._inv_base is idx0._inv_base
+    assert "sharedtok" in idx1.memo and "支付" in idx1.memo
+    assert "web exp exposure" in idx1._sub_memo and "a b" in idx1._sub_memo
+    assert idx1.memo is not idx0.memo and idx1._sub_memo is not idx0._sub_memo
+    # Metadata reflects updated frontmatter even though searchable text did not change.
+    metas1, _, _ = idx1.metadata_view()
+    z_pos = next(i for i, rec in enumerate(idx1.records) if rec[1] == "features/doc-z-last.md")
+    assert metas1[z_pos]["verification_current"] is False
+
+    # Pull 2: insert doc sorting BEFORE all existing docs + delete multi-field middle doc + modify first doc.
+    (tmp_path / "features/doc-m-middle.md").unlink()
+    _write_concept(
+        tmp_path,
+        "analytics/doc-a-inserted.md",
+        "Inserted Sharedtok Doc",
+        "sharedtok inserted web_exp_exposure 支付留存 新增热词 alphaBeta",
+        tags=["sharedtok"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/doc-b-first.md",
+        "Sharedtok First Updated",
+        "sharedtok updated only no subphrase 支付变化",
+        tags=["sharedtok"],
+    )
+    snap2 = take_settled_snap()
+    idx2 = B._derived(snap2, B._SearchIndex)
+    ref2 = _force_linear_index(snap2, monkeypatch)
+
+    # Base inverted index shared zero-copy with overlay; _sub_memo & _raw_cjk_memo carried over.
+    assert idx2._inv_base is idx0._inv_base
+    assert idx2._inv_overlay is not None
+    assert "web exp exposure" in idx2._sub_memo and "a b" in idx2._sub_memo
+    assert "支付" in idx2._raw_cjk_memo and "独有" in idx2._raw_cjk_memo
+    # Characters updated incrementally and zero-count removed chars ('独', '有', '汉') dropped cleanly.
+    assert dict(idx2.characters) == dict(ref2.characters)
+    assert "独" not in idx2.characters
+
+    # Warm CJK bigram carried via _raw_cjk_memo must rescore WITHOUT scanning unchanged doc body.
+    cjk_scans: list[str] = []
+
+    class _CjkTrap(str):
+        def __contains__(self, item: object) -> bool:
+            cjk_scans.append(str(item))
+            return super().__contains__(item)
+
+    z_i2 = next(i for i, rec in enumerate(idx2.records) if rec[1] == "features/doc-z-last.md")
+    orig_z = idx2.fields[z_i2]
+    idx2.fields[z_i2] = (*orig_z[:5], _CjkTrap(orig_z[5]))
+    assert idx2.postings("支付") == ref2.postings("支付")
+    assert cjk_scans == [], f"post-pull carried CJK term must rescore from raw counts without body scan: {cjk_scans}"
+    idx2.fields[z_i2] = orig_z
+
+    # Every postings / subphrase / camel lookup on snap2 matches linear reference bit-for-bit,
+    # including cold CJK '冷词' shared between deleted base doc and the tail doc.
+    for term in ("sharedtok", "middle", "inserted", "updated", "支付", "留存", "独有", "冷词", "新增", "变化"):
+        assert idx2.postings(term) == ref2.postings(term), term
+    for sub in ("web exp exposure", "a b"):
+        s_d, s_w = idx2.subphrase_weights(sub)
+        r_d, r_w = ref2.subphrase_weights(sub)
+        assert dict(zip(s_d, s_w, strict=True)) == dict(zip(r_d, r_w, strict=True)), sub
+    assert idx2.camel_field_postings("alpha") == ref2.camel_field_postings("alpha")
+    assert idx2.phrase_postings("alpha beta") == ref2.phrase_postings("alpha beta")
+    assert idx2.camel_term_postings("alpha") == ref2.camel_term_postings("alpha")
+
+    # Pull 3: modify already-overlayed doc again, then verify no double-counting.
+    _write_concept(
+        tmp_path,
+        "analytics/doc-a-inserted.md",
+        "Inserted Sharedtok Doc V2",
+        "sharedtok v2 支付留存",
+        tags=["sharedtok"],
+    )
+    snap3 = take_settled_snap()
+    idx3 = B._derived(snap3, B._SearchIndex)
+    ref3 = _force_linear_index(snap3, monkeypatch)
+    assert idx3._inv_base is idx0._inv_base
+    assert idx3.postings("sharedtok") == ref3.postings("sharedtok")
+    assert idx3.postings("inserted") == ref3.postings("inserted")
+    assert idx3.postings("支付") == ref3.postings("支付")
+    assert dict(idx3.characters) == dict(ref3.characters)
+
+    # Pull 4: trigger compaction via small _INV_COMPACT_DOCS and verify fresh base + exactness.
+    monkeypatch.setattr(B, "_INV_COMPACT_DOCS", 1)
+    _write_concept(
+        tmp_path,
+        "features/doc-c-extra.md",
+        "Extra Doc",
+        "sharedtok extra 支付",
+    )
+    snap4 = take_settled_snap()
+    idx4 = B._derived(snap4, B._SearchIndex)
+    ref4 = _force_linear_index(snap4, monkeypatch)
+    assert idx4._inv_base is not idx0._inv_base
+    assert idx4._inv_overlay is None
+    assert idx4.postings("sharedtok") == ref4.postings("sharedtok")
+    assert idx4.postings("支付") == ref4.postings("支付")
+
+    # GC check: idx2 (which shares idx0._inv_base) must NOT keep snap0 or idx0 alive.
+    w_snap0 = weakref.ref(snap0)
+    w_idx0 = weakref.ref(idx0)
+    del snap0, idx0, snap1, idx1, snap3, idx3, snap4, idx4, ref2, ref3, ref4
+    B.drop_snapshots()
+    gc.collect()
+    assert w_idx0() is None and w_snap0() is None
+    # idx2 still works after snap0/idx0 were collected.
+    assert len(idx2.postings("sharedtok")[0]) == 3
+
+
+def test_incremental_pull_memo_carryover_thread_safety_and_fallbacks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-23 (0.3.84): concurrent reads on previous _SearchIndex while building next snapshot
+    stay thread-safe, and _INV_MAX_DOCS / _MEMO_PATCH_MAX_DOCS guardrails fall back cleanly."""
+    import concurrent.futures
+    import time as _time
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    for i in range(5):
+        _write_concept(
+            tmp_path,
+            f"features/conc-{i}.md",
+            f"Concurrent Doc {i}",
+            f"shared_token_{i} web_exp_exposure 中文测试{i} alphaBeta",
+        )
+    B.drop_snapshots()
+    snap0 = B._snapshot(tmp_path)
+    idx0 = B._derived(snap0, B._SearchIndex)
+
+    # Hammer idx0 from reader threads while building idx1 across a live pull.
+    stop_flag = [False]
+
+    def reader() -> None:
+        while not stop_flag[0]:
+            for _ in range(5):
+                idx0.postings("shared")
+                idx0.postings("中文")
+                idx0.subphrase_weights("web exp exposure")
+                idx0.camel_field_postings("alpha")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(reader) for _ in range(3)]
+        try:
+            _write_concept(
+                tmp_path,
+                "features/conc-0.md",
+                "Concurrent Doc 0 Updated",
+                "shared_token_0 updated 中文测试0 alphaBeta",
+            )
+            snap1 = B._snapshot(tmp_path)
+            idx1 = B._derived(snap1, B._SearchIndex)
+        finally:
+            stop_flag[0] = True
+        for f in futs:
+            f.result()
+
+    assert idx1.postings("updated")[0].tolist() == [0]
+
+    # _INV_MAX_DOCS fallback disables inverted index cleanly without error.
+    monkeypatch.setattr(B, "_INV_MAX_DOCS", 2)
+    B.drop_snapshots()
+    snap_fb = B._snapshot(tmp_path)
+    idx_fb = B._derived(snap_fb, B._SearchIndex)
+    assert idx_fb._inv_base is None
+    assert len(idx_fb.postings("updated")[0]) == 1
+
+    # _MEMO_PATCH_MAX_DOCS exceeded skips memo carry-over cleanly without error.
+    monkeypatch.undo()
+    monkeypatch.setattr(B, "time", clock)
+    monkeypatch.setattr(B, "_MEMO_PATCH_MAX_DOCS", 0)
+    B.drop_snapshots()
+    s_a = B._snapshot(tmp_path)
+    i_a = B._derived(s_a, B._SearchIndex)
+    i_a.postings("中文")
+    i_a.subphrase_weights("web exp exposure")
+    _write_concept(tmp_path, "features/conc-1.md", "Bulk Edit", "changed bulk text")
+    s_b = B._snapshot(tmp_path)
+    i_b = B._derived(s_b, B._SearchIndex)
+    assert len(i_b._sub_memo) == 0 and len(i_b._raw_cjk_memo) == 0
+
+    # _patch_raw_cjk_memo cleanly upgrades array('H') -> array('I') when a changed doc has count > 65535.
+    from array import array as _arr
+
+    prev_cjk = [("测测", (_arr("I", [0, 2]), bytes([1 << 5, 1 << 5]), _arr("H", [3, 7])))]
+    huge_body = " " + ("测测 " * 66000)
+    patched = B._patch_raw_cjk_memo(
+        prev_cjk,
+        _arr("i", [0, -1, 2]),
+        [1],
+        [1],
+        True,
+        [("", "", "", "", "", " 测测 测测 测测 "), ("", "", "", "", "", huge_body), ("", "", "", "", "", " 测测 ")],
+    )
+    pdocs, pmasks, ptfs = patched["测测"]
+    assert list(pdocs) == [0, 1, 2]
+    assert list(pmasks) == [32, 32, 32]
+    assert ptfs.typecode == "I" and list(ptfs) == [3, 66000, 7]

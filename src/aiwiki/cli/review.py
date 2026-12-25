@@ -39,7 +39,9 @@ import re
 import sqlite3
 import stat as stat_mod
 import sys
+import tarfile
 import time
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -49,12 +51,14 @@ import yaml
 from aiwiki.cli import main as cli
 from aiwiki.cli import maint
 from aiwiki.cli.maint import MaintError
-from aiwiki.runtime import changeset
+from aiwiki.runtime import changeset, secrets
+from aiwiki.runtime import failure as failure_runtime
 from aiwiki.runtime.changeset import VERDICTS
 
 OK, FAILED, USAGE, PREFLIGHT, DROPPED, TRANSIENT, EMPTY, BUDGET = 0, 1, 2, 4, 6, 8, 10, 11
 BATCH = 5  # reviews per audit changeset (design §2.3)
 TRIAGE_MAX = 20  # triage items a run takes unless begin says otherwise
+TRIAGE_RETRY_DELAYS_S = (2, 4)  # bounded backoff resends for idempotent POST /audit/backlog/triage
 # After this, a run takes no more concepts or triage items: it submits and ends in time, inside Multica's
 # 3 h task timeout. 2026-11-16: at 120 minutes, concepts had 90 minutes a run (33-45 reviewed, 0.4-0.55 a
 # minute) and six runs a day reviewed fewer concepts than the maintainer wrote; the backlog went 269 -> 345.
@@ -79,6 +83,20 @@ _RELATED_INDEX = "related-index.sqlite"
 _RELATED_SCHEMA = f"2-{sys.byteorder}-{array.array('I').itemsize}"
 _RELATED_RACY_NS = 2_000_000_000  # 2 s racy-clean guard, matching workspace._RACY_NS
 _RELATED_MAX_STALE_IDS = 500
+_MAX_FAULTS = 20
+_RUNTIME_ERRORS = (OSError, sqlite3.Error, tarfile.TarError, EOFError, zlib.error)
+# Self-imposed model/session budget excuses are never unrecoverable service/runtime faults
+# (2026-12-13: 2/6 post-0.3.65 runs bypassed `review end` with fabricated budget-exhausted text).
+_NON_FAULT_REASON = re.compile(
+    r"(?:"
+    r"(?:会话|上下文|执行|本轮|模型)\s*(?:预算|额度|篇幅|长度|窗口)"
+    r"|预算\s*(?:耗尽|不足|用完|受限|不够)"
+    r"|篇幅\s*(?:限制|不足|过长|受限)"
+    r"|\b(?:session|execution|context|token|turn|prompt)\s+(?:budget|limit|exhausted|window|cap)\b"
+    r"|\bbudget\s+(?:exhausted|spent|depleted|exceeded|insufficient)\b"
+    r")",
+    re.I,
+)
 _RELATED_LOCK_WAIT_S = 60.0
 RELATED, COMMON = 5, 30  # rows shown; an identifier in more sources than this distinguishes nothing
 
@@ -169,15 +187,19 @@ def begin(bundle: str, *, run: str, state_dir: Path, max_reviews: int, workspace
         try:
             pulled = workspace.pull(Path(state["workspace"]), bundle)
             found = _backlog(bundle)
-        except (MaintError, workspace.WorkspaceError, OSError) as exc:
+        except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS) as exc:
             with contextlib.suppress(MaintError):
                 maint._call("DELETE", "/maint/lease/auditor", bundle=bundle, run=run)
             return PREFLIGHT, {"run": run, "failed": "workspace", "error": str(exc)}
         state["mode"] = found.get("mode")  # codex: the writer still runs Codex audits, so this run shadows them
+        triage_failed = False
         try:
             triaged = _triage_backlog(bundle, 1)
         except MaintError:
             triaged = None  # the triage backlog never holds the concept reviews back
+            triage_failed = True
+        keep = _pending_submit_faults(state) + (("triage next",) if triage_failed else ())
+        _clear_fault(state, keep_verbs=keep)
         _save(state_dir, state)
         maint._write(_pointer(state_dir, bundle), {"run": run, "bundle": bundle})
     finally:
@@ -273,6 +295,84 @@ def _after_concepts_next(state: dict) -> str:
     return f"ai-wiki -b {state['bundle']} review end --run {state['run']}"
 
 
+def _active_fault(state: dict) -> dict | None:
+    """The current unrecovered service/runtime fault recorded in ``review.json``, or None."""
+    fault = state.get("active_fault")
+    if not isinstance(fault, dict):
+        return None
+    verb, error = fault.get("verb"), fault.get("error")
+    if not isinstance(verb, str) or not verb.strip() or not isinstance(error, str) or not error.strip():
+        return None
+    return fault
+
+
+def _record_fault(state_dir: Path, state: dict, *, verb: str, code: int, status: int | None,
+                  error: str, save: bool = True) -> dict:
+    """Persist a genuine non-USAGE service/runtime fault in ``review.json`` for ``--early-reason`` gating."""
+    cleaned = _clean_error(str(error), limit=300) or (f"HTTP {status}" if status is not None else f"exit {code}")
+    entry = {
+        "at": maint._iso(maint._now()),
+        "verb": verb,
+        "code": code,
+        "status": status,
+        "error": cleaned,
+    }
+    faults = state.get("faults")
+    if not isinstance(faults, list):
+        faults = []
+    faults.append(entry)
+    state["faults"] = faults[-_MAX_FAULTS:]
+    state["active_fault"] = entry
+    if save:
+        with contextlib.suppress(OSError):
+            _save(state_dir, state)
+    return entry
+
+
+def _clear_fault(state: dict, *, verbs: tuple[str, ...] | None = None,
+                 keep_verbs: tuple[str, ...] = ()) -> bool:
+    """Clear ``active_fault`` after a verb proves recovery (keeping ``faults`` history intact)."""
+    active = _active_fault(state)
+    if active is None:
+        return False
+    verb = active["verb"]
+    if verbs is not None and verb not in verbs:
+        return False
+    if verb in keep_verbs:
+        return False
+    state.pop("active_fault", None)
+    return True
+
+
+def _pending_submit_faults(state: dict) -> tuple[str, ...]:
+    """Submit fault verbs that must remain active while their pending verdicts are still unsubmitted."""
+    keep: list[str] = []
+    if state.get("pending"):
+        keep.append("submit")
+    if _triage(state).get("pending"):
+        keep.append("triage submit")
+    return tuple(keep)
+
+
+@contextlib.contextmanager
+def _capture_fault(state_dir: Path, state: dict, verb: str):
+    """Record genuine service/workspace/I/O failures from a review verb and re-raise."""
+    from aiwiki.cli import workspace
+
+    try:
+        yield
+    except MaintError as exc:
+        if exc.code != USAGE or exc.status is not None:
+            _record_fault(state_dir, state, verb=verb, code=exc.code, status=exc.status, error=str(exc))
+        raise
+    except workspace.WorkspaceError as exc:
+        _record_fault(state_dir, state, verb=verb, code=exc.code, status=None, error=str(exc))
+        raise
+    except _RUNTIME_ERRORS as exc:
+        _record_fault(state_dir, state, verb=verb, code=FAILED, status=None, error=str(exc))
+        raise
+
+
 def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -> tuple[int, dict]:
     """The first backlog concept this run has not taken, as the published workspace holds it;
     with ``path``, that concept (a human run only)."""
@@ -288,22 +388,25 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
         return BUDGET, {"stopped": spent, "taken": len(state["taken"]), "pending": len(state["pending"]),
                         "next": _after_concepts_next(state)}
     root = Path(state["workspace"])
-    if path is not None:
-        workspace.pull(root, state["bundle"])  # the version the writer judges
-        entry = _chosen(root, path)
-    else:
-        found = _backlog(state["bundle"], run=state["run"])
-        # A correction is another run's to review, from its reviewable_at (design §5.4 A4); the
-        # writer judges by its own clock, so this only saves a review it would refuse.
-        entry = _next_reviewable_concept(found, state)
-        if entry is None:
-            state["concepts_done"] = "backlog_empty"
-            _save(state_dir, state)
-            return EMPTY, {"stopped": "backlog_empty", "pending": len(state["pending"]),
-                           "next": _after_concepts_next(state)}
-        if workspace.load(root)["base_revision"] != found.get("revision"):
-            workspace.pull(root, state["bundle"])  # verdicts keep their own copy: the workspace stays clean
+    with _capture_fault(state_dir, state, "next"):
+        if path is not None:
+            workspace.pull(root, state["bundle"])  # the version the writer judges
+            entry = _chosen(root, path)
+        else:
+            found = _backlog(state["bundle"], run=state["run"])
+            # A correction is another run's to review, from its reviewable_at (design §5.4 A4); the
+            # writer judges by its own clock, so this only saves a review it would refuse.
+            entry = _next_reviewable_concept(found, state)
+            if entry is None:
+                state["concepts_done"] = "backlog_empty"
+                _clear_fault(state, keep_verbs=_pending_submit_faults(state))
+                _save(state_dir, state)
+                return EMPTY, {"stopped": "backlog_empty", "pending": len(state["pending"]),
+                               "next": _after_concepts_next(state)}
+            if workspace.load(root)["base_revision"] != found.get("revision"):
+                workspace.pull(root, state["bundle"])  # verdicts keep their own copy: the workspace stays clean
     state.pop("concepts_done", None)
+    _clear_fault(state, keep_verbs=_pending_submit_faults(state))
     if entry["path"] not in state["taken"]:
         state["taken"].append(entry["path"])
     state.setdefault("entries", {})[entry["path"]] = {"base": entry["base"], "reason": entry["reason"]}
@@ -844,101 +947,105 @@ def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tu
     concept = root / path
     if path not in state["taken"] or not concept.is_file():
         raise MaintError(f"{path} is not a concept this run took; run ai-wiki review next", USAGE)
-    ledger = root / "sources" / ".hashes.yaml"  # {sources/<name>: sha256}, written by the service
-    frozen = load_yaml(ledger.read_text(encoding="utf-8")) if ledger.is_file() else {}
-    frozen = frozen if isinstance(frozen, dict) else {}
-    settings = maint._config(config)
-    rows, out, cited = [], _folder(state_dir, state["run"]) / "evidence", set()
-    document = parse_document(concept.read_text(encoding="utf-8"))
-    is_hub = str(document.frontmatter.get("type") or "").strip() == "Hub"
-    norm_self = unicodedata.normalize("NFC", path)
-    sources = document.frontmatter.get("sources") or []
-    for source in sources if isinstance(sources, list) else []:
-        resource = source.get("resource") if isinstance(source, dict) else None
-        kind = str(source.get("kind") or "").strip() if isinstance(source, dict) else ""
-        rel = _source_resource_rel(resource.strip(), path) if isinstance(resource, str) else None
-        cited.add(rel)
-        if not rel or not rel.startswith("sources/"):
-            if kind == "derived" and rel:
-                if (
-                    "\\" in rel
-                    or any(part.startswith(".") for part in rel.split("/"))
-                    or rel.split("/", 1)[0].lower() == "sources"
-                ):
-                    rows.append({"source": resource, "part": None, "status": "external",
-                                 "detail": "not a concept of the published bundle"})
+    with _capture_fault(state_dir, state, "evidence"):
+        ledger = root / "sources" / ".hashes.yaml"  # {sources/<name>: sha256}, written by the service
+        frozen = load_yaml(ledger.read_text(encoding="utf-8")) if ledger.is_file() else {}
+        frozen = frozen if isinstance(frozen, dict) else {}
+        settings = maint._config(config)
+        rows, out, cited = [], _folder(state_dir, state["run"]) / "evidence", set()
+        document = parse_document(concept.read_text(encoding="utf-8"))
+        is_hub = str(document.frontmatter.get("type") or "").strip() == "Hub"
+        norm_self = unicodedata.normalize("NFC", path)
+        sources = document.frontmatter.get("sources") or []
+        for source in sources if isinstance(sources, list) else []:
+            resource = source.get("resource") if isinstance(source, dict) else None
+            kind = str(source.get("kind") or "").strip() if isinstance(source, dict) else ""
+            rel = _source_resource_rel(resource.strip(), path) if isinstance(resource, str) else None
+            cited.add(rel)
+            if not rel or not rel.startswith("sources/"):
+                if kind == "derived" and rel:
+                    if (
+                        "\\" in rel
+                        or any(part.startswith(".") for part in rel.split("/"))
+                        or rel.split("/", 1)[0].lower() == "sources"
+                    ):
+                        rows.append({"source": resource, "part": None, "status": "external",
+                                     "detail": "not a concept of the published bundle"})
+                        continue
+                    if unicodedata.normalize("NFC", rel) == norm_self:
+                        rows.append({"source": resource, "part": None, "status": "external",
+                                     "detail": "self-reference is not derived evidence"})
+                        continue
+                    target = root / rel
+                    if has_symlink_component(root, target) or not should_check(target, root):
+                        rows.append({"source": resource, "part": None, "status": "external",
+                                     "detail": "not a concept of the published bundle"})
+                        continue
+                    if not target.is_file():
+                        rows.append({"source": rel, "part": None, "status": "missing",
+                                     "detail": "derived concept not in the published bundle"})
+                        continue
+                    try:
+                        target_doc = parse_document(target.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, OKFDocumentError):
+                        rows.append({"source": rel, "part": None, "status": "unreadable",
+                                     "detail": "derived concept failed OKF parsing"})
+                        continue
+                    meta = concept_metadata(target_doc.frontmatter)
+                    target_type = str(target_doc.frontmatter.get("type") or "")
+                    target_title = str(target_doc.frontmatter.get("title") or "")
+                    summary = (
+                        f"{target_type or 'Concept'}/{meta['status']}, {meta['trust']}, "
+                        f"verification_current={str(meta['verification_current']).lower()}"
+                        + (f": {target_title}" if target_title else "")
+                    )
+                    if not is_hub:
+                        summary += " (non-Hub cross-reference only; not standalone evidence)"
+                    rows.append({
+                        "source": rel,
+                        "part": None,
+                        "status": "derived_concept",
+                        "detail": summary,
+                        "target_type": target_type,
+                        "target_status": meta["status"],
+                        "target_trust": meta["trust"],
+                        "verification_current": meta["verification_current"],
+                        "title": target_title,
+                    })
                     continue
-                if unicodedata.normalize("NFC", rel) == norm_self:
-                    rows.append({"source": resource, "part": None, "status": "external",
-                                 "detail": "self-reference is not derived evidence"})
-                    continue
-                target = root / rel
-                if has_symlink_component(root, target) or not should_check(target, root):
-                    rows.append({"source": resource, "part": None, "status": "external",
-                                 "detail": "not a concept of the published bundle"})
-                    continue
-                if not target.is_file():
-                    rows.append({"source": rel, "part": None, "status": "missing",
-                                 "detail": "derived concept not in the published bundle"})
-                    continue
-                try:
-                    target_doc = parse_document(target.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, OKFDocumentError):
-                    rows.append({"source": rel, "part": None, "status": "unreadable",
-                                 "detail": "derived concept failed OKF parsing"})
-                    continue
-                meta = concept_metadata(target_doc.frontmatter)
-                target_type = str(target_doc.frontmatter.get("type") or "")
-                target_title = str(target_doc.frontmatter.get("title") or "")
-                summary = (
-                    f"{target_type or 'Concept'}/{meta['status']}, {meta['trust']}, "
-                    f"verification_current={str(meta['verification_current']).lower()}"
-                    + (f": {target_title}" if target_title else "")
-                )
-                if not is_hub:
-                    summary += " (non-Hub cross-reference only; not standalone evidence)"
-                rows.append({
-                    "source": rel,
-                    "part": None,
-                    "status": "derived_concept",
-                    "detail": summary,
-                    "target_type": target_type,
-                    "target_status": meta["status"],
-                    "target_trust": meta["trust"],
-                    "verification_current": meta["verification_current"],
-                    "title": target_title,
-                })
+                rows.append({"source": resource, "part": None, "status": "external", "detail": "not frozen evidence"})
                 continue
-            rows.append({"source": resource, "part": None, "status": "external", "detail": "not frozen evidence"})
-            continue
-        file = root / rel
-        if not file.is_file():
-            rows.append({"source": rel, "part": None, "status": "missing", "detail": "not in the published bundle"})
-            continue
-        data = file.read_bytes()
-        digest, recorded = hashlib.sha256(data).hexdigest(), frozen.get(rel)
-        rows.append({"source": rel, "part": None,
-                     "status": "frozen" if recorded == digest else "unrecorded" if recorded is None else "drifted",
-                     "detail": f"sha256 {digest[:12]}" + (f", recorded {str(recorded)[:12]}" if recorded != digest
-                                                          and recorded is not None else "")})
-        text = data.decode("utf-8", errors="replace")
-        # Header values are collected data: they pick what to re-read, never where a copy lands.
-        for index, part in enumerate(_parts(text) if recorded == digest else [], start=1):
-            status, detail, reread = _reread(part, settings.get("repos"))
-            if reread is not None:
-                copy = out / f"{Path(rel).name}.part{index}"
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                copy.write_bytes(reread)
-                # A match needs the Git text itself in the packet, not only the sha256 its header claims.
-                same = hashlib.sha256(reread).hexdigest() == part.get("sha256") \
-                    and reread.decode("utf-8", errors="replace").rstrip("\n") in text
-                clipped = part.get("truncated") or part.get("redactions")
-                status = "match" if same else "differs (truncated or redacted)" if clipped else "differs"
-                detail = f"{detail}; re-read copy {copy}"
-            rows.append({"source": rel, "part": part.get("ref"), "status": status, "detail": detail})
-    index_path = _folder(state_dir, state["run"]) / _RELATED_INDEX
-    related = _related(root, document, frozen, cited, index_path=index_path)
-    _touch_review(state_dir, state["run"])
+            file = root / rel
+            if not file.is_file():
+                rows.append({"source": rel, "part": None, "status": "missing", "detail": "not in the published bundle"})
+                continue
+            data = file.read_bytes()
+            digest, recorded = hashlib.sha256(data).hexdigest(), frozen.get(rel)
+            rows.append({"source": rel, "part": None,
+                         "status": "frozen" if recorded == digest else "unrecorded" if recorded is None else "drifted",
+                         "detail": f"sha256 {digest[:12]}" + (f", recorded {str(recorded)[:12]}" if recorded != digest
+                                                              and recorded is not None else "")})
+            text = data.decode("utf-8", errors="replace")
+            # Header values are collected data: they pick what to re-read, never where a copy lands.
+            for index, part in enumerate(_parts(text) if recorded == digest else [], start=1):
+                status, detail, reread = _reread(part, settings.get("repos"))
+                if reread is not None:
+                    copy = out / f"{Path(rel).name}.part{index}"
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    copy.write_bytes(reread)
+                    # A match needs the Git text itself in the packet, not only the sha256 its header claims.
+                    same = hashlib.sha256(reread).hexdigest() == part.get("sha256") \
+                        and reread.decode("utf-8", errors="replace").rstrip("\n") in text
+                    clipped = part.get("truncated") or part.get("redactions")
+                    status = "match" if same else "differs (truncated or redacted)" if clipped else "differs"
+                    detail = f"{detail}; re-read copy {copy}"
+                rows.append({"source": rel, "part": part.get("ref"), "status": status, "detail": detail})
+        index_path = _folder(state_dir, state["run"]) / _RELATED_INDEX
+        related = _related(root, document, frozen, cited, index_path=index_path)
+    if _clear_fault(state, verbs=("evidence",)):
+        _save(state_dir, state)
+    else:
+        _touch_review(state_dir, state["run"])
     return OK, {"path": path, "evidence": rows, "related": related}
 
 
@@ -952,22 +1059,58 @@ def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: st
     entry = (state.get("entries") or {}).get(path)
     if entry is None:
         raise MaintError(f"{path} is not a concept this run took; run ai-wiki review next", USAGE)
-    base_file = root / workspace.META / "base" / path
-    current, base = (root / path).read_bytes(), base_file.read_bytes() if base_file.is_file() else b""
-    record = {"base": entry["base"], "verdict": value, "note": note}
-    if value == "corrected":
-        if current == base:
-            raise MaintError(f"{path} is unchanged: edit it in the workspace to correct it, or pass verified or "
-                             "unverified", USAGE)
-        record["content"] = current.decode("utf-8")
-        (root / path).write_bytes(base)
-    elif current != base:
-        raise MaintError(f"{path} holds an edit: pass corrected to propose it, or restore the file", USAGE)
+    with _capture_fault(state_dir, state, "verdict"):
+        base_file = root / workspace.META / "base" / path
+        current, base = (root / path).read_bytes(), base_file.read_bytes() if base_file.is_file() else b""
+        record = {"base": entry["base"], "verdict": value, "note": note}
+        if value == "corrected":
+            if current == base:
+                raise MaintError(f"{path} is unchanged: edit it in the workspace to correct it, or pass verified or "
+                                 "unverified", USAGE)
+            record["content"] = current.decode("utf-8")
+            (root / path).write_bytes(base)
+        elif current != base:
+            raise MaintError(f"{path} holds an edit: pass corrected to propose it, or restore the file", USAGE)
     state["pending"][path] = record
+    _clear_fault(state, verbs=("verdict",))
     _save(state_dir, state)
     return OK, {"path": path, "verdict": value, "pending": len(state["pending"]),
                 "next": f"ai-wiki -b {state['bundle']} review submit" if len(state["pending"]) >= BATCH else
                 f"ai-wiki -b {state['bundle']} review next --json"}
+
+
+def _clean_error(text: str, limit: int = 300) -> str:
+    redacted, _ = secrets.redact(text)
+    return " ".join(failure_runtime.redact(redacted).split())[:limit]
+
+
+def _submit_transient_error(status: int | None, answer: dict) -> str:
+    """Concise single-line explanation of a transient POST /changesets failure."""
+    error = answer.get("error")
+    if isinstance(error, str) and error.strip():
+        return _clean_error(error)
+    failure = answer.get("failure")
+    if isinstance(failure, dict):
+        parts = list(dict.fromkeys(
+            val for key in ("class", "detail", "message")
+            if (val := str(failure.get(key) or "").strip())
+        ))
+        if parts:
+            prefix = f"POST /changesets answered {status}: " if status is not None else "POST /changesets failed: "
+            return _clean_error(prefix + ": ".join(parts))
+    if answer.get("id") and answer.get("status") in ("queued", "running"):
+        return _clean_error(
+            f"POST /changesets job {answer['id']} still {answer['status']} (no final receipt before wait timeout)"
+        )
+    detail = answer.get("detail")
+    if isinstance(detail, dict):
+        detail = detail.get("message") or detail.get("code") or str(detail)
+    if isinstance(detail, str) and detail.strip():
+        prefix = f"POST /changesets answered {status}: " if status is not None else "POST /changesets transient error: "
+        return _clean_error(prefix + detail)
+    if status is not None:
+        return f"POST /changesets answered {status} (no final answer)"
+    return "POST /changesets received no final answer after retries"
 
 
 def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -> tuple[int, dict]:
@@ -982,36 +1125,44 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
     shadow = state.get("mode") == "codex"
     dry_run = dry_run or shadow
     root = Path(state["workspace"])
-    results, dropped, code = [], [], OK
+    results, dropped, code, transient_error = [], [], OK, None
     pending = dict(state["pending"])
-    while pending:
-        batch = dict(list(pending.items())[:BATCH])
-        request = {"schema": changeset.SCHEMA, "kind": "audit", "base_revision": workspace.load(root)["base_revision"],
-                   "run": state["run"], "reviews": [{"path": path, **review} for path, review in batch.items()]}
-        status, answer = workspace.submit(state["bundle"], json.dumps(request, ensure_ascii=False).encode(),
-                                          dry_run=dry_run, wait=wait)
-        refused = {error.get("path"): error.get("code") for error in answer.get("errors") or []
-                   if isinstance(error, dict)}
-        if status is None or status >= 500:
-            code = TRANSIENT
-            break
-        if status in (401, 403):
-            raise MaintError(f"the writer refused the review ({status}): {answer.get('detail')}", PREFLIGHT)
-        if status in (409, 422) and refused.keys() & batch.keys():
-            for path in refused.keys() & batch.keys():
-                dropped.append({"path": path, "code": refused[path]})
+    had_pending = bool(pending)
+    transient_fault: tuple[int | None, str] | None = None
+    with _capture_fault(state_dir, state, "submit"):
+        while pending:
+            batch = dict(list(pending.items())[:BATCH])
+            request = {"schema": changeset.SCHEMA, "kind": "audit",
+                       "base_revision": workspace.load(root)["base_revision"],
+                       "run": state["run"], "reviews": [{"path": path, **review} for path, review in batch.items()]}
+            status, answer = workspace.submit(state["bundle"], json.dumps(request, ensure_ascii=False).encode(),
+                                              dry_run=dry_run, wait=wait)
+            refused = {error.get("path"): error.get("code") for error in answer.get("errors") or []
+                       if isinstance(error, dict)}
+            if status is None or status >= 500:
+                code = TRANSIENT
+                transient_error = _submit_transient_error(status, answer)
+                transient_fault = (status, transient_error)
+                break
+            if status in (401, 403):
+                raise MaintError(f"the writer refused the review ({status}): {answer.get('detail')}", PREFLIGHT,
+                                 status=status)
+            if status in (409, 422) and refused.keys() & batch.keys():
+                for path in refused.keys() & batch.keys():
+                    dropped.append({"path": path, "code": refused[path]})
+                    pending.pop(path)
+                code = DROPPED
+                continue
+            if status not in (200, 201):
+                raise MaintError(f"the writer refused the review ({status}): "
+                                 + "; ".join(f"{error.get('code')}: {error.get('message')}"
+                                             for error in answer.get("errors") or []) or str(answer.get("detail")),
+                                 FAILED, status=status)
+            results += [{"job": answer.get("id"), **{key: row.get(key) for key in
+                                                     ("path", "base", "verdict", "outcome", "downgrade")}}
+                        for row in answer.get("reviews") or []]
+            for path in batch:
                 pending.pop(path)
-            code = DROPPED
-            continue
-        if status not in (200, 201):
-            raise MaintError(f"the writer refused the review ({status}): "
-                             + "; ".join(f"{error.get('code')}: {error.get('message')}"
-                                         for error in answer.get("errors") or []) or str(answer.get("detail")), FAILED)
-        results += [{"job": answer.get("id"), **{key: row.get(key) for key in
-                                                 ("path", "base", "verdict", "outcome", "downgrade")}}
-                    for row in answer.get("reviews") or []]
-        for path in batch:
-            pending.pop(path)
     if dry_run:
         state.setdefault("dry_run", {}).update((row["path"], row) for row in results)
     if shadow or not dry_run:
@@ -1019,12 +1170,25 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
         state["dropped"] += dropped
     if not dry_run:
         state["submitted"] += results
+    if transient_fault is not None:
+        _record_fault(state_dir, state, verb="submit", code=TRANSIENT, status=transient_fault[0],
+                      error=transient_fault[1], save=False)
+    elif (shadow or not dry_run) and had_pending and not state["pending"]:
+        _clear_fault(state, verbs=("submit",))
     _save(state_dir, state)
     if results and not dry_run:
-        with contextlib.suppress(workspace.WorkspaceError, OSError):
+        with contextlib.suppress(workspace.WorkspaceError, *_RUNTIME_ERRORS):
             workspace.pull(root, state["bundle"])
-    return code, {"dry_run": dry_run, "shadow": shadow, "reviews": results, "dropped": dropped,
-                  "pending": len(state["pending"])}
+    payload: dict = {"dry_run": dry_run, "shadow": shadow, "reviews": results, "dropped": dropped,
+                     "pending": len(state["pending"])}
+    if code == TRANSIENT:
+        flag = " --dry-run" if dry_run and not shadow else ""
+        payload.update(
+            transient_error=transient_error or "POST /changesets received no final answer after retries",
+            retryable=True,
+            next=f"ai-wiki -b {state['bundle']} review submit{flag} --json",
+        )
+    return code, payload
 
 
 # --- triage review: the maintainer's skips and duplicates (service/triage.py) -----------------------
@@ -1095,34 +1259,38 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
         return BUDGET, {"stopped": spent, "taken": len(record["taken"]), "pending": len(record["pending"]),
                         "next": tail}
     passed: list[dict] = []
-    while True:
-        seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
-        # Oldest first: the first entry this run has not seen is among the first len(seen) + 1.
-        found = _triage_backlog(state["bundle"], min(len(seen) + 1, 1000), run=state["run"]) or {}
-        entry = next((row for row in found.get("items") or [] if row["item"] not in seen), None)
-        if entry is None:
-            state["triage_done"] = "backlog_empty"
-            _save(state_dir, state)
-            return EMPTY, {"stopped": "backlog_empty", "epoch": found.get("epoch"),
-                           "pending": len(record["pending"]), "next": tail, **({"unfetched": passed} if passed else {})}
-        item = entry["item"]
-        if not changeset._WORK_ITEM.fullmatch(item):  # it names a folder here
-            raise MaintError(f"the triage backlog names an unusable item {item!r}")
-        files, why = _pull_triage(state_dir, state["run"], state["bundle"], entry)
-        if files is not None:
-            break
-        passed.append({"item": item, "error": why})
-        record["unfetched"].append(passed[-1])
-    folder = _folder(state_dir, state["run"]) / "triage" / item
-    root = Path(state["workspace"])
-    if entry.get("duplicate_of") and not record.get("pulled"):
-        # The concept a duplicate_of names, as published: one pull for the triage part of the run
-        # (the writer archives the bundle for every pull, 304 or not).
-        workspace.pull(root, state["bundle"])
-        record["pulled"] = True
+    with _capture_fault(state_dir, state, "triage next"):
+        while True:
+            seen = {*record["taken"], *(row["item"] for row in record["unfetched"])}
+            # Oldest first: the first entry this run has not seen is among the first len(seen) + 1.
+            found = _triage_backlog(state["bundle"], min(len(seen) + 1, 1000), run=state["run"]) or {}
+            entry = next((row for row in found.get("items") or [] if row["item"] not in seen), None)
+            if entry is None:
+                state["triage_done"] = "backlog_empty"
+                _clear_fault(state, keep_verbs=_pending_submit_faults(state))
+                _save(state_dir, state)
+                return EMPTY, {"stopped": "backlog_empty", "epoch": found.get("epoch"),
+                               "pending": len(record["pending"]), "next": tail,
+                               **({"unfetched": passed} if passed else {})}
+            item = entry["item"]
+            if not changeset._WORK_ITEM.fullmatch(item):  # it names a folder here
+                raise MaintError(f"the triage backlog names an unusable item {item!r}")
+            files, why = _pull_triage(state_dir, state["run"], state["bundle"], entry)
+            if files is not None:
+                break
+            passed.append({"item": item, "error": why})
+            record["unfetched"].append(passed[-1])
+        folder = _folder(state_dir, state["run"]) / "triage" / item
+        root = Path(state["workspace"])
+        if entry.get("duplicate_of") and not record.get("pulled"):
+            # The concept a duplicate_of names, as published: one pull for the triage part of the run
+            # (the writer archives the bundle for every pull, 304 or not).
+            workspace.pull(root, state["bundle"])
+            record["pulled"] = True
     target = entry.get("duplicate_of")  # the maintainer wrote it: only a concept path names a workspace file
     target = target if isinstance(target, str) and changeset._path_error(target) is None else None
     state.pop("triage_done", None)
+    _clear_fault(state, keep_verbs=_pending_submit_faults(state))
     record["taken"].append(item)
     record["entries"][item] = {"files": {file["name"]: file["path"] for file in files}}
     _save(state_dir, state)
@@ -1158,20 +1326,46 @@ def triage_verdict(state_dir: Path, bundle: str | None, item: str, value: str, n
         missed = json.loads(missed_file.read_text(encoding="utf-8")) if missed_file else []
     except (OSError, ValueError) as exc:
         raise MaintError(f"--missed-file: {exc}", USAGE) from None
-    review, errors = triage._shape({"item": item, "verdict": value, "missed": missed, "note": note})
-    for index, claim in enumerate(review["missed"] if not errors else [], 1):
-        path = entry["files"].get(claim["evidence"]["file"])
-        found = triage.lines(Path(path).read_bytes()) if path else None
-        if found is None or claim["evidence"]["lines"][1] > len(found):
-            errors.append({"code": "evidence", "message": f"claim {index}: {claim['evidence']['file']} is not a text "
-                           f"file of {item} with lines {claim['evidence']['lines']}" + (
-                               f" (it has {len(found)})" if found is not None else "")})
+    with _capture_fault(state_dir, state, "triage verdict"):
+        review, errors = triage._shape({"item": item, "verdict": value, "missed": missed, "note": note})
+        for index, claim in enumerate(review["missed"] if not errors else [], 1):
+            path = entry["files"].get(claim["evidence"]["file"])
+            found = triage.lines(Path(path).read_bytes()) if path else None
+            if found is None or claim["evidence"]["lines"][1] > len(found):
+                errors.append({"code": "evidence", "message": f"claim {index}: {claim['evidence']['file']} is not "
+                               f"a text file of {item} with lines {claim['evidence']['lines']}" + (
+                                   f" (it has {len(found)})" if found is not None else "")})
     if errors:
         raise MaintError("; ".join(f"{error['code']}: {error['message']}" for error in errors), USAGE)
     record["pending"][item] = {key: review[key] for key in ("verdict", "missed", "note")}
+    _clear_fault(state, verbs=("triage verdict",))
     _save(state_dir, state)
     return OK, {"item": item, "verdict": value, "missed": len(review["missed"]), "pending": len(record["pending"]),
                 "next": f"ai-wiki -b {state['bundle']} review triage next --json"}
+
+
+def _post_triage_batch(bundle: str, run: str, payload: dict) -> tuple[int, dict]:
+    """POST one batch to ``/audit/backlog/triage`` with bounded backoff retries on network
+    failures and transient proxy/gateway 5xx (``cli._RETRY_STATUSES``). The endpoint deduplicates
+    resends by ``(principal, item, verdict, missed, note)``, so retrying a lost response is safe."""
+    delays = TRIAGE_RETRY_DELAYS_S
+    for attempt, delay in enumerate((0, *delays)):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            return maint._call(
+                "POST", "/audit/backlog/triage", bundle=bundle, run=run,
+                body=payload, ok=(200, 400, 409, 413, 422, 429),
+            )
+        except MaintError as exc:
+            retryable = exc.status is None or exc.status in cli._RETRY_STATUSES
+            if not retryable or attempt >= len(delays):
+                raise
+            next_delay = delays[attempt]
+            why = (f"POST /audit/backlog/triage answered {exc.status}" if exc.status is not None
+                   else (_clean_error(str(exc)) or "POST /audit/backlog/triage unreachable"))
+            print(f"ai-wiki: {why}; retrying in {next_delay}s", file=sys.stderr)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
@@ -1182,17 +1376,24 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
 
     state = _load(state_dir, bundle)
     record = _triage(state)
-    results, dropped, code, refusal = [], [], OK, None
+    results, dropped, code, refusal, transient_error = [], [], OK, None, None
     pending = dict(record["pending"])
+    had_pending = bool(pending)
+    transient_exc: MaintError | None = None
     while pending:
         batch = dict(list(pending.items())[:triage.MAX_REVIEWS])
         try:
-            status, answer = maint._call("POST", "/audit/backlog/triage", bundle=state["bundle"], run=state["run"],
-                                         body={"reviews": [{"item": item, **review} for item, review in batch.items()]},
-                                         ok=(200, 400, 409, 413, 422, 429))
+            status, answer = _post_triage_batch(
+                state["bundle"], state["run"],
+                {"reviews": [{"item": item, **review} for item, review in batch.items()]},
+            )
         except MaintError as exc:
             # Unreachable or 5xx: a later submit resends the same reviews and gets their receipts.
-            code, refusal = (TRANSIENT, None) if exc.status is None or exc.status >= 500 else (exc.code, exc)
+            if exc.status is None or exc.status >= 500:
+                code, refusal, transient_exc = TRANSIENT, None, exc
+                transient_error = _clean_error(str(exc)) or "POST /audit/backlog/triage received no final answer"
+            else:
+                code, refusal = exc.code, exc
             break
         if status == 200:
             results += [{key: row.get(key) for key in ("id", "item", "verdict", "status", "missed")}
@@ -1222,39 +1423,102 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     record.update(pending=pending)
     record["dropped"] += dropped
     record["submitted"] += results
+    if transient_exc is not None:
+        _record_fault(state_dir, state, verb="triage submit", code=TRANSIENT, status=transient_exc.status,
+                      error=transient_error or str(transient_exc), save=False)
+    elif refusal is not None and (refusal.code != USAGE or refusal.status is not None):
+        _record_fault(state_dir, state, verb="triage submit", code=refusal.code, status=refusal.status,
+                      error=str(refusal), save=False)
+    elif had_pending and not record["pending"]:
+        _clear_fault(state, verbs=("triage submit",))
     _save(state_dir, state)  # what landed before a refusal stays recorded
     if refusal is not None:
         raise refusal
-    return code, {"reviews": results, "dropped": dropped, "pending": len(pending)}
+    payload: dict = {"reviews": results, "dropped": dropped, "pending": len(pending)}
+    if code == TRANSIENT:
+        payload.update(
+            transient_error=transient_error or "POST /audit/backlog/triage received no final answer",
+            retryable=True,
+            next=f"ai-wiki -b {state['bundle']} review triage submit --json",
+        )
+    return code, payload
 
 
-def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, bool, dict | None, bool]:
-    """Verify a non-human auditor run finished its work (or fails closed) before releasing the lease.
+def _check_end_guard(
+    state_dir: Path,
+    state: dict,
+    record: dict,
+    run: str,
+    *,
+    early_reason: str | None = None,
+    active_fault: dict | None = None,
+    non_fault_excuse: bool = False,
+) -> tuple[dict | None, bool, dict | None, bool, dict | None]:
+    """Verify a non-human auditor run finished its work (or hits a genuine live fault when
+    ``--early-reason`` is supplied) before releasing the lease.
 
-    Returns ``(prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked)`` so ``end()``
-    reuses any live writer reads it needed without duplicating ``GET /audit/backlog`` calls.
+    Returns ``(prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked, live_fault)``
+    so ``end()`` reuses live writer reads and avoids duplicate calls on error.
     """
     bundle = state["bundle"]
+    early_hint = " (pass --early-reason '<why>' only for an unrecoverable service/runtime error)"
+
     if state["pending"]:
         next_cmd = f"ai-wiki -b {bundle} review submit --json"
+        if early_reason is not None:
+            reason_rejected = "non_fault_excuse" if non_fault_excuse else "no_recorded_fault"
+            detail = {
+                "code": "early_reason_unverified", "reason_rejected": reason_rejected,
+                "recorded_fault": active_fault, "run": run, "bundle": bundle, "next": next_cmd,
+                "unsubmitted_concepts": len(state["pending"]), "unsubmitted_triage": len(record["pending"]),
+            }
+            why = (
+                "perceived session/context/execution budget limits are not a service/runtime fault"
+                if non_fault_excuse
+                else "no unrecoverable service/runtime fault was recorded in this run"
+            )
+            raise MaintError(
+                f"--early-reason rejected for run {run} (lease kept): {why}; "
+                f"{len(state['pending'])} concept verdict(s) unsubmitted; continue with `{next_cmd}`",
+                USAGE, detail=detail,
+            )
         detail = {
             "code": "unsubmitted_verdicts", "run": run, "bundle": bundle, "next": next_cmd,
             "unsubmitted_concepts": len(state["pending"]), "unsubmitted_triage": len(record["pending"]),
         }
+        hint = early_hint if active_fault is not None else ""
         raise MaintError(
             f"refusing to end run {run} (lease kept): {len(state['pending'])} concept verdict(s) unsubmitted; "
-            f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+            f"continue with `{next_cmd}`{hint}",
             USAGE, detail=detail,
         )
     if record["pending"]:
         next_cmd = f"ai-wiki -b {bundle} review triage submit --json"
+        if early_reason is not None:
+            reason_rejected = "non_fault_excuse" if non_fault_excuse else "no_recorded_fault"
+            detail = {
+                "code": "early_reason_unverified", "reason_rejected": reason_rejected,
+                "recorded_fault": active_fault, "run": run, "bundle": bundle, "next": next_cmd,
+                "unsubmitted_concepts": 0, "unsubmitted_triage": len(record["pending"]),
+            }
+            why = (
+                "perceived session/context/execution budget limits are not a service/runtime fault"
+                if non_fault_excuse
+                else "no unrecoverable service/runtime fault was recorded in this run"
+            )
+            raise MaintError(
+                f"--early-reason rejected for run {run} (lease kept): {why}; "
+                f"{len(record['pending'])} triage verdict(s) unsubmitted; continue with `{next_cmd}`",
+                USAGE, detail=detail,
+            )
         detail = {
             "code": "unsubmitted_verdicts", "run": run, "bundle": bundle, "next": next_cmd,
             "unsubmitted_concepts": 0, "unsubmitted_triage": len(record["pending"]),
         }
+        hint = early_hint if active_fault is not None else ""
         raise MaintError(
             f"refusing to end run {run} (lease kept): {len(record['pending'])} triage verdict(s) unsubmitted; "
-            f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+            f"continue with `{next_cmd}`{hint}",
             USAGE, detail=detail,
         )
 
@@ -1269,17 +1533,25 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
     backlog_checked = False
     reviewable_concepts: int | None = None
     backlog_error: str | None = None
+    live_fault: dict | None = None
 
     if not concepts_done:
         try:
             prefetched_backlog = _backlog(bundle, run=run)
             backlog_checked = True
         except MaintError as exc:
+            backlog_checked = True
             backlog_error = str(exc)
+            if exc.code != USAGE or exc.status is not None:
+                live_fault = _record_fault(state_dir, state, verb="end", code=exc.code, status=exc.status,
+                                           error=str(exc))
         else:
             reviewable_concepts = _reviewable_concept_count(prefetched_backlog, state)
             if reviewable_concepts == 0:
                 concepts_done = True
+
+    if early_reason is not None and not non_fault_excuse and live_fault is not None:
+        return prefetched_backlog, backlog_checked, None, False, live_fault
 
     prefetched_triaged: dict | None = None
     triage_checked = False
@@ -1292,14 +1564,20 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
             prefetched_triaged = _triage_backlog(bundle, min(len(seen) + 1, 1000), run=run)
             triage_checked = True
         except MaintError as exc:
+            triage_checked = True
             triage_error = str(exc)
+            if exc.code != USAGE or exc.status is not None:
+                live_fault = _record_fault(state_dir, state, verb="end", code=exc.code, status=exc.status,
+                                           error=str(exc))
         else:
             triage_unseen = _unseen_triage_count(prefetched_triaged, record)
             if triage_unseen == 0:
                 triage_done = True
 
     if concepts_done and triage_done:
-        return prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked
+        return prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked, live_fault
+    if early_reason is not None and not non_fault_excuse and live_fault is not None:
+        return prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked, live_fault
 
     c_rem_min = _remaining_minutes(c_deadline)
     t_rem_min = _remaining_minutes(t_deadline)
@@ -1329,8 +1607,9 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
         else:
             t_desc += f", {triage_unseen} in backlog)"
         parts.append(t_desc)
+    observed_fault = live_fault or active_fault
     detail = {
-        "code": "premature_end",
+        "code": "early_reason_unverified" if early_reason is not None else "premature_end",
         "run": run,
         "bundle": bundle,
         "next": next_cmd,
@@ -1355,9 +1634,23 @@ def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, 
             **({"error": triage_error} if triage_error else {}),
         },
     }
+    if early_reason is not None:
+        reason_rejected = "non_fault_excuse" if non_fault_excuse else "no_recorded_fault"
+        detail["reason_rejected"] = reason_rejected
+        detail["recorded_fault"] = observed_fault
+        why = (
+            "perceived session/context/execution budget limits are not a service/runtime fault"
+            if non_fault_excuse
+            else "no unrecoverable service/runtime fault was recorded in this run and live writer checks succeeded"
+        )
+        raise MaintError(
+            f"--early-reason rejected for run {run} (lease kept): {why}; {'; '.join(parts)}; "
+            f"continue with `{next_cmd}`",
+            USAGE, detail=detail,
+        )
+    hint = early_hint if observed_fault is not None else ""
     raise MaintError(
-        f"refusing to end run {run} early (lease kept): {'; '.join(parts)}; "
-        f"continue with `{next_cmd}` (pass --early-reason '<why>' only for an unrecoverable service/runtime error)",
+        f"refusing to end run {run} early (lease kept): {'; '.join(parts)}; continue with `{next_cmd}`{hint}",
         USAGE, detail=detail,
     )
 
@@ -1378,15 +1671,44 @@ def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | No
     backlog_checked = False
     prefetched_triaged: dict | None = None
     triage_checked = False
-    if not state.get("human") and not early_reason:
-        prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked = _check_end_guard(state, record, run)
-    if early_reason:
-        state["early_reason"] = early_reason
-        _save(state_dir, state)
+    active_fault = _active_fault(state)
+    early_fault: dict | None = None
+    if not state.get("human"):
+        if early_reason is None:
+            prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked, _ = _check_end_guard(
+                state_dir, state, record, run, early_reason=None, active_fault=active_fault,
+            )
+        else:
+            non_fault_excuse = bool(_NON_FAULT_REASON.search(early_reason))
+            if active_fault is not None and not non_fault_excuse:
+                early_fault = active_fault
+            else:
+                prefetched_backlog, backlog_checked, prefetched_triaged, triage_checked, live_fault = _check_end_guard(
+                    state_dir, state, record, run,
+                    early_reason=early_reason,
+                    active_fault=active_fault,
+                    non_fault_excuse=non_fault_excuse,
+                )
+                early_fault = None if non_fault_excuse else (live_fault or active_fault)
+    lease_delete_failed = False
     try:
         released = maint._call("DELETE", "/maint/lease/auditor", bundle=state["bundle"], run=run)[1]
     except MaintError as exc:
+        lease_delete_failed = True
         released = {"released": False, "error": str(exc)}
+        if exc.code != USAGE or exc.status is not None:
+            _record_fault(state_dir, state, verb="end", code=exc.code, status=exc.status,
+                          error=str(exc), save=False)
+    cleared_fault = False
+    if not lease_delete_failed:
+        cleared_fault = state.pop("active_fault", None) is not None
+    if early_reason or cleared_fault or lease_delete_failed:
+        if early_reason:
+            state["early_reason"] = early_reason
+            if early_fault is not None:
+                state["early_fault"] = early_fault
+        with contextlib.suppress(OSError):
+            _save(state_dir, state)
     if backlog_checked:
         remaining = prefetched_backlog.get("total") if prefetched_backlog is not None else None
     else:
@@ -1404,8 +1726,9 @@ def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | No
             triaged = None
     # missed counts the reviews that reopened their item; void ones judged nothing (service/triage.py).
     verdicts = [(row.get("verdict"), row.get("status")) for row in record["submitted"]]
-    if (maint._read(_pointer(state_dir, state["bundle"])) or {}).get("run") == run:
-        _pointer(state_dir, state["bundle"]).unlink()
+    if not lease_delete_failed and (maint._read(_pointer(state_dir, state["bundle"])) or {}).get("run") == run:
+        with contextlib.suppress(OSError):
+            _pointer(state_dir, state["bundle"]).unlink(missing_ok=True)
     try:  # disk housekeeping never fails the run's summary
         _unlink_sqlite(_folder(state_dir, run) / _RELATED_INDEX)
         pruned = maint.prune_workspaces(state_dir, "reviews")
@@ -1413,6 +1736,7 @@ def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | No
         pruned = None
     return OK, {"run": run, "bundle": state["bundle"], "shadow": state.get("mode") == "codex",
                 **({"early_reason": early_reason} if early_reason else {}),
+                **({"early_fault": early_fault} if (early_reason and early_fault) else {}),
                 "workspaces_pruned": pruned, "reviewed": len(state["submitted"]),
                 **{name: outcomes.count(name) for name in VERDICTS},
                 "downgraded": sorted({row["downgrade"] for row in state["submitted"] if row.get("downgrade")}),
@@ -1436,7 +1760,7 @@ def add_parser(sub, common: dict) -> None:
     review = sub.add_parser(
         "review", help="the auditor loop: begin, next, evidence, verdict, submit, end",
         command_path="ai-wiki review", epilog=cli._examples(
-            'ai-wiki -b solvely-wiki review begin --run "$MULTICA_ISSUE_ID"', "ai-wiki review next --json",
+            "ai-wiki -b solvely-wiki review begin --run <issue-uuid>", "ai-wiki review next --json",
             "ai-wiki review verdict metrics/x.md verified --note 'every figure is in S1'", "ai-wiki review submit"),
         **common)
     verbs = review.add_subparsers(dest="action", required=True)
@@ -1449,8 +1773,9 @@ def add_parser(sub, common: dict) -> None:
         return parser
 
     begin_ = verb("begin", "doctor, the auditor lease and a workspace (exit 4 fails closed)",
-                  'ai-wiki -b solvely-wiki review begin --run "$MULTICA_ISSUE_ID"')
-    begin_.add_argument("--run", required=True, type=cli._run, help="the run id (X-AIWiki-Run)")
+                  "ai-wiki -b solvely-wiki review begin --run <issue-uuid>")
+    begin_.add_argument("--run", required=True, type=cli._run,
+                        help="the run id (X-AIWiki-Run), e.g. explicit issue UUID")
     begin_.add_argument("--max", type=cli._positive, default=20, help="concepts this run may take (default: 20)")
     begin_.add_argument("--deadline", type=maint._duration, default=DEADLINE_S,
                         help="take no concept or triage item after this, from the first begin (default: 150m)")
@@ -1475,15 +1800,23 @@ def add_parser(sub, common: dict) -> None:
     record.add_argument("path")
     record.add_argument("verdict", choices=VERDICTS)
     record.add_argument("--note", required=True, help="what you checked, for the receipt (never evidence)")
-    send = verb("submit", "send the recorded verdicts (exit 6 some dropped, 8 no final answer)",
-                "ai-wiki review submit", "ai-wiki review submit --dry-run --json")
+    send = verb(
+        "submit",
+        "send the recorded verdicts (exit 6 some dropped; exit 8 transient network/5xx after retries, "
+        "pending verdicts stay saved — safe to re-run, writer dedupes)",
+        "ai-wiki review submit", "ai-wiki review submit --dry-run --json",
+    )
+    send.description = (
+        "Send the recorded concept verdicts (exit 6: some dropped; exit 8: transient network/5xx after "
+        "CLI retries — pending verdicts stay saved and safe to re-run, as the writer dedupes)."
+    )
     send.add_argument("--dry-run", action="store_true", help="ask the writer's verdict; commit nothing")
     send.add_argument("--wait", type=cli._positive, default=600, help="seconds to follow a queued job (default: 600)")
     finish = verb("end", "release the lease and summarize the run (exit 2 refuses premature end)",
-                  'ai-wiki review end --run "$MULTICA_ISSUE_ID"')
+                  "ai-wiki review end --run <issue-uuid>")
     finish.add_argument("--run", required=True, type=cli._run)
     finish.add_argument("--early-reason",
-                        help="unrecoverable service/runtime error reason to allow ending early")
+                        help="unrecoverable service/runtime error reason (requires a recorded/live fault in this run)")
     triage_ = verbs.add_parser("triage", help="re-check the maintainer's skips and duplicates: next, verdict, submit",
                                command_path="ai-wiki review triage", epilog=cli._examples(
                                    "ai-wiki review triage next --json",
@@ -1509,8 +1842,16 @@ def add_parser(sub, common: dict) -> None:
     judged.add_argument("--note", required=True, help="why, for the receipt (never evidence)")
     judged.add_argument("--missed-file", type=Path,
                         help="missed: a JSON list of {claim, evidence: {file, lines: [first, last]}, target}")
-    triage_verb("submit", "send the recorded triage verdicts (exit 6 some dropped, 8 no final answer)",
-                "ai-wiki review triage submit --json")
+    triage_send = triage_verb(
+        "submit",
+        "send the recorded triage verdicts (exit 6 some dropped; exit 8 transient network/5xx after retries, "
+        "pending verdicts stay saved — safe to re-run, writer dedupes)",
+        "ai-wiki review triage submit --json",
+    )
+    triage_send.description = (
+        "Send the recorded triage verdicts (exit 6: some dropped; exit 8: transient network/5xx after "
+        "CLI retries — pending verdicts stay saved and safe to re-run, as the writer dedupes)."
+    )
 
 
 def command(a: argparse.Namespace, selected: str | None) -> int:
@@ -1539,8 +1880,8 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = triage_submit(state_dir, selected)
         else:
             code, result = end(state_dir, selected, a.run, early_reason=a.early_reason)
-    except (MaintError, workspace.WorkspaceError, OSError, ValueError) as exc:
-        code = FAILED if isinstance(exc, (OSError, ValueError)) else exc.code
+    except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS, ValueError) as exc:
+        code = FAILED if isinstance(exc, (*_RUNTIME_ERRORS, ValueError)) else exc.code
         if a.json:
             print(json.dumps({"error": str(exc), "detail": getattr(exc, "detail", None)}, ensure_ascii=False))
             return code

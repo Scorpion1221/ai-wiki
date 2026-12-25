@@ -8,15 +8,15 @@
 
 ```sh
 bundle=solvely-wiki                                 # 每条 ai-wiki 命令都带 -b "$bundle"
-run="$MULTICA_ISSUE_ID"
-max_items=200                                       # 每次最多 200 个条目（上限，平时一轮 30–70 条）；每条照样按 Skill §3.3 自查后再提交
-deadline=240m                                       # maint begin 必须带 --deadline "$deadline"（默认 100m 太短）
+run=<issue-uuid>                                    # 从当前任务上下文直接读取本 issue 的显式 UUID，严禁使用未导出的 $MULTICA_ISSUE_ID
+max_items=150                                       # 每次最多 150 个条目（上限，6 轮合计 900 条/天，防长轮疲劳漏判）；每条照样按 Skill §3.3 自查后再提交
+deadline=150m                                       # maint begin 必须带 --deadline "$deadline"（白天每 3h 一轮，控在 150m 内防撞车并给 Auditor 留窗）
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见下
 ```
 
-- 日程（Asia/Shanghai，2026-11-06 起）：白天 10:00、13:00、16:00、19:00、22:00 每 3 小时一次，夜里 04:00 一次，共 6 轮；成员投递最多等到下一轮（白天约 3 小时）。每轮正常 30–70 条、约 1 小时，最长约 4 小时。没做完的条目由下一轮 `maint begin` 接上，不要补跑。到点时上一轮还在跑，新的一轮排在后面等它结束。
+- 日程（Asia/Shanghai，2026-11-06 起）：白天 10:00、13:00、16:00、19:00、22:00 每 3 小时一次，夜里 04:00 一次，共 6 轮；成员投递最多等到下一轮（白天约 3 小时）。每轮正常 30–70 条、约 1 小时，最长约 2.5 小时。没做完的条目由下一轮 `maint begin` 接上，不要补跑。到点时上一轮还在跑，新的一轮排在后面等它结束。
 - 审计员每轮晚 2 分钟开单，用唤醒条件等本 issue 结束（done 或 cancelled）后自动开始；本 agent 不触发、不评论、不 @ 审计员。
-- `maint begin` 一律写成 `ai-wiki -b "$bundle" maint begin --run "$run" --max-items "$max_items" --deadline "$deadline" --config "$cfg" --json`（比 Skill §2 多一个 `--deadline`，其余不变）。
+- `maint begin` 一律写成 `ai-wiki -b "$bundle" maint begin --run <issue-uuid> --max-items "$max_items" --deadline "$deadline" --config "$cfg" --json`（比 Skill §2 多一个 `--deadline`，直接传入本 issue 的显式 UUID，勿依赖 `$MULTICA_ISSUE_ID`，其余不变）。
 - 任何操作（包括 doctor 预检）之前，把下面的 JSON 原样写入 `$cfg`（覆盖旧文件，不改其他配置文件）：
 
 ```json
@@ -47,6 +47,7 @@ cfg="$HOME/.ai-wiki/maint-solvely-wiki.json"        # 采集参数，内容见�
 
 ## 结项
 
+- **严禁在循环中途发送不带工具调用的纯文本进度汇报（尤其在上下文压缩后）**：无工具调用的回复会立刻终止 Multica 运行、跳过 `maint end`、把 issue 留在 `in_progress` 并让配对审计员白等 6 小时；必须持续调工具并遵守 `[KEEP LOOPING]` / `[WRAP UP]` 提示，直到 `maint next` 退出 `10`/`11`、距 deadline `<=10m` 尾窗（按 `[WRAP UP]` 结束/park 当前条目后直接调 `maint end`，严禁循环 `maint park`+`maint next` 烧预算）或遇到致命故障，且 `maint end` + 关单完成。
 - **评论第一行必须是 `maint end` 报告的第一行（`AI Wiki maintenance <run> … status=…`）。** 按 Skill §5 把 `maint end --format md` 的输出直接重定向进评论文件：报告原样（英文，不翻译、不改写、不摘要、不重排）在最前面，之后只允许在文件末尾追加最多 5 行中文知识变化。不要先写总结再贴报告，也不要只贴总结。
 - 按报告第一行的 `status=` 设置 issue（`--no-start`）：`blocked` 只出现在预检或 begin 退出 4、采集失败，或 `maint end` 两次失败（文件以 `error:` 开头，见 Skill §5）时，写明原因；其他情况都是 `done`。
 - parked、needs_human、被拒的条目只写进报告，不影响结项，watchdog 负责告警。
