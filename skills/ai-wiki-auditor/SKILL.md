@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.88 -->
+<!-- ai-wiki:version 0.3.89 -->
 
 # AI Wiki Auditor
 
@@ -193,7 +193,7 @@ After 5 verdicts, and whenever `next` exits `10` or `11`: `ai-wiki -b "$bundle" 
 |---|---|---|
 | `0` | every verdict landed; `reviews` shows each `outcome` and any `downgrade` | back to §3.1 |
 | `6` | some were dropped: `dropped` lists each path and code (`conflict`: it changed since you read it; `audit_scope`: no longer due; `self_verification`: not yours to review (your own generation, another auditor's, a correction your run wrote, or one before its `reviewable_at`); `yaml_parse` and other validation codes: your correction broke the file) | the rest landed; the dropped ones return to a later run's backlog when still due. Back to §3.1 |
-| `8` | the writer gave no final answer | run `review submit` once more later; the writer dedupes. Never re-POST by hand |
+| `8` | transient network/5xx after CLI retries (`transient_error`, `retryable: true`, `next`, `pending > 0`) | pending verdicts stay saved; re-run `ai-wiki -b "$bundle" review submit --json` (writer dedupes); never abandon pending verdicts or pass `--early-reason` on a transient exit 8; never re-POST by hand |
 | `4` | the token lost its rights | §5, blocked |
 
 `review submit --dry-run --json` asks the writer's verdict without committing; verdicts stay
@@ -221,8 +221,8 @@ as a JSON list of `{"claim": "<one line>", "evidence": {"file": "<name>", "lines
 <last>]}, "target": "<concept path or new <type>/<name>.md>"}` (the lines, as `sed -n` counts
 them, at most 50, that state it; the writer quotes them) and record
 `ai-wiki -b "$bundle" review triage verdict <item> missed --note "<what>" --missed-file <file>`.
-After 10 verdicts and at the end: `ai-wiki -b "$bundle" review triage submit --json`. Exit `6`:
-`dropped` names each refused item and code (`not_due`, `evidence`, `triage_off`…); the rest landed.
+After 10 verdicts and at the end: `ai-wiki -b "$bundle" review triage submit --json`. Exit `6`: `dropped` names refused items/codes (`not_due`, `evidence`, `triage_off`…); the rest landed.
+Exit `8` (transient network/5xx after CLI retries; `transient_error`, `retryable: true`, `next`, `pending > 0`): pending verdicts stay saved; re-run `ai-wiki -b "$bundle" review triage submit --json` (writer dedupes); never abandon pending verdicts or pass `--early-reason` on a transient exit 8.
 
 ## 4. End and report
 

@@ -55,6 +55,7 @@ from aiwiki.runtime.changeset import VERDICTS
 OK, FAILED, USAGE, PREFLIGHT, DROPPED, TRANSIENT, EMPTY, BUDGET = 0, 1, 2, 4, 6, 8, 10, 11
 BATCH = 5  # reviews per audit changeset (design §2.3)
 TRIAGE_MAX = 20  # triage items a run takes unless begin says otherwise
+TRIAGE_RETRY_DELAYS_S = (2, 4)  # bounded backoff resends for idempotent POST /audit/backlog/triage
 # After this, a run takes no more concepts or triage items: it submits and ends in time, inside Multica's
 # 3 h task timeout. 2026-11-16: at 120 minutes, concepts had 90 minutes a run (33-45 reviewed, 0.4-0.55 a
 # minute) and six runs a day reviewed fewer concepts than the maintainer wrote; the backlog went 269 -> 345.
@@ -970,6 +971,36 @@ def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: st
                 f"ai-wiki -b {state['bundle']} review next --json"}
 
 
+def _clean_error(text: str, limit: int = 300) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def _submit_transient_error(status: int | None, answer: dict) -> str:
+    """Concise single-line explanation of a transient POST /changesets failure."""
+    error = answer.get("error")
+    if isinstance(error, str) and error.strip():
+        return _clean_error(error)
+    failure = answer.get("failure")
+    if isinstance(failure, dict):
+        parts = [str(failure[key]).strip() for key in ("class", "message") if failure.get(key)]
+        if parts:
+            prefix = f"POST /changesets answered {status}: " if status is not None else "POST /changesets failed: "
+            return _clean_error(prefix + ": ".join(parts))
+    if answer.get("id") and answer.get("status") in ("queued", "running"):
+        return _clean_error(
+            f"POST /changesets job {answer['id']} still {answer['status']} (no final receipt before wait timeout)"
+        )
+    detail = answer.get("detail")
+    if isinstance(detail, dict):
+        detail = detail.get("message") or detail.get("code") or str(detail)
+    if isinstance(detail, str) and detail.strip():
+        prefix = f"POST /changesets answered {status}: " if status is not None else "POST /changesets transient error: "
+        return _clean_error(prefix + detail)
+    if status is not None:
+        return f"POST /changesets answered {status} (no final answer)"
+    return "POST /changesets received no final answer after retries"
+
+
 def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -> tuple[int, dict]:
     """Send the pending verdicts in audit changesets of at most 5. A review the writer rejects or
     finds stale is dropped (its code kept) and the rest are sent again; the writer's receipt
@@ -982,7 +1013,7 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
     shadow = state.get("mode") == "codex"
     dry_run = dry_run or shadow
     root = Path(state["workspace"])
-    results, dropped, code = [], [], OK
+    results, dropped, code, transient_error = [], [], OK, None
     pending = dict(state["pending"])
     while pending:
         batch = dict(list(pending.items())[:BATCH])
@@ -994,6 +1025,7 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
                    if isinstance(error, dict)}
         if status is None or status >= 500:
             code = TRANSIENT
+            transient_error = _submit_transient_error(status, answer)
             break
         if status in (401, 403):
             raise MaintError(f"the writer refused the review ({status}): {answer.get('detail')}", PREFLIGHT)
@@ -1023,8 +1055,16 @@ def submit(state_dir: Path, bundle: str | None, *, dry_run: bool, wait: float) -
     if results and not dry_run:
         with contextlib.suppress(workspace.WorkspaceError, OSError):
             workspace.pull(root, state["bundle"])
-    return code, {"dry_run": dry_run, "shadow": shadow, "reviews": results, "dropped": dropped,
-                  "pending": len(state["pending"])}
+    payload: dict = {"dry_run": dry_run, "shadow": shadow, "reviews": results, "dropped": dropped,
+                     "pending": len(state["pending"])}
+    if code == TRANSIENT:
+        flag = " --dry-run" if dry_run and not shadow else ""
+        payload.update(
+            transient_error=transient_error or "POST /changesets received no final answer after retries",
+            retryable=True,
+            next=f"ai-wiki -b {state['bundle']} review submit{flag} --json",
+        )
+    return code, payload
 
 
 # --- triage review: the maintainer's skips and duplicates (service/triage.py) -----------------------
@@ -1174,6 +1214,30 @@ def triage_verdict(state_dir: Path, bundle: str | None, item: str, value: str, n
                 "next": f"ai-wiki -b {state['bundle']} review triage next --json"}
 
 
+def _post_triage_batch(bundle: str, run: str, payload: dict) -> tuple[int, dict]:
+    """POST one batch to ``/audit/backlog/triage`` with bounded backoff retries on network
+    failures and transient proxy/gateway 5xx (``cli._RETRY_STATUSES``). The endpoint deduplicates
+    resends by ``(principal, item, verdict, missed, note)``, so retrying a lost response is safe."""
+    delays = TRIAGE_RETRY_DELAYS_S
+    for attempt, delay in enumerate((0, *delays)):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            return maint._call(
+                "POST", "/audit/backlog/triage", bundle=bundle, run=run,
+                body=payload, ok=(200, 400, 409, 413, 422, 429),
+            )
+        except MaintError as exc:
+            retryable = exc.status is None or exc.status in cli._RETRY_STATUSES
+            if not retryable or attempt >= len(delays):
+                raise
+            next_delay = delays[attempt]
+            why = (f"POST /audit/backlog/triage answered {exc.status}" if exc.status is not None
+                   else (_clean_error(str(exc)) or "POST /audit/backlog/triage unreachable"))
+            print(f"ai-wiki: {why}; retrying in {next_delay}s", file=sys.stderr)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     """Send the pending triage verdicts, at most 10 a request. The writer refuses a request
     whole; a review it names (not_due, self_review, evidence, secret_detected…) is dropped with
@@ -1182,17 +1246,22 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
 
     state = _load(state_dir, bundle)
     record = _triage(state)
-    results, dropped, code, refusal = [], [], OK, None
+    results, dropped, code, refusal, transient_error = [], [], OK, None, None
     pending = dict(record["pending"])
     while pending:
         batch = dict(list(pending.items())[:triage.MAX_REVIEWS])
         try:
-            status, answer = maint._call("POST", "/audit/backlog/triage", bundle=state["bundle"], run=state["run"],
-                                         body={"reviews": [{"item": item, **review} for item, review in batch.items()]},
-                                         ok=(200, 400, 409, 413, 422, 429))
+            status, answer = _post_triage_batch(
+                state["bundle"], state["run"],
+                {"reviews": [{"item": item, **review} for item, review in batch.items()]},
+            )
         except MaintError as exc:
             # Unreachable or 5xx: a later submit resends the same reviews and gets their receipts.
-            code, refusal = (TRANSIENT, None) if exc.status is None or exc.status >= 500 else (exc.code, exc)
+            if exc.status is None or exc.status >= 500:
+                code, refusal = TRANSIENT, None
+                transient_error = _clean_error(str(exc)) or "POST /audit/backlog/triage received no final answer"
+            else:
+                code, refusal = exc.code, exc
             break
         if status == 200:
             results += [{key: row.get(key) for key in ("id", "item", "verdict", "status", "missed")}
@@ -1225,7 +1294,14 @@ def triage_submit(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     _save(state_dir, state)  # what landed before a refusal stays recorded
     if refusal is not None:
         raise refusal
-    return code, {"reviews": results, "dropped": dropped, "pending": len(pending)}
+    payload: dict = {"reviews": results, "dropped": dropped, "pending": len(pending)}
+    if code == TRANSIENT:
+        payload.update(
+            transient_error=transient_error or "POST /audit/backlog/triage received no final answer",
+            retryable=True,
+            next=f"ai-wiki -b {state['bundle']} review triage submit --json",
+        )
+    return code, payload
 
 
 def _check_end_guard(state: dict, record: dict, run: str) -> tuple[dict | None, bool, dict | None, bool]:
@@ -1476,8 +1552,16 @@ def add_parser(sub, common: dict) -> None:
     record.add_argument("path")
     record.add_argument("verdict", choices=VERDICTS)
     record.add_argument("--note", required=True, help="what you checked, for the receipt (never evidence)")
-    send = verb("submit", "send the recorded verdicts (exit 6 some dropped, 8 no final answer)",
-                "ai-wiki review submit", "ai-wiki review submit --dry-run --json")
+    send = verb(
+        "submit",
+        "send the recorded verdicts (exit 6 some dropped; exit 8 transient network/5xx after retries, "
+        "pending verdicts stay saved — safe to re-run, writer dedupes)",
+        "ai-wiki review submit", "ai-wiki review submit --dry-run --json",
+    )
+    send.description = (
+        "Send the recorded concept verdicts (exit 6: some dropped; exit 8: transient network/5xx after "
+        "CLI retries — pending verdicts stay saved and safe to re-run, as the writer dedupes)."
+    )
     send.add_argument("--dry-run", action="store_true", help="ask the writer's verdict; commit nothing")
     send.add_argument("--wait", type=cli._positive, default=600, help="seconds to follow a queued job (default: 600)")
     finish = verb("end", "release the lease and summarize the run (exit 2 refuses premature end)",
@@ -1510,8 +1594,16 @@ def add_parser(sub, common: dict) -> None:
     judged.add_argument("--note", required=True, help="why, for the receipt (never evidence)")
     judged.add_argument("--missed-file", type=Path,
                         help="missed: a JSON list of {claim, evidence: {file, lines: [first, last]}, target}")
-    triage_verb("submit", "send the recorded triage verdicts (exit 6 some dropped, 8 no final answer)",
-                "ai-wiki review triage submit --json")
+    triage_send = triage_verb(
+        "submit",
+        "send the recorded triage verdicts (exit 6 some dropped; exit 8 transient network/5xx after retries, "
+        "pending verdicts stay saved — safe to re-run, writer dedupes)",
+        "ai-wiki review triage submit --json",
+    )
+    triage_send.description = (
+        "Send the recorded triage verdicts (exit 6: some dropped; exit 8: transient network/5xx after "
+        "CLI retries — pending verdicts stay saved and safe to re-run, as the writer dedupes)."
+    )
 
 
 def command(a: argparse.Namespace, selected: str | None) -> int:
