@@ -49,7 +49,8 @@ import yaml
 from aiwiki.cli import main as cli
 from aiwiki.cli import maint
 from aiwiki.cli.maint import MaintError
-from aiwiki.runtime import changeset
+from aiwiki.runtime import changeset, secrets
+from aiwiki.runtime import failure as failure_runtime
 from aiwiki.runtime.changeset import VERDICTS
 
 OK, FAILED, USAGE, PREFLIGHT, DROPPED, TRANSIENT, EMPTY, BUDGET = 0, 1, 2, 4, 6, 8, 10, 11
@@ -972,7 +973,8 @@ def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: st
 
 
 def _clean_error(text: str, limit: int = 300) -> str:
-    return " ".join(text.split())[:limit]
+    redacted, _ = secrets.redact(text)
+    return " ".join(failure_runtime.redact(redacted).split())[:limit]
 
 
 def _submit_transient_error(status: int | None, answer: dict) -> str:
@@ -982,7 +984,10 @@ def _submit_transient_error(status: int | None, answer: dict) -> str:
         return _clean_error(error)
     failure = answer.get("failure")
     if isinstance(failure, dict):
-        parts = [str(failure[key]).strip() for key in ("class", "message") if failure.get(key)]
+        parts = list(dict.fromkeys(
+            val for key in ("class", "detail", "message")
+            if (val := str(failure.get(key) or "").strip())
+        ))
         if parts:
             prefix = f"POST /changesets answered {status}: " if status is not None else "POST /changesets failed: "
             return _clean_error(prefix + ": ".join(parts))

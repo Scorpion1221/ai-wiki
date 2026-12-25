@@ -446,18 +446,27 @@ def test_triage_submit_live_gate_dedupes_when_response_lost_after_commit(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "ws_return,expected_substr",
+    "ws_return,expected_substrings",
     [
-        ((None, {"error": "network: ConnectionResetError"}), "network: ConnectionResetError"),
-        ((None, {"detail": "<html>\n502 Bad Gateway\n</html>"}), "502 Bad Gateway"),
-        ((None, {"detail": ""}), "no final answer"),
-        ((None, {"id": "job99", "status": "queued"}), "job99"),
-        ((500, {"id": "job500", "status": "failed", "failure": {"class": "internal", "message": "disk full"}}), "500"),
-        ((503, {"detail": "writer busy"}), "503"),
+        ((None, {"error": "network: ConnectionResetError"}), ("network: ConnectionResetError",)),
+        ((None, {"detail": "<html>\n502 Bad Gateway\n</html>"}), ("502 Bad Gateway",)),
+        ((None, {"detail": ""}), ("no final answer",)),
+        ((None, {"id": "job99", "status": "queued"}), ("job99", "queued")),
+        (
+            (500, {"id": "job500", "status": "failed",
+                   "failure": {"class": "internal", "retryable": True, "retry_after_s": 300,
+                               "stage": "git", "detail": "disk full"}}),
+            ("500", "internal", "disk full"),
+        ),
+        (
+            (500, {"id": "job500b", "status": "failed", "failure": {"class": "   ", "detail": "  "}}),
+            ("500", "no final answer"),
+        ),
+        ((503, {"detail": "writer busy"}), ("503", "writer busy")),
     ],
 )
 def test_review_submit_exit_8_includes_actionable_hint(
-    tmp_path: Path, monkeypatch, capsys, ws_return, expected_substr: str
+    tmp_path: Path, monkeypatch, capsys, ws_return, expected_substrings: tuple[str, ...]
 ) -> None:
     state_dir, paths = _setup_concept_state(tmp_path, count=3)
     monkeypatch.setattr(workspace, "submit", lambda *a, **kw: ws_return)
@@ -468,7 +477,10 @@ def test_review_submit_exit_8_includes_actionable_hint(
     assert payload["reviews"] == [] and payload["dropped"] == [] and payload["pending"] == 3
     assert payload["retryable"] is True
     assert payload["next"] == "ai-wiki -b kb-a review submit --json"
-    assert expected_substr in payload["transient_error"] and "\n" not in payload["transient_error"]
+    assert "\n" not in payload["transient_error"]
+    for substr in expected_substrings:
+        assert substr in payload["transient_error"], payload["transient_error"]
+    assert not payload["transient_error"].endswith(":")
     assert list(review_cli._load(state_dir, "kb-a")["pending"]) == paths
 
     # TOON mode also renders hint fields
@@ -545,6 +557,124 @@ def test_review_submit_partial_batch_persists_before_exit_8_and_ok_has_no_hint(
     code2, payload2, _ = wiki_json(capsys, "-b", "kb-a", "review", "submit", "--state-dir", state_dir)
     assert code2 == 0 and payload2["pending"] == 0 and [r["path"] for r in payload2["reviews"]] == paths[5:]
     assert "transient_error" not in payload2 and "retryable" not in payload2 and "next" not in payload2
+
+
+def test_transient_error_and_retry_stderr_redact_secrets_and_url_credentials(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    secret_tok = "aiw_a_0123456789abcdefghij1234"
+    bearer_val = "secret-bearer-xyz987654"
+    proxy_secret = "proxyuser:s3cr3tp4ss99@"
+
+    # 1. triage_submit redacts both stderr retry notice and stdout transient_error
+    st_triage, _ = _setup_triage_state(tmp_path / "triage", count=2)
+    monkeypatch.setattr(review_cli.time, "sleep", lambda _s: None)
+
+    def leak_err(*a, **kw):
+        raise maint.MaintError(
+            f"POST /audit/backlog/triage: unreachable via https://{proxy_secret}proxy.example:8080 "
+            f"Authorization: Bearer {bearer_val} token={secret_tok}",
+            maint.FAILED,
+        )
+
+    monkeypatch.setattr(maint, "_call", leak_err)
+    code_t, payload_t, err_t = wiki_json(capsys, "-b", "kb-a", "review", "triage", "submit", "--state-dir", st_triage)
+    assert code_t == 8
+    for text in (payload_t["transient_error"], err_t):
+        assert secret_tok not in text and bearer_val not in text and "s3cr3tp4ss99" not in text
+        assert "<redacted" in text
+
+    # 2. submit redacts secrets in both answer["error"] and answer["detail"]
+    st_sub, _ = _setup_concept_state(tmp_path / "concept", count=2)
+    for ws_ret in (
+        (None, {"error": f"network: https://{proxy_secret}proxy.example Authorization: Bearer {bearer_val}"}),
+        (502, {"detail": f"echoed {secret_tok} and Bearer {bearer_val}"}),
+    ):
+        monkeypatch.setattr(workspace, "submit", lambda *a, _ret=ws_ret, **kw: _ret)
+        code_s, payload_s, _ = wiki_json(capsys, "-b", "kb-a", "review", "submit", "--state-dir", st_sub)
+        assert code_s == 8
+        te = payload_s["transient_error"]
+        assert secret_tok not in te and bearer_val not in te and "s3cr3tp4ss99" not in te
+        assert "<redacted" in te
+
+
+def test_triage_submit_dropped_then_transient_exits_8_with_both_persisted(tmp_path: Path, monkeypatch, capsys) -> None:
+    state_dir, items = _setup_triage_state(tmp_path, count=12)
+    monkeypatch.setattr(review_cli.time, "sleep", lambda _s: None)
+
+    def drop_in_batch1_then_502(method, route, **kwargs):
+        batch_ids = [r["item"] for r in kwargs["body"]["reviews"]]
+        if items[0] in batch_ids:
+            return 409, {"errors": [{"item": items[0], "code": "not_due", "message": "already judged"}]}
+        if len(batch_ids) == 10:
+            return 200, {"reviews": [_receipt_for(iid) for iid in batch_ids]}
+        raise maint.MaintError("POST /audit/backlog/triage answered 502: closed", maint.FAILED, status=502)
+
+    monkeypatch.setattr(maint, "_call", drop_in_batch1_then_502)
+    code, payload, _ = wiki_json(capsys, "-b", "kb-a", "review", "triage", "submit", "--state-dir", state_dir)
+    assert code == 8
+    assert payload["dropped"] == [{"item": items[0], "code": "not_due"}]
+    assert len(payload["reviews"]) == 10 and payload["pending"] == 1
+    assert payload["retryable"] is True and "502" in payload["transient_error"]
+    assert payload["next"] == "ai-wiki -b kb-a review triage submit --json"
+    saved = review_cli._load(state_dir, "kb-a")["triage"]
+    assert saved["dropped"] == [{"item": items[0], "code": "not_due"}]
+    assert list(saved["pending"]) == [items[-1]]
+
+
+def test_review_submit_exit_6_omits_transient_hints_and_dropped_then_transient_exits_8(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # 1. Pure exit 6 (dropped) must not include transient_error, retryable, or next
+    st6, paths6 = _setup_concept_state(tmp_path / "exit6", count=2)
+    monkeypatch.setattr(workspace, "pull", lambda *a, **kw: None)
+
+    def drop_first_then_ok(bundle, data, **kw):
+        revs = json.loads(data)["reviews"]
+        if any(r["path"] == paths6[0] for r in revs):
+            return 409, {"errors": [{"path": paths6[0], "code": "conflict", "message": "changed"}]}
+        return 201, {
+            "id": "job-ok",
+            "reviews": [
+                {
+                    "path": r["path"], "base": r["base"], "verdict": r["verdict"],
+                    "outcome": "verified", "downgrade": None,
+                }
+                for r in revs
+            ],
+        }
+
+    monkeypatch.setattr(workspace, "submit", drop_first_then_ok)
+    code6, payload6, _ = wiki_json(capsys, "-b", "kb-a", "review", "submit", "--state-dir", st6)
+    assert code6 == 6 and payload6["dropped"] == [{"path": paths6[0], "code": "conflict"}] and payload6["pending"] == 0
+    assert "transient_error" not in payload6 and "retryable" not in payload6 and "next" not in payload6
+
+    # 2. DROPPED -> TRANSIENT transition (batch 1 drops 1, lands 5, batch 2 fails transiently -> exit 8)
+    st8, paths8 = _setup_concept_state(tmp_path / "drop_then_8", count=7)
+
+    def drop_then_502(bundle, data, **kw):
+        revs = json.loads(data)["reviews"]
+        if any(r["path"] == paths8[0] for r in revs):
+            return 409, {"errors": [{"path": paths8[0], "code": "conflict", "message": "changed"}]}
+        if len(revs) == 5:
+            return 201, {
+                "id": "job-b1",
+                "reviews": [
+                    {
+                        "path": r["path"], "base": r["base"], "verdict": r["verdict"],
+                        "outcome": "verified", "downgrade": None,
+                    }
+                    for r in revs
+                ],
+            }
+        return None, {"detail": "502 Bad Gateway"}
+
+    monkeypatch.setattr(workspace, "submit", drop_then_502)
+    code8, payload8, _ = wiki_json(capsys, "-b", "kb-a", "review", "submit", "--state-dir", st8)
+    assert code8 == 8 and payload8["dropped"] == [{"path": paths8[0], "code": "conflict"}]
+    assert len(payload8["reviews"]) == 5 and payload8["pending"] == 1
+    assert payload8["retryable"] is True and "502" in payload8["transient_error"]
+    assert payload8["next"] == "ai-wiki -b kb-a review submit --json"
 
 
 def test_submit_help_descriptions_document_exit_8_retry(capsys) -> None:
