@@ -1,7 +1,7 @@
 {
   "schema": "ai-wiki.golden-retrieval/v1",
   "bundle": "solvely-wiki",
-  "updated_at": "2026-12-06",
+  "updated_at": "2026-12-20",
   "cases": [
     {
       "domain": "monetization",
@@ -65,7 +65,6 @@
       "query": "Detector 交叉检测 Cross_T 显示规则",
       "expect_any": [
         "decisions/detector-crosscheck-cross-t-display-owner-decisions-2026-11-20.md",
-        "metrics/detector-crosscheck-unlock-first-pay-share-2026-11-06-to-12.md",
         "hubs/ai-writing-models-hub.md"
       ]
     },
@@ -107,7 +106,6 @@
       "domain": "payments",
       "query": "Klarna 结账",
       "expect_any": [
-        "experiments/eu-klarna-custom-checkout-ab-2026-11.md",
         "experiments/eu-klarna-mobile-card-default-follow-up-2026-11-29.md",
         "hubs/eu-payments-checkout-hub.md"
       ]
@@ -149,7 +147,10 @@
     {
       "domain": "tutor",
       "query": "PDF 拆题 超时",
-      "expect_any": ["risks/pdf-split-question-boundary-upstream-timeout-2026-11-19.md"]
+      "expect_any": [
+        "risks/pdf-solve-aborted-rollout-and-timeout-waio-6725.md",
+        "risks/cph-pdf-crop-oom-gcs-streaming-upload-waio-7339-2026-12-10.md"
+      ]
     },
     {
       "domain": "data_contracts",

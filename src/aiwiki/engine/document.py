@@ -3,7 +3,7 @@
 This module is deliberately small: it parses one concept and derives the two
 read-side signals defined by OKF v0.2.  Freshness is derived, never written: a concept
 without a valid ``stale_after`` goes stale ``default_stale_days(frontmatter)`` after its
-generation (``DEFAULT_EVERGREEN_STALE_DAYS`` for ``Decision``/``Contract``,
+generation (``DEFAULT_EVERGREEN_STALE_DAYS`` for ``Decision``/``Contract``/``Data Source``/``Hub``,
 ``DEFAULT_STALE_DAYS`` otherwise), so the default churns neither Git nor the audit backlog.
 The default is a negative signal only: before it, such a concept reads ``unspecified``, never
 ``fresh``.  Validation policy lives in ``aiwiki.engine.validate`` so consumers can remain
@@ -11,6 +11,7 @@ available even when a bundle contains an invalid document.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pickle
 import threading
@@ -38,12 +39,13 @@ FRESHNESS_FRESH = "fresh"
 FRESHNESS_STALE = "stale"
 FRESHNESS_UNSPECIFIED = "unspecified"
 
-# Tiered default TTL when a concept declares no valid ``stale_after``: architectural decisions
-# and contracts default to 180 days from ``generated.at``; every other type defaults to 90 days.
-# Only a declared date makes a concept read ``fresh``.
+# Tiered default TTL when a concept declares no valid ``stale_after``: evergreen architectural
+# decisions, contracts, data-source contracts, and cross-directory hubs default to 180 days from
+# ``generated.at``; every other type defaults to 90 days. Only a declared date makes a concept
+# read ``fresh``.
 DEFAULT_STALE_DAYS = 90
 DEFAULT_EVERGREEN_STALE_DAYS = 180
-EVERGREEN_STALE_TYPES: frozenset[str] = frozenset({"Decision", "Contract"})
+EVERGREEN_STALE_TYPES: frozenset[str] = frozenset({"Decision", "Contract", "Data Source", "Hub"})
 BASIS_DECLARED, BASIS_DEFAULT, BASIS_NONE = "declared", "default", "none"
 
 
@@ -99,19 +101,24 @@ def _load_yaml_uncached(text: str) -> object:
         return yaml.safe_load(text)
 
 
-# Parsed frontmatter by its exact text (2026-11-06). One changeset reads every concept's
-# frontmatter about 22 times (the gate's validate, snapshots and policy on the workspace copy, then
-# the writer's on the live tree, then indexes, source hashes, lint and the viz): ~16,000 parses,
-# 20 s of a ~49 s transaction on the writer host, for ~700 texts that are almost all unchanged.
-# The cache is keyed by the text itself, so an edited file always parses afresh and an error is
-# never cached (it raises again, with the same message). Callers get their own copy each time,
-# unpickled (twice as fast as copy.deepcopy, and like it keeps an alias's shared object shared):
-# several of them edit the mapping they are handed (bookkeeping, normalisation).
-_YAML_CACHE: OrderedDict[str, bytes] = OrderedDict()
+# Parsed frontmatter by its sha256 digest (2026-11-06; digest-keyed 2026-12-15). One changeset
+# reads every concept's frontmatter about 22 times (the gate's validate, snapshots and policy on
+# the workspace copy, then the writer's on the live tree, then indexes, source hashes, lint and
+# the viz): ~16,000 parses, 20 s of a ~49 s transaction on the writer host, for texts that are
+# almost all unchanged. Keyed by sha256(utf-8), an edited file always parses afresh without
+# retaining the raw YAML text in RAM, and an error is never cached (it raises again, with the same
+# message). Callers get their own copy each time, unpickled (twice as fast as copy.deepcopy, and
+# like it keeps an alias's shared object shared): several of them edit the mapping they are handed
+# (bookkeeping, normalisation).
+_YAML_CACHE: OrderedDict[bytes, bytes] = OrderedDict()  # sha256(utf-8) -> pickled value
 _YAML_CACHE_LOCK = threading.Lock()
-_YAML_CACHE_BUDGET = 16 << 20  # bytes of keys and pickles held, least recently used dropped first
+_YAML_CACHE_BUDGET = 48 << 20  # bytes of digest keys and pickles held, least recently used dropped first
 _YAML_CACHE_TEXT_MAX = 32 << 10  # larger texts (the source-hash ledger, which every commit changes) parse uncached
 _yaml_cache_bytes = 0
+
+
+def _yaml_cache_key(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
 
 
 def load_yaml(text: str) -> object:
@@ -122,10 +129,11 @@ def load_yaml(text: str) -> object:
     global _yaml_cache_bytes
     if len(text) > _YAML_CACHE_TEXT_MAX:
         return _load_yaml_uncached(text)
+    key = _yaml_cache_key(text)
     with _YAML_CACHE_LOCK:
-        cached = _YAML_CACHE.get(text)
+        cached = _YAML_CACHE.get(key)
         if cached is not None:
-            _YAML_CACHE.move_to_end(text)
+            _YAML_CACHE.move_to_end(key)
     if cached is not None:
         return pickle.loads(cached)  # noqa: S301 - bytes this module pickled from safe_load output
     value = _load_yaml_uncached(text)
@@ -133,13 +141,15 @@ def load_yaml(text: str) -> object:
         blob = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
     except (RecursionError, pickle.PicklingError):
         return value  # nesting too deep to copy this way: answered, never cached
+    entry_bytes = len(key) + len(blob)
     with _YAML_CACHE_LOCK:
-        if text not in _YAML_CACHE:
-            _YAML_CACHE[text] = blob
-            _yaml_cache_bytes += len(text) + len(blob)
-            while _yaml_cache_bytes > _YAML_CACHE_BUDGET and _YAML_CACHE:
-                old_text, old_blob = _YAML_CACHE.popitem(last=False)
-                _yaml_cache_bytes -= len(old_text) + len(old_blob)
+        budget = _YAML_CACHE_BUDGET
+        if key not in _YAML_CACHE and entry_bytes <= budget:
+            _YAML_CACHE[key] = blob
+            _yaml_cache_bytes += entry_bytes
+            while _yaml_cache_bytes > budget and _YAML_CACHE:
+                old_key, old_blob = _YAML_CACHE.popitem(last=False)
+                _yaml_cache_bytes -= len(old_key) + len(old_blob)
     return value
 
 
@@ -289,8 +299,8 @@ def declared_stale_date(frontmatter: dict[str, Any]) -> date | None:
 def default_stale_days(frontmatter: dict[str, Any]) -> int:
     """Default stale TTL in days when ``stale_after`` is absent or invalid.
 
-    ``Decision`` and ``Contract`` concepts default to ``DEFAULT_EVERGREEN_STALE_DAYS`` (180);
-    all other types default to ``DEFAULT_STALE_DAYS`` (90).
+    ``Decision``, ``Contract``, ``Data Source``, and ``Hub`` concepts default to
+    ``DEFAULT_EVERGREEN_STALE_DAYS`` (180); all other types default to ``DEFAULT_STALE_DAYS`` (90).
     """
     raw = frontmatter.get("type")
     if isinstance(raw, str) and raw.strip() in EVERGREEN_STALE_TYPES:

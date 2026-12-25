@@ -1079,6 +1079,7 @@ def test_review_triage_faults_record_recover_and_gate_early_reason(
     (tools / "uv").chmod(0o755)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setattr(workspace, "RETRY_DELAYS_S", (0, 0, 0))
+    monkeypatch.setattr(review_cli, "TRIAGE_RETRY_DELAYS_S", (0, 0))
     gate.app(AIWIKI_TRIAGE_EPOCH=EPOCH, AIWIKI_AUDIT="external", AIWIKI_BACKLOG_EPOCH="2026-09-20T00:00:00Z")
     first = skipped(gate)
     second = skipped(gate, "repo:x#second", {"S1.md": b"second\n"}, run="WAIO-2")

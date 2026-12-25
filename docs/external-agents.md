@@ -179,7 +179,8 @@ the Multica registry).
 3. Schedule the prompt: the role's `*-autopilot-prompt.md`, with its placeholders filled in,
    as a `create_issue` autopilot (Multica) or the task text of any scheduler. The prompt
    supplies only workspace parameters; the skill carries the procedure.
-4. Outside Multica, the prompt's `$MULTICA_ISSUE_ID` is simply the run id: any unique,
+4. Outside Multica, the prompt's `<issue-uuid>` (never assume `$MULTICA_ISSUE_ID` is exported in
+   the shell) is simply the run id: any unique,
    stable string per run (1 to 128 of `A-Z a-z 0-9 _ . : @ / -`). The scheduled maintainer
    still needs a logged-in `multica` CLI on its host, whatever runs it: the issues collector
    reads the conversations through it, `doctor --role curator` checks for it, and a run whose

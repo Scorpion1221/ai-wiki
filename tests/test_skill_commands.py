@@ -175,7 +175,13 @@ def test_the_production_prompt_keeps_the_legacy_parameters_and_leaves_audits_to_
     assert {"1dcccd34-e9e4-48c7-a0a3-32c061d4c284", "8e0c0dce-e7e7-4ac0-a0fc-2461bc7aa9e3",
             "c10a1e06-8255-42ce-9b52-266aef42f2a6"} == set(config["issues"]["exclude_agents"])
     assert config["issues"]["exclude_parent_issues"] == ["01a236ea-3606-72b7-a33e-8a8d529ff57c"]
-    assert re.search(r"^bundle=solvely-wiki\b", production, re.M) and re.search(r"^max_items=200\b", production, re.M)
+    assert (
+        re.search(r"^bundle=solvely-wiki\b", production, re.M)
+        and re.search(r"^max_items=150\b", production, re.M)
+        and re.search(r"^deadline=150m\b", production, re.M)
+        and "最长约 2.5 小时" in production
+        and "最长约 4 小时" not in production
+    )
     assert "共 6 轮" in production and "04:00" in production and "22:00" in production
     assert "--format md" in SKILL.read_text(encoding="utf-8")  # the verbatim report opens the comment
 
@@ -341,7 +347,8 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert "Gemini's `run_command`" in capped and "drops the middle" in capped
     # Scoped to those runtimes: an unconditional rule would also bind runtimes that keep the whole output.
     assert "There, run each `ai-wiki` command alone in its own tool call" in capped
-    assert "one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains" in capped
+    assert "one page per `cat` (including `--save`), no `&&`, `;`, `||`, newline, loop or `echo` chains" in capped
+    assert "separate parallel tool calls" in capped
     # How to read the saved file: printed through the same shell tool it is cut again (9 of 33 such opens).
     assert "read that file with your file-read tool in line ranges" in capped
     assert "printing it through the same shell tool cuts it again" in capped
@@ -351,7 +358,8 @@ def test_installed_reader_skill_reads_one_page_per_call_on_capped_runtimes(tmp_p
     assert capped == (  # _section drops its heading ("Some runtimes keep only part of a long command output")
         "(Gemini's `run_command` keeps about 10 KB, its start "
         "and end, and drops the middle; one page often exceeds it). There, run each `ai-wiki` command alone in its "
-        "own tool call: one page per `cat`, no `&&`, `;`, newline, loop or `echo` chains. When the tool says the "
+        "own tool call: one page per `cat` (including `--save`), no `&&`, `;`, `||`, newline, loop or `echo` chains "
+        "(use separate parallel tool calls for multiple pages). When the tool says the "
         "output was truncated and saved to a file, read that file with your file-read tool in line ranges (printing "
         "it through the same shell tool cuts it again) before you use or cite the page; the runtime's preview alone "
         "is not the page.")
@@ -444,39 +452,36 @@ def test_installed_reader_skill_documents_toc_index_and_shell_safe_section_quoti
 
 
 def test_installed_skills_document_tiered_default_stale_ttl(tmp_path: Path) -> None:
-    """2026-12-09 (0.3.59): Decision and Contract default to 180 days when stale_after is absent,
-    while all other types stay on 90 days; default TTL remains a negative-only signal (never fresh)."""
+    """2026-12-09 (0.3.59) & 2026-12-17 (0.3.73): Decision, Contract, Data Source, and Hub default
+    to 180 days when stale_after is absent, while all other types stay on 90 days; default TTL
+    remains a negative-only signal (never fresh)."""
     rows = skills.install(tmp_path)
     assert {row["status"] for row in rows} == {"installed"}
 
+    evergreen = ("Decision", "Contract", "Data Source", "Hub")
+
     reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
     evidence_gate = _section(reader, "## Evidence gate: status + trust + freshness", "\nUse this order")
-    assert "180 days" in evidence_gate and "Decision" in evidence_gate and "Contract" in evidence_gate
+    assert "180 days" in evidence_gate and all(t in evidence_gate for t in evergreen)
     assert "90 days" in evidence_gate and "never makes a concept fresh" in evidence_gate
 
     maint = " ".join((tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8").split())
-    assert "180 days" in maint and "Decision" in maint and "Contract" in maint and "90 days" in maint
+    assert "180 days" in maint and all(t in maint for t in evergreen) and "90 days" in maint
 
     curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
     fm_section = _section(curator, "## Lifecycle and freshness", "\nStaleness is not a status")
-    assert "180 days" in fm_section and "Decision" in fm_section and "Contract" in fm_section
+    assert "180 days" in fm_section and all(t in fm_section for t in evergreen)
     assert "90 days" in fm_section and "never fresh by default" in fm_section
 
     schema_tpl = " ".join(
         (tmp_path / "okf-knowledge-curator" / "assets" / "templates" / "SCHEMA.md").read_text(encoding="utf-8").split()
     )
-    assert (
-        "180 days" in schema_tpl and "Decision" in schema_tpl and "Contract" in schema_tpl
-        and "90 days" in schema_tpl
-    )
+    assert "180 days" in schema_tpl and all(t in schema_tpl for t in evergreen) and "90 days" in schema_tpl
 
     okf_profile = " ".join(
         (tmp_path / "okf-knowledge-curator" / "references" / "okf-profile.md").read_text(encoding="utf-8").split()
     )
-    assert (
-        "180 days" in okf_profile and "Decision" in okf_profile and "Contract" in okf_profile
-        and "90 days" in okf_profile
-    )
+    assert "180 days" in okf_profile and all(t in okf_profile for t in evergreen) and "90 days" in okf_profile
 
 
 def test_installed_p4_triage_skills_and_prompts_align_multifile_repo_cap_and_stage0_r2(tmp_path: Path) -> None:
@@ -529,7 +534,7 @@ def test_installed_maintainer_skill_covers_deprecation_429_batching_and_incremen
 
 
 def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason(tmp_path: Path) -> None:
-    """2026-12-13/14 (0.3.65 + 0.3.69): forbid voluntary early exit, hide --early-reason from §4 normal end,
+    """2026-12-13/25 (0.3.65 + 0.3.90): forbid voluntary early exit, hide --early-reason from §4 normal end,
     and place --early-reason strictly in §5 troubleshooting with explicit prohibition against session/context/
     execution budget excuses."""
     rows = skills.install(tmp_path)
@@ -553,3 +558,319 @@ def test_installed_auditor_skill_prohibits_premature_end_and_bounds_early_reason
     assert "context" in blocked_section.lower()
     assert "session" in blocked_section.lower()
     assert "never" in blocked_section.lower()
+
+
+def test_installed_curator_and_maintainer_skills_sync_180d_decision_ttl_and_stale_attention(tmp_path: Path) -> None:
+    """2026-12-15 (0.3.70) & 2026-12-17 (0.3.73): Curator Signals table must cover Decision,
+    Contract, Data Source, and Hub in Row 1 with unambiguous top-to-bottom first-match precedence,
+    forbid habitual 30/90-day stale_after on those evergreen types, and reinforce the rule directly
+    in Maintainer §3.2/§3.3."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    curator = (tmp_path / "okf-knowledge-curator" / "SKILL.md").read_text(encoding="utf-8")
+    signals = _section(curator, "- **`stale_after`.**", "\n- **Supersession.**")
+    for token in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"):
+        assert token in signals
+    assert "Take the earliest row" not in signals
+    assert "first row that applies" in signals
+    assert (
+        "evidence date + 180 days when it carries a commercial, experiment-winner or release/rollout claim"
+        in signals
+    )
+    assert "freshness: fresh" in signals
+    assert "omit `stale_after`" in signals
+    assert "30-day or 90-day" in signals
+    assert "unless its main claim is itself a dated reading/snapshot" in signals
+    # Evergreen row must precede the 30-day reading row under top-to-bottom first-match precedence.
+    for token in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"):
+        assert signals.index(token) < signals.index("a dated reading or snapshot")
+    assert "plan" in signals and "90 days" in signals
+    assert "expired `stale_after`" in signals
+    assert "stale_after_needs_new_evidence" in signals
+
+    auditor = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    auditor_signals = _section(auditor, "- okf-knowledge-curator's Signals", "\n- **`type: Hub`")
+    assert "+180d" in auditor_signals and "+30d" in auditor_signals and "+90d" in auditor_signals
+    assert all(t in auditor_signals for t in ("`Decision`", "`Contract`", "`Data Source`", "`Hub`"))
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
+    assert all(t in stale_bullet for t in ("Decision", "Contract", "Data Source", "Hub"))
+    assert "cited frozen sources" in stale_bullet
+    assert "keeping `stale_after` as it was" in stale_bullet
+    assert "insufficient_evidence" in stale_bullet
+
+    evidence = _section(maint, "**Evidence boundary.**", "\n### 3.3 Curate")
+    assert all(t in evidence for t in ("Decision", "Contract", "Data Source", "Hub"))
+    assert "180 days" in evidence and "30/90-day" in evidence
+    assert "recompute an expired `stale_after`" in evidence
+    assert "stale_after_needs_new_evidence" in evidence
+
+    curate = _section(maint, "### 3.3 Curate", "\n### 3.4 Validate")
+    assert all(t in curate for t in ("Decision", "Contract", "Data Source", "Hub"))
+    assert "+180d" in curate and "omitted" in curate
+
+
+def test_installed_maintainer_skill_forbids_stale_skip_loops_and_aligns_batch_source_id(tmp_path: Path) -> None:
+    """2026-12-16 (0.3.72): run 01a27b4a blind-skipped 20 stale items in a shell loop; batching collapsed
+    to 1.00-1.28 across 11 runs after context compaction and §3.3 contradicted §3.1 on batch evidence ids."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    batch_section = _section(maint, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch_hint" in batch_section
+    assert "shell" in batch_section.lower() and ("for" in batch_section.lower() or "loop" in batch_section.lower())
+
+    stale_bullet = _section(maint, "- `stale` (basis `declared`", "\n  - `oversized`")
+    assert "40" in stale_bullet and "--note" in stale_bullet
+    assert "loop" in stale_bullet.lower() or "template" in stale_bullet.lower()
+
+    curate_section = _section(maint, "### 3.3 Curate in the workspace", "\n### 3.4 Validate")
+    assert "One item, one evidence id" not in curate_section
+    assert "One changeset" in curate_section and "evidence id" in curate_section.lower()
+
+    hard_prohibitions = maint.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint next" in hard_prohibitions and "maint skip" in hard_prohibitions
+    assert "loop" in hard_prohibitions.lower()
+
+
+def test_installed_maintainer_skill_guards_premature_end_and_plain_text_exits(tmp_path: Path) -> None:
+    """2026-12-17 (0.3.74): 20/27 scheduled 150m maintainer runs ended voluntarily with +10.6..51.6m
+    remaining (several confusing the 45m idle lease TTL with the run deadline) and 2/27 terminated via
+    plain-text progress updates without calling `maint end`."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "remaining_min" in loop_section
+    assert "idle" in loop_section.lower() and "lease" in loop_section.lower()
+
+    end_section = _section(maint_md, "## 5. End and report", "\n## 6. Hard prohibitions")
+    assert "exit `2`" in end_section.lower()
+    assert "premature_end" in end_section or "lease" in end_section
+    assert "next" in end_section.lower()
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "plain-text" in hard_prohibitions.lower()
+    assert "maint end" in hard_prohibitions
+
+
+def test_installed_maintainer_skill_documents_loop_hint_and_forbids_stderr_discard(tmp_path: Path) -> None:
+    """2026-12-18 (0.3.75): 5/38 (3/4 post-0.3.74) scheduled Maintainer runs dropped on plain-text
+    progress updates 0.8-11.1m after context compaction; 54 `maint next` calls discarded stderr via
+    `2>/dev/null`. The installed skill must point to `[KEEP LOOPING]` / `loop_hint` across loop verbs
+    and forbid silencing stderr with `2>/dev/null`."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "[KEEP LOOPING]" in loop_section and "loop_hint" in loop_section
+    assert "2>/dev/null" in loop_section and "compaction" in loop_section.lower()
+    assert "validate" in loop_section and "propose" in loop_section
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "compaction" in hard_prohibitions.lower() and "2>/dev/null" in hard_prohibitions
+
+
+def test_installed_maintainer_skill_documents_high_backlog_batch_guard(tmp_path: Path) -> None:
+    """2026-12-19 (0.3.77): soft batch_hint failed in 3/6 full 0.3.74/0.3.75 runs (0% batching) and
+    collapsed after compaction in 2 more. The installed skill must document the deterministic exit-2
+    `batch_required` guard on `propose` and reusing `batch.source_id` within the 310-line budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    batch_section = _section(maint_md, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch.source_id" in batch_section and "batch_required" in batch_section
+
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "propose exit `2`" in propose_section and "batch_required" in propose_section
+    assert "maint next --batch --json" in propose_section
+
+
+def test_installed_maintainer_skill_and_prompt_docs_document_tail_wrapup_and_forbid_park_loop(tmp_path: Path) -> None:
+    """2026-12-20 (0.3.80): 0.3.75's [KEEP LOOPING] omitted the <=10m exit path and returned None
+    in the tail window, causing 01a28cac to loop maint park --class timeout + maint next 68 times.
+    The installed skill and repo prompt docs must document [WRAP UP], <=10m direct maint end, and
+    forbid maint park+next burn loops within the 310-line skill budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    loop_section = _section(maint_md, "## 3. The serial loop", "\n### 3.2 Triage")
+    assert "[WRAP UP]" in loop_section and "maint end" in loop_section
+    assert "maint park" in loop_section or "park+next" in loop_section
+
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "<=10" in propose_section or "10 min" in propose_section
+
+    hard_prohibitions = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint park" in hard_prohibitions
+    assert "for`/`while" in hard_prohibitions or "loop" in hard_prohibitions.lower()
+
+    agent_doc = (ROOT / "docs" / "prompts" / "production-agent-instructions.md").read_text(encoding="utf-8")
+    assert "[WRAP UP]" in agent_doc and "<=10m" in agent_doc and "maint park" in agent_doc
+    assert "claude-opus-5-5-combos[1m]" in agent_doc
+    autopilot_doc = (ROOT / "docs" / "prompts" / "production-autopilot-prompt.md").read_text(encoding="utf-8")
+    assert "[WRAP UP]" in autopilot_doc and "<=10m" in autopilot_doc and "maint park" in autopilot_doc
+
+
+def test_installed_maintainer_skill_documents_evergreen_short_stale_after_warning(tmp_path: Path) -> None:
+    """2026-12-21 (0.3.81): 30/53 (56.6%) post-0.3.73 evergreen concepts still declared <=90d stale_after.
+    The installed maintainer skill must document acting on `evergreen_short_stale_after` warnings from
+    `validate` and not stripping `warnings`, within the 310-line budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    propose_section = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "evergreen_short_stale_after" in propose_section
+    assert "+180d" in propose_section and "warnings" in propose_section
+
+
+def test_installed_maintainer_skill_forbids_time_excuse_skip_and_documents_permanent_close(tmp_path: Path) -> None:
+    """2026-12-22 (0.3.85): WAIO-10040 hit premature_end and skipped 10 attention items with deadline
+    excuses believing 'They are back in the queue', permanently parking 6 pages. The installed skill
+    must explicitly state that maint skip permanently closes items / parks unverified pages, document
+    the CLI exit-2 `skip_time_excuse` guard, and direct to `maint park --class timeout` within <=310 lines."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+
+    triage = _section(maint_md, "### 3.2 Triage", "\n### 3.3 Curate in the workspace")
+    assert "permanently closes" in triage.lower()
+    assert "skip_time_excuse" in triage and "maint park" in triage and "--class timeout" in triage
+
+    end_section = _section(maint_md, "## 5. End and report", "\n## 6. Hard prohibitions")
+    assert "maint skip" in end_section and "premature_end" in end_section
+
+    hard = maint_md.split("## 6. Hard prohibitions", 1)[1]
+    assert "maint skip" in hard and "timeout" in hard and "deadline" in hard.lower()
+
+
+def test_installed_maintainer_skill_documents_title_description_selfchecks_and_batch_full(tmp_path: Path) -> None:
+    """2026-12-23 (0.3.86): writer-protected title assertions (47.3%) and unsynced descriptions (27.4%)
+    drove the first-audit pass drop while runaway batches exceeded BATCH_TARGET_MAX=6. The installed
+    skill must document `batch_full` (6 open items / 16 changed files), writer-protected `title` +
+    `--allow-retype` + `description` sync in §3.3, and `title_evidence_boundary` / `stale_description_check`
+    / `title_warning` in §3.4 within the 310-line skill budget."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+
+    claim = _section(maint_md, "### 3.1 Claim:", "\n### 3.2 Triage")
+    assert "batch_full" in claim and "6 open items" in claim and "16 changed files" in claim
+
+    curate = _section(maint_md, "### 3.3 Curate in the workspace", "\n### 3.4 Validate, propose, fix")
+    assert "writer-protected" in curate and "--allow-retype" in curate and "stale `description`" in curate
+
+    validate = _section(maint_md, "### 3.4 Validate, propose, fix", "\n## 4. Failures and resuming")
+    assert "title_evidence_boundary" in validate and "stale_description_check" in validate
+    assert "title_warning" in validate and "evergreen_short_stale_after" in validate
+
+
+def test_installed_reader_skill_forbids_chained_search_and_preflight_on_capped_runtimes(root, tmp_path: Path) -> None:
+    """2026-12-24 (0.3.87): 72h Gemini Multica backtest measured 127/891 truncated commands (14.3%):
+    standalone search had 0/118 cuts (max 4,401 B; 35 Golden queries 2,897-3,938 B), while 99.2%
+    (126/127) of cuts came from shell chains (chained_search_only 61, chained_cat_only 28,
+    search+cat 16, update/skill+read 9, ai-wiki+other shell 9). Even runs that read full SKILL.md
+    had 31 chained_search_only cuts because the 0.3.47 rule lived only under §3 cat."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    reader = (tmp_path / "ai-wiki" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(reader.splitlines()) <= 240
+
+    start = _section(reader, "## Start from live context", "\n## Lookup workflow")
+    assert "On runtimes that cap command output around ~10 KB" in start
+    capped_start = _section(start, "On runtimes that cap command output around ~10 KB", "The token comes from")
+    assert capped_start == (
+        "(such as Gemini's `run_command`), run `ai-wiki update --check` or `ai-wiki skill` in its own tool call "
+        "rather than chaining it with `search` or `cat` (`ai-wiki update && hash -r` is fine alone)."
+    )
+
+    retrieve = _section(reader, "### 2. Choose the cheapest retrieval primitive", "\n### 3. Read the concept")
+    assert "On runtimes that cap command output around ~10 KB" in retrieve
+    capped_s2 = retrieve.split("On runtimes that cap command output around ~10 KB", 1)[1].strip()
+    assert "Gemini's `run_command`" in capped_s2 and "drops the middle" in capped_s2
+    assert "~3–4 KB" in capped_s2
+    for verb in ("`search`", "`grep`", "`ls`", "`cat`", "`links`", "`update`", "`skill`"):
+        assert verb in capped_s2, f"§2 capped-runtime rule must name {verb}"
+    assert "combining `ai-wiki` with other shell commands" in capped_s2
+    for op in ("`;`", "`&&`", "`||`", "newlines", "loops", "`echo`"):
+        assert op in capped_s2, f"§2 capped-runtime rule must forbid {op}"
+    assert "There, run each `ai-wiki` command alone in its own tool call" in capped_s2
+    assert "separate parallel tool calls" in capped_s2
+    assert "`--top-k 5`" in capped_s2
+    # Pin exact §2 wording so weakening exceptions cannot slip in unnoticed.
+    assert capped_s2 == (
+        "(such as Gemini's `run_command`, which keeps the start and end and drops the middle), one default "
+        "`ai-wiki search` is ~3–4 KB (safe alone), so chaining 2+ `ai-wiki` commands (`search`, `grep`, `ls`, "
+        "`cat`, `links`, `update`, `skill`) or combining `ai-wiki` with other shell commands via `;`, `&&`, "
+        "`||`, newlines, loops or `echo` quickly exceeds ~10 KB and drops middle results. There, run each "
+        "`ai-wiki` command alone in its own tool call: issue separate parallel tool calls (or sequential "
+        "single-command calls) when you need multiple searches or reads, and pass `--top-k 5` when a shorter "
+        "search slice suffices."
+    )
+    # Every concrete ai-wiki command in the reader skill (excluding bare `ai-wiki` home & `<command>` meta-example)
+    # plus the referenced `--top-k 5` flag parses cleanly against the CLI parser.
+    for command in [*commands(reader), 'ai-wiki search "<q>" --top-k 5']:
+        if command.strip() == "ai-wiki" or "<command>" in command:
+            continue
+        verb, unknown = resolve(root, command)
+        assert not unknown, f"ai-wiki/SKILL.md: {command!r} passes {unknown} that ai-wiki {verb} does not take"
+
+
+def test_installed_maint_and_auditor_skills_and_prompts_forbid_multica_issue_id_env_var(
+    root, tmp_path: Path
+) -> None:
+    """2026-12-24 (0.3.88): `$MULTICA_ISSUE_ID` is not exported in Multica shell runtimes (6/6
+    probes empty; 10/12 Opus 5.6 Maintainer runs and 7/12 Dec 22-23 Auditor issues tripped on it).
+    Installed skills and production/auditor prompts must never prescribe `"$MULTICA_ISSUE_ID"` in
+    run/multica commands and must direct agents to pass the explicit issue UUID from task context."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    auditor_md = (tmp_path / "ai-wiki-auditor" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+    assert len(auditor_md.splitlines()) <= 265
+
+    for label, text in (("ai-wiki-curating-maintainer", maint_md), ("ai-wiki-auditor", auditor_md)):
+        preamble = " ".join(text.split("## 1.", 1)[0].split())
+        assert "$MULTICA_ISSUE_ID" in preamble and "never assume" in preamble.lower(), label
+        assert "issue UUID" in preamble, label
+        assert '"$MULTICA_ISSUE_ID"' not in text, f"{label} still passes \"$MULTICA_ISSUE_ID\" in a command"
+        assert "multica issue comment add <issue-uuid>" in text, label
+        assert "multica issue status <issue-uuid>" in text, label
+
+    prod_prompt = (PROMPT.parent / "production-autopilot-prompt.md").read_text(encoding="utf-8")
+    aud_prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    for label, text in (("production-autopilot-prompt", prod_prompt), ("auditor-autopilot-prompt", aud_prompt)):
+        assert 'run="$MULTICA_ISSUE_ID"' not in text, label
+        assert '"$MULTICA_ISSUE_ID"' not in text, label
+        assert "run=<issue-uuid>" in text, label
+        assert "$MULTICA_ISSUE_ID" in text and "UUID" in text, label
+        for command in commands(text):
+            verb, unknown = resolve(root, command)
+            assert not unknown, f"{label}: {command!r} passes {unknown} that ai-wiki {verb} does not take"
+
+    assert "multica issue comment list <issue-uuid>" in aud_prompt
+    assert "multica issue wakeup create <issue-uuid>" in aud_prompt
+    assert "multica issue status <issue-uuid> done --no-start" in aud_prompt
+
+    ext_doc = (ROOT / "docs" / "external-agents.md").read_text(encoding="utf-8")
+    assert "the prompt's `$MULTICA_ISSUE_ID`" not in ext_doc
+    assert "<issue-uuid>" in ext_doc and "$MULTICA_ISSUE_ID" in ext_doc

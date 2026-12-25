@@ -369,8 +369,8 @@ def test_a_missing_bundle_is_an_error_not_a_clean_day(tmp_path: Path) -> None:
 
 
 def test_a_run_that_spends_its_item_budget_stopped_on_purpose(bundle: Bundle, monkeypatch) -> None:
-    # Default --run-items matches the live 200-item budget: 100 items in a short span is still bad,
-    # while 200 items in a short span stopped by design on its budget.
+    # Default --run-items matches the live 150-item budget (5c80732b, 2026-12-12): 100 items in a short
+    # span (< 120m) is still bad, while 150 items in a short span stopped by design on its budget.
     monkeypatch.setitem(globals(), "NOW", datetime.now(UTC).replace(microsecond=0))
     for i in range(100):
         bundle.close("curated", 7.9 - i * 0.01)
@@ -378,12 +378,33 @@ def test_a_run_that_spends_its_item_budget_stopped_on_purpose(bundle: Bundle, mo
     for _i in range(20):
         bundle.item("ready", created=at(1))
     assert {row["check"]: row["grade"] for row in qc(bundle)[1]["rows"]}["运行时长"] == "bad"
-    for i in range(100, 200):
+    for i in range(100, 150):
         bundle.close("curated", 6.9 - (i - 100) * 0.01)
         bundle.changeset(f"c{i:011d}", 6.9 - (i - 100) * 0.01)
     by = {row["check"]: row for row in qc(bundle)[1]["rows"]}
     assert by["运行时长"]["grade"] == "ok" and "额度用完" in by["运行时长"]["value"], by["运行时长"]
-    assert {row["check"]: row["grade"] for row in qc(bundle, "--run-items", "250")[1]["rows"]}["运行时长"] == "bad"
+    assert by["运行时长"]["expect"] == "≥ 120 分钟，或队列已清空，或用完 150 条额度"
+    assert {row["check"]: row["grade"] for row in qc(bundle, "--run-items", "200")[1]["rows"]}["运行时长"] == "bad"
+
+
+def test_default_min_run_minutes_matches_150m_deadline(bundle: Bundle, monkeypatch) -> None:
+    """2026-12-15 (0.3.70): live maintainer autopilot 5c80732b runs deadline=150m / max_items=150;
+    a 125-minute busy span passes default --min-run-minutes (120) while 110 minutes fails."""
+    monkeypatch.setitem(globals(), "NOW", datetime.now(UTC).replace(microsecond=0))
+    # 70 items spanning 110 minutes (< 120m) with ready items left -> bad
+    for i in range(70):
+        hrs_ago = 6.0 - (i / 69) * (110 / 60)
+        bundle.close("curated", hrs_ago)
+        bundle.changeset(f"s{i:011d}", hrs_ago)
+    for _i in range(10):
+        bundle.item("ready", created=at(1))
+    assert {row["check"]: row["grade"] for row in qc(bundle)[1]["rows"]}["运行时长"] == "bad"
+    # Extend span to 125 minutes (>= 120m, < legacy 180m) -> ok under default 120m
+    bundle.close("curated", 6.0 - (125 / 60))
+    bundle.changeset("s00000000070", 6.0 - (125 / 60))
+    by = {row["check"]: row for row in qc(bundle)[1]["rows"]}
+    assert by["运行时长"]["grade"] == "ok", by["运行时长"]
+    assert "额度用完" not in by["运行时长"]["value"]
 
 
 def test_triage_review_splits_duplicate_and_skipped_and_uses_6x_schedule_copy(bundle: Bundle) -> None:

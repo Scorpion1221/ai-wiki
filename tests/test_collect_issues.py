@@ -128,7 +128,8 @@ def test_collect_excludes_maintenance_issues_and_agent_output(multica: Path, tmp
     assert {key: value for key, value in first["origin"].items() if key != "until"} == {
         "kind": "issue", "issue_id": "issue-610", "identifier": "WAIO-610", "status": "in_review",
         "after": CURSOR["updated_at"], "deferred": False}
-    assert first["signals"] == {"decision": True, "status_changes": 1, "settled": True}  # → done in window
+    assert first["signals"] == {"decision": True, "status_changes": 1, "settled": True,
+                                "comments": 2, "member_comments": 1, "edits": 0}  # → done in window
     assert first["brief"] == ("WAIO-610 [in_review] title 610; 2 comments (1 by members); "
                               "status in_review → done; decision")
     [file] = first["files"]
@@ -143,7 +144,8 @@ def test_collect_excludes_maintenance_issues_and_agent_output(multica: Path, tmp
     assert "reply to c-member" in text
     for dropped in ("before the cursor", "wiki updated", "usage limit"):
         assert dropped not in text
-    assert second["signals"] == {"decision": False, "status_changes": 0, "settled": False}
+    assert second["signals"] == {"decision": False, "status_changes": 0, "settled": False,
+                                 "comments": 0, "member_comments": 0, "edits": 0}
     assert [(item["topic_key"], item["priority"]) for item in planner.plan(result["candidates"])] == [
         ("issue:WAIO-610", 60), ("issue:WAIO-612", 40),
     ]
@@ -737,3 +739,195 @@ def test_collect_excludes_parent_issue_children_pre_fetch_and_cli_forwards_confi
     )
     assert cli_res["status"] == "ok"
     assert enqueued_topics == ["issue:WAIO-900", "issue:WAIO-902"]
+
+
+def test_collect_issues_emits_content_counts_and_demotes_status_only_settled_issues(
+    multica: Path, tmp_path: Path,
+) -> None:
+    """2026-12-19 (0.3.76): pure status-only settled issues (0 kept comments, 0 meaningful edits,
+    no decision) are still collected and queued (never dropped) at delta (40) instead of
+    issue_signal (60), while substantive settled issues stay 60 and same-topic ready merges
+    upgrade 40 -> 60 when comments or decisions arrive later."""
+    import base64
+
+    agent_edit = {**edit("2026-09-20T01:00:00Z", "description_updated"), "actor_type": "agent", "actor_id": ANALYST}
+    member_edit = {**edit("2026-09-20T01:00:00Z", "description_updated"), "actor_type": "member", "actor_id": MEMBER}
+    title_edit = {**edit("2026-09-20T01:00:00Z", "title_changed", **{"from": "old", "to": "new"}),
+                  "actor_type": "member", "actor_id": MEMBER}
+    close_done = status_change("2026-09-20T02:00:00Z", "in_review", "done")
+    close_cancelled = status_change("2026-09-20T02:01:00Z", "in_progress", "cancelled")
+
+    save(multica, {
+        "issues": [
+            # 1) Pure status-only close -> done (0 comments, 0 edits) -> demoted to 40
+            issue(951, "2026-09-10T00:00:00Z", "2026-09-20T02:00:00Z", status="done"),
+            # 2) Pure status-only close -> cancelled (0 comments, 0 edits) -> demoted to 40
+            issue(952, "2026-09-10T00:00:00Z", "2026-09-20T02:01:00Z", status="cancelled"),
+            # 3) Status-only close + ONLY system & excluded-agent comments -> still 0 kept -> demoted to 40
+            issue(953, "2026-09-10T00:00:00Z", "2026-09-20T02:02:00Z", status="done"),
+            # 4) Settled + non-excluded agent comment (0 member comments) -> stays 60
+            issue(954, "2026-09-10T00:00:00Z", "2026-09-20T02:03:00Z", status="done"),
+            # 5) Settled + member comment (no decision keyword) -> stays 60
+            issue(955, "2026-09-10T00:00:00Z", "2026-09-20T02:04:00Z", status="done"),
+            # 6) Settled + description edit (0 comments) -> stays 60
+            issue(956, "2026-09-10T00:00:00Z", "2026-09-20T02:05:00Z", status="done"),
+            # 7) Settled + title edit (0 comments) -> stays 60
+            issue(957, "2026-09-10T00:00:00Z", "2026-09-20T02:06:00Z", status="done"),
+            # 8) Unsettled + member decision -> stays 60
+            issue(958, "2026-09-10T00:00:00Z", "2026-09-20T02:07:00Z", status="in_progress"),
+            # 9) Script-maintained banner card closed alongside automated agent description overwrite -> 40
+            issue(959, "2026-09-10T00:00:00Z", "2026-09-20T02:08:00Z", status="done",
+                  creator_type="agent", creator_id=ANALYST, description=AUTO_BANNER),
+            # 10) Script-maintained banner card closed alongside MEMBER description edit -> 60
+            issue(960, "2026-09-10T00:00:00Z", "2026-09-20T02:09:00Z", status="done",
+                  creator_type="agent", creator_id=ANALYST, description=AUTO_BANNER),
+            # 11) Metadata opt-in card closed alongside member description edit (suppressed) -> 40
+            issue(961, "2026-09-10T00:00:00Z", "2026-09-20T02:10:00Z", status="done",
+                  creator_type="member", creator_id=MEMBER, description="auto metrics",
+                  metadata={"ai_wiki_ignore_description_edits": True}),
+            # 12) Metadata opt-in card closed alongside title edit (meaningful) -> 60
+            issue(962, "2026-09-10T00:00:00Z", "2026-09-20T02:11:00Z", status="done",
+                  creator_type="member", creator_id=MEMBER, description="auto metrics",
+                  metadata={"ai_wiki_ignore_description_edits": True}),
+        ],
+        "comments": {
+            "issue-953": [
+                comment("c-sys", "2026-09-20T01:30:00Z", "system notice", author=ANALYST, type="system"),
+                comment("c-ex", "2026-09-20T01:31:00Z", "maintainer note", author=MAINTAINER),
+            ],
+            "issue-954": [comment("c-ag", "2026-09-20T01:30:00Z", "Final report attached.", author=ANALYST)],
+            "issue-955": [comment("c-mem", "2026-09-20T01:30:00Z", "Looks good, shipping now.", author=MEMBER)],
+            "issue-958": [comment("c-dec", "2026-09-20T01:30:00Z", "Decision: keep rollout at 50%.", author=MEMBER)],
+        },
+        "timelines": {
+            "issue-951": [close_done],
+            "issue-952": [close_cancelled],
+            "issue-953": [close_done],
+            "issue-954": [close_done],
+            "issue-955": [close_done],
+            "issue-956": [member_edit, close_done],
+            "issue-957": [title_edit, close_done],
+            "issue-958": [status_change("2026-09-20T02:07:00Z", "todo", "in_progress")],
+            "issue-959": [agent_edit, close_done],
+            "issue-960": [member_edit, close_done],
+            "issue-961": [member_edit, close_done],
+            "issue-962": [title_edit, close_done],
+        },
+    })
+
+    result = run(tmp_path)
+    assert result["status"] == "ok" and result["error"] is None
+    by_topic = {c["topic_key"]: c for c in result["candidates"]}
+    assert set(by_topic) == {f"issue:WAIO-{n}" for n in range(951, 963)}  # none dropped
+
+    assert by_topic["issue:WAIO-951"]["signals"] == {
+        "decision": False, "status_changes": 1, "settled": True,
+        "comments": 0, "member_comments": 0, "edits": 0,
+    }
+    assert by_topic["issue:WAIO-954"]["signals"] == {
+        "decision": False, "status_changes": 1, "settled": True,
+        "comments": 1, "member_comments": 0, "edits": 0,
+    }
+    assert by_topic["issue:WAIO-955"]["signals"] == {
+        "decision": False, "status_changes": 1, "settled": True,
+        "comments": 1, "member_comments": 1, "edits": 0,
+    }
+    assert by_topic["issue:WAIO-956"]["signals"]["edits"] == 1
+    assert by_topic["issue:WAIO-959"]["signals"]["edits"] == 0
+    assert by_topic["issue:WAIO-960"]["signals"]["edits"] == 1
+    assert by_topic["issue:WAIO-961"]["signals"]["edits"] == 0
+    assert by_topic["issue:WAIO-962"]["signals"]["edits"] == 1
+
+    planned = {item["topic_key"]: item for item in planner.plan(result["candidates"])}
+    expected_priorities = {
+        "issue:WAIO-951": 40,
+        "issue:WAIO-952": 40,
+        "issue:WAIO-953": 40,
+        "issue:WAIO-954": 60,
+        "issue:WAIO-955": 60,
+        "issue:WAIO-956": 60,
+        "issue:WAIO-957": 60,
+        "issue:WAIO-958": 60,
+        "issue:WAIO-959": 40,
+        "issue:WAIO-960": 60,
+        "issue:WAIO-961": 40,
+        "issue:WAIO-962": 60,
+    }
+    assert {k: planned[k]["priority"] for k in expected_priorities} == expected_priorities
+
+    # Same-topic ready merge upgrades 40 -> 60 when a follow-up window adds a decision/comment,
+    # and keeps 60 if a 60 item later gets a status-only update.
+    def wire(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **item,
+            "files": [
+                {"name": f["name"], "origin": f["origin"],
+                 "content_b64": base64.b64encode(f["data"]).decode()}
+                for f in item["files"]
+            ],
+        }
+
+    bundle = tmp_path / "bundle"
+    (bundle / ".okf").mkdir(parents=True)
+    res1 = maint_state.enqueue(bundle, [wire(planned["issue:WAIO-951"])], principal="process:maint")
+    item_id = res1["items"][0]["id"]
+    assert maint_state.get_item(bundle, item_id)["priority"] == 40
+
+    # Window 2: member comments a decision on WAIO-951 -> merges and upgrades ready item to 60.
+    save(multica, {
+        "issues": [issue(951, "2026-09-10T00:00:00Z", "2026-09-21T03:00:00Z", status="done")],
+        "comments": {"issue-951": [comment("c-late", "2026-09-21T03:00:00Z", "Decision: archive v1.", author=MEMBER)]},
+        "timelines": {"issue-951": [close_done]},
+    })
+    res_w2 = collect_issues.collect(
+        result["next_cursor"], autopilot=AUTOPILOT, cache_dir=tmp_path / "cache-w2",
+        exclude_agents=[MAINTAINER, AUDITOR],
+    )
+    planned_w2 = planner.plan(res_w2["candidates"])
+    assert len(planned_w2) == 1 and planned_w2[0]["priority"] == 60
+    res2 = maint_state.enqueue(bundle, [wire(planned_w2[0])], principal="process:maint")
+    assert res2["items"][0]["result"] == "merged" and res2["items"][0]["id"] == item_id
+    assert maint_state.get_item(bundle, item_id)["priority"] == 60
+
+    # Reverse merge: a 60 item that later gets a status-only close stays at 60.
+    res_hi = maint_state.enqueue(bundle, [wire(planned["issue:WAIO-954"])], principal="process:maint")
+    hi_id = res_hi["items"][0]["id"]
+    assert maint_state.get_item(bundle, hi_id)["priority"] == 60
+    save(multica, {
+        "issues": [issue(954, "2026-09-10T00:00:00Z", "2026-09-21T04:00:00Z", status="done")],
+        "timelines": {"issue-954": [status_change("2026-09-21T04:00:00Z", "in_review", "done")]},
+    })
+    res_w3 = collect_issues.collect(
+        result["next_cursor"], autopilot=AUTOPILOT, cache_dir=tmp_path / "cache-w3",
+        exclude_agents=[MAINTAINER, AUDITOR],
+    )
+    planned_w3 = planner.plan(res_w3["candidates"])
+    assert len(planned_w3) == 1 and planned_w3[0]["priority"] == 40
+    res3 = maint_state.enqueue(bundle, [wire(planned_w3[0])], principal="process:maint")
+    assert res3["items"][0]["result"] == "merged" and res3["items"][0]["id"] == hi_id
+    assert maint_state.get_item(bundle, hi_id)["priority"] == 60
+
+    # Triage reopen of a skipped status-only (40) item still assigns priority=45 (triage).
+    res_so2 = maint_state.enqueue(bundle, [wire(planned["issue:WAIO-952"])], principal="process:maint")
+    so2_id = res_so2["items"][0]["id"]
+    maint_state.acquire_lease(bundle, "maintainer", principal="process:maint", run="run-t1")
+    while True:
+        claimed = maint_state.next_item(bundle, principal="process:maint", run="run-t1", more=True)["item"]
+        assert claimed is not None
+        if claimed["id"] == so2_id:
+            break
+    closed = maint_state.resolve(
+        bundle, so2_id, {"outcome": "skipped", "reason": "no_durable_knowledge", "note": "status only"},
+        principal="process:maint", run="run-t1",
+    )
+    maint_state.release_lease(bundle, "maintainer", principal="process:maint", run="run-t1")
+    triage_bytes = b"# Triage\nmissed fact\n"
+    triage_meta = {"name": "triage.md", "sha256": __import__("hashlib").sha256(triage_bytes).hexdigest(),
+                   "bytes": len(triage_bytes), "origin": {"kind": "triage", "review": "tr_1", "auditor": "a"}}
+    reopened = maint_state.triage_reopen(
+        bundle, so2_id, by="process:auditor", review="tr_1",
+        decision=(closed["resolution"]["at"], closed["resolution"]["run"]),
+        file=(triage_meta, triage_bytes), lead="Triage tr_1: missed",
+        priority=planner.PRIORITY["triage"],
+    )
+    assert reopened["status"] == "ready" and reopened["priority"] == planner.PRIORITY["triage"] == 45

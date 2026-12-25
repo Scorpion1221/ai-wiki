@@ -21,13 +21,15 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat as stat_mod
+import sys
 import tarfile
 import threading
 import time
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
@@ -35,11 +37,12 @@ import yaml
 
 from aiwiki.cli import main as cli
 from aiwiki.cli.toon import emit, object_lines, table_lines
-from aiwiki.engine.document import OKFDocumentError, parse_document
+from aiwiki.engine.document import EVERGREEN_STALE_TYPES, OKFDocumentError, parse_document
 from aiwiki.runtime import changeset
 
 META = ".ai-wiki"
 MINE = ".mine"
+EVERGREEN_CONCEPT_NEW_HINT = "evergreen 180d default: omit stale_after unless genuinely short-lived"
 _STAT_CACHE = "stat-cache.json"
 _LAST_VALIDATED = "last-validated.json"
 _RACY_NS = 2_000_000_000  # 2 s racy-clean guard, like Git: recently written files are always re-hashed
@@ -52,11 +55,12 @@ OK, USAGE, PREFLIGHT, REJECTED, CONFLICT, TRANSIENT, RATE_LIMITED = 0, 2, 4, 6, 
 
 
 class WorkspaceError(Exception):
-    """A verb that cannot run; ``code`` is its exit code."""
+    """A verb that cannot run; ``code`` is its exit code and ``status`` its HTTP status when remote."""
 
-    def __init__(self, message: str, code: int = USAGE):
+    def __init__(self, message: str, code: int = USAGE, *, status: int | None = None):
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 def _sha(data: bytes) -> str:
@@ -81,7 +85,7 @@ def _write(path: Path, data: bytes) -> None:
 def _failed(what: str, status: int, body: bytes) -> WorkspaceError:
     detail = _json(body).get("detail")
     return WorkspaceError(f"{what} answered {status}" + (f": {detail}" if isinstance(detail, str) else ""),
-                          PREFLIGHT if status in (401, 403) else 1)
+                          PREFLIGHT if status in (401, 403) else 1, status=status)
 
 
 # --- the workspace on disk --------------------------------------------------------------
@@ -360,22 +364,28 @@ def _record_validation(root: Path, state: dict, request: dict, evidence: Evidenc
         }, separators=(",", ":")).encode("utf-8"))
 
 
-def _has_valid_cache(root: Path, state: dict, request: dict, evidence: Evidence) -> bool:
+def _cached_validation_status(root: Path, state: dict, request: dict, evidence: Evidence) -> str | None:
     if not state.get("actor"):
-        return False
+        return None
     try:
         cached = json.loads((root / META / _LAST_VALIDATED).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     if not isinstance(cached, dict) or cached.get("status") not in ("would_apply", "noop"):
-        return False
+        return None
     try:
         age = time.time() - float(cached.get("at", 0))
     except (TypeError, ValueError):
-        return False
+        return None
     if not 0 <= age <= _VALIDATION_TTL_S:
-        return False
-    return cached.get("fingerprint") == _validation_fingerprint(state, request, evidence)
+        return None
+    if cached.get("fingerprint") != _validation_fingerprint(state, request, evidence):
+        return None
+    return cached["status"]
+
+
+def _has_valid_cache(root: Path, state: dict, request: dict, evidence: Evidence) -> bool:
+    return _cached_validation_status(root, state, request, evidence) is not None
 
 
 def pull(root: Path, bundle: str) -> dict:
@@ -624,7 +634,10 @@ def _item_evidence(root: Path, bundle: str, item_id: str, *,
         if _sha(data) != sha:
             status, _headers, data = cli._http("GET", f"/maint/items/{item_id}/files/{quote(name, safe='')}",
                                                bundle=bundle)
-            if status != 200 or _sha(data) != sha:
+            if status != 200:
+                raise WorkspaceError(f"evidence {item_id}/{name} could not be fetched intact ({status})",
+                                     PREFLIGHT if status in (401, 403) else 1, status=status)
+            if _sha(data) != sha:
                 raise WorkspaceError(f"evidence {item_id}/{name} could not be fetched intact ({status})", 1)
             _write(cached, data)
         files.append(changeset.EvidenceFile(f"{item_id}/{name}", data, entry.get("origin") or {}))
@@ -851,7 +864,8 @@ def _revert(root: Path, files: list[dict]) -> list[str]:
 
 
 def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = False,
-            wait: float = 1800) -> tuple[int, dict]:
+            wait: float = 1800, state_dir: Path | None = None,
+            enforce_batch: bool = False) -> tuple[int, dict]:
     """Judge locally, send, and on success pull the committed result into the workspace.
 
     ``submit`` resends the same bytes while no answer settles the changeset (design §2.7). A
@@ -871,11 +885,23 @@ def propose(root: Path, request: dict, evidence: Evidence, *, dry_run: bool = Fa
         if not state["actor"]:
             raise WorkspaceError("this token has no actor to stamp as generated.by, so the writer refuses its "
                                  "changesets; use a process: or human: token", PREFLIGHT)
-        if not _has_valid_cache(root, state, request, evidence):
+        if _has_valid_cache(root, state, request, evidence):
+            local_status = _cached_validation_status(root, state, request, evidence) or "would_apply"
+        else:
             local = judge(root, state, request, evidence)
             if local["status"] == "rejected":
                 _clear_validation(root)
                 return verdict_code(local), local  # never sent
+            local_status = local.get("status")
+        if enforce_batch:
+            from aiwiki.cli import maint
+
+            refusal = maint.check_propose_batch_guard(
+                root, state["bundle"], request, evidence,
+                state_dir=state_dir, local_status=local_status,
+            )
+            if refusal is not None:
+                return maint.USAGE, refusal  # never sent; keep validation cache and workspace edits intact
         _clear_validation(root)
     status, result = submit(bundle, data, wait=wait)
     code, result = _propose_outcome(status, result)
@@ -953,6 +979,300 @@ def _print(result: dict, as_json: bool, *, name: str, fields: tuple[str, ...]) -
          if result.get("warnings") else [])
 
 
+_ADVISORY_WARNING_CODES = frozenset({
+    "evergreen_short_stale_after",
+    "title_evidence_boundary",
+    "stale_description_check",
+})
+_NON_EXTERNAL_EVIDENCE_KINDS = frozenset({"bundle-source", "attention", "triage"})
+_STRUCTURAL_CONCEPT_NAMES = frozenset({"SCHEMA.md", "purpose.md", "index.md", "log.md"})
+
+# Linear-time patterns for pre-propose title/description evidence-boundary self-checks (2026-12-23 backtest).
+_TITLE_DEPLOY_IGNORE_RE = re.compile(
+    r"(?:上线(?:前|准备|读数|至|首\s*\d|计划|方案|清单|流程|门禁)"
+    r"|(?:暂未|尚未|仍未|还未|拟|待|等|未)(?!登录|付费|注册|绑定|实名|办)"
+    r"[^\n，。,；;：:、（）()已但且]{0,7}?(?:上线|部署|发布|推全|上生产)"
+    r"|部署仓(?:库)?|部署清单|发布(?:门|仓|流水线|流程|脚本|门禁)|生产(?:部署)?清单"
+    r"|\b(?:not(?:\s+yet)?|pending|awaiting|planned|before|pre)\s+(?:prod(?:uction)?\s+)?"
+    r"(?:live(?:\s+in\s+prod)?|deployed(?:\s+to\s+prod)?|released|rolled\s+out|rollout|enabled)\b"
+    r"|\bprod(?:uction)?\s+rollout\s+(?:plan|checklist|proposal|design|spec|guide)\b"
+    r"|\b(?:not(?:-yet)?-(?:live|deployed|released|rolled-out|enabled)"
+    r"|pre-(?:release|deploy|launch|rollout)|unreleased|undeployed)\b)",
+    re.I,
+)
+_TITLE_DEPLOY_ASSERT_RE = re.compile(
+    r"(?:"
+    r"(?<![未暂待拟不非])(?:已上线|(?<!准备)上线(?!前|准备|读数|至|首)|已?上生产|已部署|已发布|已?推全|全量上线"
+    r"|生产上线|生产生效|生产开关开启|线上可见|验收已?过|验收通过|已决定|(?<!批准)锁定\s*\d+|已锁定|必失败)"
+    r"|\b(?:prod(?:uction)?\s+(?:live|deployed|rollout|released|enabled|switch[- ]on)"
+    r"|live\s+in\s+prod|rolled\s+out|deployed\s+to\s+prod)\b"
+    r")",
+    re.I,
+)
+_TITLE_ATTRIBUTION_RE = re.compile(
+    r"据报|自报|(?<![数证凭单票])据[^\n，。,；;：:（）()]{0,20}?"
+    r"(?:报告|汇报|回报|记录|自报|评论|任务|工单|回执|预审|实测|读码|排查)"
+    r"|报告|汇报|回报|记录|回执|转述|所报|预审|审查|自测|读码|只读实测|排查"
+    r"|\b(?:reported|reportedly|self-report|agent\s+report|per\s+(?:WAIO|task|issue|ticket))\b",
+    re.I,
+)
+_TITLE_FRAMING_RE = re.compile(
+    r"方案|草案|提案|设计|计划|立项|规范|指南|手册|口径|架构|规则|契约|清单|地图|边界|守卫|门禁|护栏"
+    r"|待拍板|待确认|待验证|未上线|未部署|未验证|开发中|调查|调研|读数|日报|趋势|基线|核验|复核|归因|裁决"
+    r"|等(?:合并|发布|上线|部署)|待(?:合并|发布|上线|部署|自动部署)"
+    r"|\b(?:spec|plan|proposal|design|draft|playbook|runbook|contract|schema|guide|guard|map|checklist"
+    r"|pending|unverified|readout|daily|baseline)\b",
+    re.I,
+)
+_TITLE_TICKET_RE = re.compile(r"\bWAIO-\d+\b", re.I)
+
+_PENDING_DESC_RE = re.compile(
+    r"待拍板|待验收|待验证|待确认|待上线|待部署|待发布|待终审|待定|开发中|进行中|灰度中|暂未|尚未"
+    r"|未上线|未合并|未验证|未部署|仅[^\s，。,；;]{0,6}dev|停在"
+    r"|\b(?:in\s+progress|pending|not\s+yet)\b",
+    re.I,
+)
+_ADVANCING_IGNORE_RE = re.compile(
+    r"(?:(?:暂未|尚未|仍未|还未|未曾|不再|不会|不要|没有|并非已?)"
+    r"[^\n，。,；;：:、（）()已但且]{0,4}?"
+    r"(?:拍板|锁定|定稿|合并|上线|部署|发布|推全|全量|停流|停用|关闭|取消|撤|取代|修复|完成|通过|生效|可见|回滚)"
+    r"|(?:未|不|非|无|待|等)(?:正式|全量|生产|灰度|自动|合并|复核|验证|发布|做|执行)?"
+    r"(?:拍板|锁定|定稿|合并|上线|部署|发布|推全|全量|停流|停用|关闭|取消|撤|取代|修复|完成|通过|生效|可见|回滚)"
+    r"|\b(?:not(?:\s+yet)?|never|no\s+longer|did\s+not|didn't|has\s+not|hasn't|have\s+not|haven't|failed\s+to)"
+    r"\s+(?:been\s+)?(?:merged|deployed|released|rolled\s+out|stopped|retired|superseded|passed|pass)\b"
+    r"|\b(?:not|non[- ]?|un)\s*PASS\b)",
+    re.I,
+)
+_ADVANCING_BODY_RE = re.compile(
+    r"(?:(?<![未暂待拟不非无])(?:已拍板|已锁定|已定稿|已合并|已上线|已部署|已发布|已推全|已全量|已停流|已停用"
+    r"|已关闭|已取消|已撤|已取代|已修复|已完成|已通过|生产上线|生产可见|回滚|推全|停流|停用|取代)"
+    r"|(?-i:\bPASS\b)"
+    r"|\b(?:merged|deployed|released|rolled\s+out|stopped|retired|superseded)\b)",
+    re.I,
+)
+_FOOTNOTE_DEF_RE = re.compile(r"^\s*\[\^[^\]\n]+\]:")
+_FOOTNOTE_REF_RE = re.compile(r"\[\^[^\]\n]+\]")
+_SOURCE_PATH_RE = re.compile(r"(?:/?sources/[A-Za-z0-9._/@-]+|(?<![A-Za-z0-9_])batch-\d{4}-\d{2}-\d{2}[A-Za-z0-9_-]*)")
+_ISO_DATE_RE = re.compile(r"(?<![A-Za-z0-9_])(20\d{2})-(\d{2})-(\d{2})(?=$|[^A-Za-z0-9_]|T\d{2}:\d{2})")
+_SHORT_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?<!\d[.:])(\d{2})-(\d{2})(?![A-Za-z0-9_-])(?![.:]\d)"
+    r"(?!\s*(?:%|％|小时|分钟|个月|毫秒|(?:ms|hrs?|mins?|px|mb|gb|kb|s|h)\b))",
+    re.I,
+)
+
+
+def _today_utc() -> date:
+    return datetime.now(UTC).date()
+
+
+def _extract_dates(text: str, *, today: date) -> list[date]:
+    """Extract valid calendar dates (YYYY-MM-DD and year-rollover-safe MM-DD) from prose."""
+    found: list[date] = []
+    cutoff = today + timedelta(days=1)
+
+    def _consume_iso(match: re.Match[str]) -> str:
+        try:
+            found.append(date(int(match.group(1)), int(match.group(2)), int(match.group(3))))
+        except ValueError:
+            pass
+        return " "
+
+    without_iso = _ISO_DATE_RE.sub(_consume_iso, text)
+    for match in _SHORT_DATE_RE.finditer(without_iso):
+        month, day = int(match.group(1)), int(match.group(2))
+        for year in (today.year + 1, today.year, today.year - 1):
+            try:
+                candidate = date(year, month, day)
+            except ValueError:
+                continue
+            if candidate <= cutoff:
+                found.append(candidate)
+                break
+    return found
+
+
+def _title_evidence_boundary_warning(
+    title: str,
+    *,
+    is_new_or_retitled: bool,
+    has_issue: bool,
+    rel: str | None = None,
+) -> str | None:
+    """Return a non-blocking warning when a concept title risks writer-protected Auditor rejection."""
+    if not isinstance(title, str) or not title.strip():
+        return None
+    if _TITLE_ATTRIBUTION_RE.search(title):
+        return None
+    cleaned = _TITLE_DEPLOY_IGNORE_RE.sub(" ", title)
+    if _TITLE_DEPLOY_ASSERT_RE.search(cleaned):
+        if not is_new_or_retitled:
+            path_hint = rel or "<path>"
+            return (
+                "existing title states live/deploy/ruling status without attribution; title is writer-protected "
+                "(Auditor cannot edit it and must mark unverified) — if evidence is only a report, retitle with "
+                f"attribution (e.g. 据报/自报/报告) and pass --allow-retype {path_hint}:<reason>"
+            )
+        return (
+            "title states live/deploy/ruling status without attribution; title is writer-protected "
+            "(Auditor cannot edit it and must mark unverified) — add attribution (e.g. 据报/自报/报告/记录) "
+            "unless independent deployment/release evidence proves it"
+        )
+    if is_new_or_retitled and (has_issue or _TITLE_TICKET_RE.search(title)) and not _TITLE_FRAMING_RE.search(title):
+        return (
+            "new/retitled issue-backed title lacks attribution or framing (e.g. 据报/自报/报告/记录/方案/读数); "
+            "title is writer-protected (Auditor cannot edit it and must mark unverified) — verify it does not "
+            "state an agent report or bounded test check as bare fact"
+        )
+    return None
+
+
+def _stale_description_warning(
+    before_desc: str,
+    after_desc: str,
+    before_body: str,
+    after_body: str,
+    *,
+    is_external: bool,
+    today: date | None = None,
+) -> str | None:
+    """Return a non-blocking warning when body updates likely leave an unchanged description stale."""
+    if not isinstance(before_desc, str) or not isinstance(after_desc, str):
+        return None
+    if after_desc != before_desc or after_body == before_body:
+        return None
+    old_lines = set(before_body.splitlines())
+    added_prose: list[str] = []
+    in_footnote_def = False
+    for line in after_body.splitlines():
+        if _FOOTNOTE_DEF_RE.match(line):
+            in_footnote_def = True
+            continue
+        if in_footnote_def:
+            if not line.strip() or line.startswith((" ", "\t")):
+                continue
+            in_footnote_def = False
+        if not line.strip() or line in old_lines:
+            continue
+        cleaned = _SOURCE_PATH_RE.sub(" ", _FOOTNOTE_REF_RE.sub(" ", line)).strip()
+        if cleaned:
+            added_prose.append(cleaned)
+    if not added_prose:
+        return None
+    added_text = "\n".join(added_prose)
+    advancing_text = _ADVANCING_IGNORE_RE.sub(" ", added_text)
+    if _PENDING_DESC_RE.search(after_desc) and _ADVANCING_BODY_RE.search(advancing_text):
+        return (
+            "description unchanged and still states pending/in-progress/dev status while new body lines report "
+            "advancing status — sync description to the latest state and evidence boundary (with attribution)"
+        )
+    if not is_external:
+        return None
+    ref_today = today or _today_utc()
+    desc_dates = _extract_dates(after_desc, today=ref_today)
+    body_dates = _extract_dates(added_text, today=ref_today)
+    if desc_dates and body_dates and max(body_dates) > max(desc_dates):
+        return (
+            f"body added newer date {max(body_dates).isoformat()} while unchanged description stops at "
+            f"{max(desc_dates).isoformat()} — verify description still reflects the latest state and boundary"
+        )
+    return None
+
+
+def _cli_self_check_warnings(root: Path, request: dict, evidence: Evidence) -> list[dict]:
+    """Compute non-blocking CLI pre-propose warnings for title attribution and stale descriptions."""
+    files = request.get("files") or ()
+    deprecated_paths = {
+        entry.get("path") for entry in files if isinstance(entry, dict) and entry.get("op") == "deprecate"
+    }
+    has_issue = any(
+        isinstance(ev.origin, dict) and ev.origin.get("kind") == "issue" for ev in evidence
+    )
+    is_external = (not evidence) or any(
+        not isinstance(ev.origin, dict) or ev.origin.get("kind") not in _NON_EXTERNAL_EVIDENCE_KINDS
+        for ev in evidence
+    )
+    today = _today_utc()
+    warnings: list[dict] = []
+    base_root = root / META / "base"
+    for entry in files:
+        if not isinstance(entry, dict) or entry.get("op") != "put":
+            continue
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel.endswith(".md") or rel in deprecated_paths:
+            continue
+        if rel.startswith("sources/") or PurePosixPath(rel).name in _STRUCTURAL_CONCEPT_NAMES:
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            after_doc = parse_document(content)
+        except (OKFDocumentError, ValueError, TypeError):
+            continue
+        if not isinstance(after_doc.frontmatter.get("type"), str):
+            continue
+        if after_doc.frontmatter.get("status") == "deprecated":
+            continue
+        before_doc = None
+        if entry.get("base") is not None:
+            base_path = base_root / rel
+            if base_path.is_file() and not base_path.is_symlink():
+                try:
+                    before_doc = parse_document(base_path.read_text(encoding="utf-8"))
+                except (OKFDocumentError, OSError, UnicodeDecodeError, ValueError, TypeError):
+                    before_doc = None
+        after_title = after_doc.frontmatter.get("title")
+        before_title = before_doc.frontmatter.get("title") if before_doc is not None else None
+        is_new_or_retitled = before_doc is None or after_title != before_title
+        title_msg = _title_evidence_boundary_warning(
+            after_title if isinstance(after_title, str) else "",
+            is_new_or_retitled=is_new_or_retitled,
+            has_issue=has_issue,
+            rel=rel,
+        )
+        if title_msg:
+            warnings.append({"code": "title_evidence_boundary", "path": rel, "message": title_msg})
+        if before_doc is not None:
+            before_desc = before_doc.frontmatter.get("description")
+            after_desc = after_doc.frontmatter.get("description")
+            desc_msg = _stale_description_warning(
+                before_desc if isinstance(before_desc, str) else "",
+                after_desc if isinstance(after_desc, str) else "",
+                before_doc.body,
+                after_doc.body,
+                is_external=is_external,
+                today=today,
+            )
+            if desc_msg:
+                warnings.append({"code": "stale_description_check", "path": rel, "message": desc_msg})
+    return warnings
+
+
+def _emit_advisory_warnings(result: dict, *, as_json: bool) -> None:
+    """Mirror non-blocking CLI advisory warnings to stderr only when stdout and stderr are distinct
+    streams (e.g. ``validate | head`` or ``propose --json > p.json``), so piped or redirected
+    commands still surface them without corrupting ``--json 2>&1`` or duplicating unpiped TOON."""
+    del as_json
+    warnings = [
+        warning for warning in (result.get("warnings") or ())
+        if isinstance(warning, dict) and warning.get("code") in _ADVISORY_WARNING_CODES
+    ]
+    if not warnings:
+        return
+    from aiwiki.cli import maint
+
+    if maint._same_stream(sys.stdout, sys.stderr):
+        return
+    for warning in warnings:
+        code = warning.get("code") or ""
+        path = warning.get("path") or ""
+        message = warning.get("message") or ""
+        print(f"[WARNING {code}] {path}: {message}", file=sys.stderr)
+
+
+_emit_evergreen_warnings = _emit_advisory_warnings
+
+
 def run(a, bundle: str | None) -> int:
     """Dispatch a parsed workspace, concept, validate or propose command; ``bundle`` is ``-b``."""
     root = Path(a.dir).expanduser()
@@ -975,7 +1295,15 @@ def run(a, bundle: str | None) -> int:
     if a.cmd == "concept":
         target = concept_new(root, a.path, type_=a.type, title=a.title, description=a.description,
                              tags=[tag.strip() for tag in a.tags.split(",")], source_id=a.source_id)
-        emit(object_lines("concept", {"path": target.relative_to(root).as_posix(), "created": True}))
+        payload: dict[str, object] = {"path": target.relative_to(root).as_posix(), "created": True}
+        if a.type.strip() in EVERGREEN_STALE_TYPES:
+            payload["stale_after_hint"] = EVERGREEN_CONCEPT_NEW_HINT
+        title_warn = _title_evidence_boundary_warning(
+            a.title, is_new_or_retitled=True, has_issue=False, rel=str(payload["path"]),
+        )
+        if title_warn:
+            payload["title_warning"] = title_warn
+        emit(object_lines("concept", payload))
         return OK
     if a.cmd == "workspace" and a.action == "status":
         changed, _local = changes(root, state)
@@ -997,31 +1325,103 @@ def run(a, bundle: str | None) -> int:
         diffs = {rel: _diff(_read(base / rel), _read(root / rel), rel) for rel in changes(root, state)[0]}
         print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
         return OK
-    with _locked(root):  # built and judged on one base: a pull waits, never half way through either
-        state = load(root)
-        request, evidence = build(root, state, **_changeset_options(a))
-        if a.cmd == "workspace":  # diff --stamped
-            result = judge(root, state, request, evidence)
-            if result["status"] == "rejected":
-                _print(result, a.json, name="validation", fields=("status", "http_status"))
+    request: dict | None = None
+    try:
+        with _locked(root):  # built and judged on one base: a pull waits, never half way through either
+            state = load(root)
+            request, evidence = build(root, state, **_changeset_options(a))
+            if a.cmd == "workspace":  # diff --stamped
+                result = judge(root, state, request, evidence)
+                if result["status"] == "rejected":
+                    _print(result, a.json, name="validation", fields=("status", "http_status"))
+                    return verdict_code(result)
+                diffs = {rel: _diff(_read(base / rel), text, rel) for rel, text in result["files"].items()}
+                print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
+                return OK
+            if a.cmd == "validate":
+                result = judge(root, state, request, evidence)
+                _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
+                if result.get("status") == "would_apply":
+                    self_checks = _cli_self_check_warnings(root, request, evidence)
+                    if self_checks:
+                        result = {**result, "warnings": [*(result.get("warnings") or ()), *self_checks]}
+                v_loop_hint: str | None = None
+                if result.get("status") in ("would_apply", "noop") and request.get("work_items"):
+                    from aiwiki.cli import maint
+
+                    if result.get("status") == "would_apply":
+                        dep_ops = sum(1 for entry in request.get("files") or ()
+                                      if isinstance(entry, dict) and entry.get("op") == "deprecate")
+                        ev_id = (request.get("evidence") or {}).get("id")
+                        hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="validate",
+                                                changed_files=len(request.get("files") or ()), deprecations=dep_ops,
+                                                source_id=ev_id if isinstance(ev_id, str) and ev_id else None)
+                        if hint:
+                            result = {**result, "batch_hint": hint}
+                    v_loop_hint = maint.loop_hint(root, state["bundle"])
+                    if v_loop_hint:
+                        result = {**result, "loop_hint": v_loop_hint}
+                _print(result, a.json, name="validation",
+                       fields=("status", "http_status", "validation", "changeset_sha256", "batch_hint", "loop_hint"))
+                _emit_advisory_warnings(result, as_json=a.json)
+                if v_loop_hint:
+                    from aiwiki.cli import maint
+
+                    maint.emit_loop_hint(v_loop_hint, as_json=a.json, in_stdout="loop_hint" in result)
                 return verdict_code(result)
-            diffs = {rel: _diff(_read(base / rel), text, rel) for rel, text in result["files"].items()}
-            print(json.dumps(diffs, ensure_ascii=False, indent=2) if a.json else "".join(diffs.values()), end="")
-            return OK
-        if a.cmd == "validate":
-            result = judge(root, state, request, evidence)
-            _record_validation(root, state, request, evidence, result, cacheable=bool(a.item or a.upload))
-            _print(result, a.json, name="validation",
-                   fields=("status", "http_status", "validation", "changeset_sha256"))
-            return verdict_code(result)
-    code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait)
+        st_dir = Path(a.state_dir).expanduser().resolve()
+        code, result = propose(root, request, evidence, dry_run=a.dry_run, wait=a.wait,
+                               state_dir=st_dir, enforce_batch=not a.dry_run)
+    except (WorkspaceError, OSError) as exc:
+        if a.cmd == "propose" and not a.dry_run:
+            from aiwiki.cli import maint
+
+            st_dir = Path(a.state_dir).expanduser().resolve()
+            maint.record_propose_exception(st_dir, request or {"run": getattr(a, "run", None)}, exc,
+                                           root=root, bundle=state["bundle"])
+        raise
+    p_loop_hint: str | None = None
+    p_batch_refusal: str | None = None
     if not a.dry_run:
         from aiwiki.cli import maint
 
-        maint.record(Path(a.state_dir).expanduser().resolve(), request, code, result)  # for the run's report
+        st_dir = Path(a.state_dir).expanduser().resolve()
+        is_batch_refusal = (code == maint.USAGE and isinstance(result.get("detail"), dict)
+                            and result["detail"].get("code") == "batch_required")
+        if is_batch_refusal:
+            if isinstance(result.get("error"), str):
+                p_batch_refusal = f"[BATCH REQUIRED] {result['error']}"
+            if isinstance(result.get("loop_hint"), str):
+                p_loop_hint = result["loop_hint"]
+        else:
+            maint.record(st_dir, request, code, result, root=root, bundle=state["bundle"])  # for the run's report
+            if code == OK and request.get("work_items"):
+                hint = maint.batch_hint(root, state["bundle"], items=request["work_items"], phase="propose",
+                                        state_dir=st_dir)
+                if hint:
+                    result = {**result, "batch_hint": hint}
+            if request.get("work_items"):
+                rem_min = maint.run_remaining_min(root, state["bundle"], state_dir=st_dir)
+                if rem_min is not None:
+                    result = {**result, "remaining_min": rem_min}
+                if (code == OK or (code == CONFLICT and result.get("status") == "done")
+                        or result.get("quota_scope") == "deprecations_per_day"):
+                    p_loop_hint = maint.loop_hint(root, state["bundle"], state_dir=st_dir)
+                    if p_loop_hint:
+                        result = {**result, "loop_hint": p_loop_hint}
     _print(result, a.json, name="changeset", fields=(
         "id", "status", "http_status", "deduplicated", "noop", "commit", "dry_run", "closed_items", "quota_scope",
-        "run_should_continue", "hint", "error", "detail", "park", "workspace"))
+        "run_should_continue", "hint", "batch_hint", "loop_hint", "remaining_min", "error", "detail", "park",
+        "workspace"))
+    _emit_advisory_warnings(result, as_json=a.json)
+    if p_batch_refusal:
+        from aiwiki.cli import maint
+
+        maint.emit_batch_refusal(p_batch_refusal, as_json=a.json)
+    if p_loop_hint:
+        from aiwiki.cli import maint
+
+        maint.emit_loop_hint(p_loop_hint, as_json=a.json, in_stdout="loop_hint" in result)
     return code
 
 

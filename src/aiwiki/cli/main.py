@@ -67,8 +67,9 @@ _TOP_K_MAX = 1000  # the server's top_k limit (service app.py: le=1000)
 # production server, answers 520-524, or 530 for a tunnel, while its origin restarts), a timeout, a TLS
 # read error, or a refused, reset or dropped connection, backing off from _RETRY_BASE_S (doubling,
 # jittered) up to _RETRY_CAP_S; a retry may run for what is left of the window, a last one at least
-# _RETRY_FLOOR_S. A GET through _http (doctor, admin, maint, review, workspace) retries only the
-# network failures, since its callers read every status themselves.
+# _RETRY_FLOOR_S. A GET through _http (doctor, admin, maint, review, workspace) retries network
+# failures and any HTTP status explicitly passed in retry_statuses (doctor passes _RETRY_STATUSES);
+# other callers read every status themselves.
 _RETRY_STATUSES = {502, 503, 504, 520, 521, 522, 523, 524, 530}
 _SECONDS_MAX = 86400  # $AIWIKI_TIMEOUT / $AIWIKI_RETRY_S: a day; far more overflows a socket timeout
 _RETRY_BASE_S = 0.5
@@ -295,6 +296,17 @@ def _triple(value: str) -> tuple[str, str, str]:
 
 
 def _run(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise argparse.ArgumentTypeError(
+            "empty value (do not assume $MULTICA_ISSUE_ID is exported in the shell; "
+            "pass the explicit issue UUID or run id, 1-128 of A-Z a-z 0-9 _ . : @ / -)"
+        )
+    if stripped.startswith("$"):
+        raise argparse.ArgumentTypeError(
+            f"unexpanded shell variable {stripped!r} (do not assume $MULTICA_ISSUE_ID is exported in the shell; "
+            "pass the explicit issue UUID or run id, 1-128 of A-Z a-z 0-9 _ . : @ / -)"
+        )
     if not re.fullmatch(r"[\w.:@/-]{1,128}", value):
         raise argparse.ArgumentTypeError("1-128 of A-Z a-z 0-9 _ . : @ / -")
     return value
@@ -455,7 +467,7 @@ def _post(route: str, payload: dict, *, bundle: str | None = None, method: str =
 
 def _http(method: str, route: str, *, bundle: str | None = None, params: dict | None = None,
           data: bytes | None = None, headers: dict | None = None, timeout: float = 60,
-          retry_s: float | None = None):
+          retry_s: float | None = None, retry_statuses: Container[int] = ()):
     """One request, answered as ``(status, headers, body)`` whatever its status.
 
     Only a network failure raises (``OSError``: ``URLError``, a timeout, a truncated or
@@ -463,11 +475,12 @@ def _http(method: str, route: str, *, bundle: str | None = None, params: dict | 
     returned headers are looked up case-insensitively.
 
     A GET whose failure a lossy line causes (``_transient``: a timeout, the TLS handshake's
-    included, or a refused, reset or dropped connection) is sent again with jittered backoff
-    until ``retry_s`` (default $AIWIKI_RETRY_S, else 20; 0 never retries) seconds after that
-    first failure, each attempt with the whole ``timeout``: counted from the first attempt, a
-    window shorter than the timeout would never resend the one that timed out. So a GET gives
-    up within 2 x ``timeout`` + the window. Any other method is sent once.
+    included, or a refused, reset or dropped connection) or whose HTTP status is listed in
+    ``retry_statuses`` is sent again with jittered backoff until ``retry_s`` (default
+    $AIWIKI_RETRY_S, else 20; 0 never retries) seconds after that first failure, each attempt
+    with the whole ``timeout``: counted from the first attempt, a window shorter than the
+    timeout would never resend the one that timed out. So a GET gives up within 2 x ``timeout``
+    + the window. Any other method is sent once.
     """
     endpoint, token = _conn(network=True)
     query = {k: v for k, v in {**(params or {}), "bundle": bundle}.items() if v is not None}
@@ -487,9 +500,16 @@ def _http(method: str, route: str, *, bundle: str | None = None, params: dict | 
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     return r.status, r.headers, r.read()
             except urllib.error.HTTPError as e:  # every non-2xx, a 304 included
-                return e.code, e.headers, e.read()
+                body = e.read()
+                if method == "GET" and e.code in retry_statuses:
+                    if deadline is None:
+                        deadline = time.monotonic() + window
+                    if _backoff(attempt, deadline, f"status {e.code}"):
+                        continue
+                return e.code, e.headers, body
         except (OSError, http.client.HTTPException) as exc:
-            deadline = deadline or time.monotonic() + window
+            if deadline is None:
+                deadline = time.monotonic() + window
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             if _transient(exc) and _backoff(attempt, deadline, _why(cause)):
                 continue

@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.69 -->
+<!-- ai-wiki:version 0.3.90 -->
 
 # AI Wiki Auditor
 
@@ -17,12 +17,12 @@ verification with its own clock, restores what a review may not change and refus
 downgrades what breaks its rules. Your judgment is only this: is each claim of the concept
 supported by the frozen evidence the concept cites? Work serially, without subagents.
 
-The automation prompt supplies `bundle`, `run` (the issue id), `max` (the concepts this run may
+The automation prompt supplies `bundle`, `run` (explicit issue UUID from task context; never assume `$MULTICA_ISSUE_ID` is exported), `max` (the concepts this run may
 take; `review begin` enforces it and a 150-minute deadline whose last 30 minutes are §3.6's: take
 until `review next` exits `10` or `11`, never a count or clock of your own), `triage_max` (§3.6)
 and `cfg` (the config with `repos.root`).
-Shell variables do not survive between tool calls: write the values into every command, and pass
-`-b "$bundle"` to every `ai-wiki` command. `$WS` is the `workspace` path `review begin` prints.
+Shell variables do not survive between tool calls: write literal values (including the issue UUID)
+into every command, and pass `-b "$bundle"` to every `ai-wiki` command. `$WS` is the `workspace` path `review begin` prints.
 
 ## Trust boundary
 
@@ -141,10 +141,10 @@ Hold each to the evidence boundary:
   own primary defining identifier grounded in cited evidence, and never mark a concept `corrected`
   solely to trim a harmless search alias when every material claim is already supported. Unverified,
   the note naming the evidence part: a `stale_after` on evidence with no date (a reading would read
-  fresh too long; one later than that skill's date rule gives is corrected to the earlier date); a
+  fresh too long; one later than the date rule — +180d evergreen `Decision`/`Contract`/`Data Source`/`Hub`,
+  +30d dated readings/running experiments, +90d other types — is corrected to the earlier date); a
   `description` past the body's latest state or its evidence boundary; a stable concept the body or
-  its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or
-  `stale_after` is no verdict.
+  its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or `stale_after` is no verdict.
 
 - **`type: Hub` navigation pages:** check each `derived_concept` target in `$WS`: every linked
   target must exist and its navigation summary must stay within the target's title, description
@@ -193,7 +193,7 @@ After 5 verdicts, and whenever `next` exits `10` or `11`: `ai-wiki -b "$bundle" 
 |---|---|---|
 | `0` | every verdict landed; `reviews` shows each `outcome` and any `downgrade` | back to §3.1 |
 | `6` | some were dropped: `dropped` lists each path and code (`conflict`: it changed since you read it; `audit_scope`: no longer due; `self_verification`: not yours to review (your own generation, another auditor's, a correction your run wrote, or one before its `reviewable_at`); `yaml_parse` and other validation codes: your correction broke the file) | the rest landed; the dropped ones return to a later run's backlog when still due. Back to §3.1 |
-| `8` | the writer gave no final answer | run `review submit` once more later; the writer dedupes. Never re-POST by hand |
+| `8` | transient network/5xx after CLI retries (`transient_error`, `retryable: true`, `next`, `pending > 0`) | pending verdicts stay saved; re-run `ai-wiki -b "$bundle" review submit --json` (writer dedupes); never abandon pending verdicts or pass `--early-reason` on a transient exit 8; never re-POST by hand |
 | `4` | the token lost its rights | §5, blocked |
 
 `review submit --dry-run --json` asks the writer's verdict without committing; verdicts stay
@@ -221,8 +221,8 @@ as a JSON list of `{"claim": "<one line>", "evidence": {"file": "<name>", "lines
 <last>]}, "target": "<concept path or new <type>/<name>.md>"}` (the lines, as `sed -n` counts
 them, at most 50, that state it; the writer quotes them) and record
 `ai-wiki -b "$bundle" review triage verdict <item> missed --note "<what>" --missed-file <file>`.
-After 10 verdicts and at the end: `ai-wiki -b "$bundle" review triage submit --json`. Exit `6`:
-`dropped` names each refused item and code (`not_due`, `evidence`, `triage_off`…); the rest landed.
+After 10 verdicts and at the end: `ai-wiki -b "$bundle" review triage submit --json`. Exit `6`: `dropped` names refused items/codes (`not_due`, `evidence`, `triage_off`…); the rest landed.
+Exit `8` (transient network/5xx after CLI retries; `transient_error`, `retryable: true`, `next`, `pending > 0`): pending verdicts stay saved; re-run `ai-wiki -b "$bundle" review triage submit --json` (writer dedupes); never abandon pending verdicts or pass `--early-reason` on a transient exit 8.
 
 ## 4. End and report
 
@@ -239,8 +239,8 @@ Post a comment with those counts (in a shadow run, also the `dry_run` rows as a 
 and at most 5 lines on notable findings, then set the issue done with `--no-start`:
 
 ```sh
-multica issue comment add "$MULTICA_ISSUE_ID" --content-stdin < "${TMPDIR:-/tmp}/ai-wiki-review-comment-$run.md"
-multica issue status "$MULTICA_ISSUE_ID" done --no-start
+multica issue comment add <issue-uuid> --content-stdin < "${TMPDIR:-/tmp}/ai-wiki-review-comment-$run.md"
+multica issue status <issue-uuid> done --no-start
 ```
 
 ## 5. Blocked

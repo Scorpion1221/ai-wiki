@@ -82,9 +82,10 @@ draft                              (transient pre-audit process/context only)
 stale or deprecated               (history only)
 ```
 
-Without `stale_after`, freshness is `unspecified` until 90 days after `generated.at` and `stale`
-from then on (`freshness_basis: default`). The default never makes a concept `fresh`; only a
-declared `stale_after` does. For commercial metrics, experiment winners, and released/live
+Without `stale_after`, freshness is `unspecified` until 180 days after `generated.at` for
+`Decision`/`Contract`/`Data Source`/`Hub` (90 days otherwise) and `stale` from then on
+(`freshness_basis: default`). The default never makes a concept `fresh`; only a declared
+`stale_after` does. For commercial metrics, experiment winners, and released/live
 claims, fail closed unless the concept is stable, fresh, `verification_current: true`, and
 backed by a source that proves that exact boundary.
 

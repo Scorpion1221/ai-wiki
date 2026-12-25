@@ -2995,3 +2995,91 @@ def test_review_early_reason_handles_workspace_archive_http400_resume_and_save_e
     code, end_clr = wiki(capsys, "review", "end", "--run", "AUD-END-CLR", "--state-dir", state)
     assert code == 0 and end_clr["lease"]["released"] is True, end_clr
     assert "active_fault" not in json.loads(clr_path.read_text(encoding="utf-8"))
+
+    # R2-1: If DELETE /maint/lease/auditor fails during `review end --early-reason`, keep active_fault
+    # and the current-<bundle>.json pointer intact so retrying `review end --early-reason` after recovery works.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-DEL", "--max", 10, "--state-dir", state)[0] == 0
+    del_path = review_cli._folder(state, "AUD-DEL") / "review.json"
+    ptr_path = review_cli._pointer(state, "kb-a")
+    assert ptr_path.is_file()
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog answered 524", status=524)) if r == "/audit/backlog"
+        else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    # First end attempt: DELETE /maint/lease/auditor hits 524 during the same outage.
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("DELETE /maint/lease/auditor answered 524", status=524))
+        if m == "DELETE" and r == "/maint/lease/auditor" else real_call(m, r, **kw))
+    code, end_fail = wiki(capsys, "review", "end", "--run", "AUD-DEL", "--early-reason", "writer 524",
+                          "--state-dir", state)
+    assert code == 0 and end_fail["lease"]["released"] is False, end_fail
+    saved_del = json.loads(del_path.read_text(encoding="utf-8"))
+    assert saved_del["active_fault"]["verb"] == "end" and saved_del["active_fault"]["status"] == 524
+    assert len(saved_del["faults"]) == 2
+    assert ptr_path.is_file() and json.loads(ptr_path.read_text(encoding="utf-8"))["run"] == "AUD-DEL"
+    # Second attempt with a local USAGE DELETE error (status=None): still keeps existing active_fault & pointer.
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("local config error", review_cli.USAGE, status=None))
+        if m == "DELETE" and r == "/maint/lease/auditor" else real_call(m, r, **kw))
+    code, end_usage = wiki(capsys, "review", "end", "--run", "AUD-DEL", "--early-reason", "writer 524",
+                           "--state-dir", state)
+    assert code == 0 and end_usage["lease"]["released"] is False, end_usage
+    saved_del2 = json.loads(del_path.read_text(encoding="utf-8"))
+    assert saved_del2["active_fault"]["status"] == 524 and len(saved_del2["faults"]) == 2
+    assert ptr_path.is_file()
+    # Writer recovers: retrying `review end --early-reason` succeeds, clears active_fault, and unlinks pointer!
+    monkeypatch.setattr(maint, "_call", real_call)
+    code, end_retry = wiki(capsys, "review", "end", "--run", "AUD-DEL", "--early-reason", "writer 524",
+                           "--state-dir", state)
+    assert code == 0 and end_retry["lease"]["released"] is True and M.active_lease(gate.writer, "auditor") is None
+    assert "active_fault" not in json.loads(del_path.read_text(encoding="utf-8"))
+    assert not ptr_path.exists()
+
+    # R2-2: Read-only state filesystem (both _save and pointer.unlink raise OSError) still exits 0 and releases lease.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-RO2", "--max", 10, "--state-dir", state)[0] == 0
+    monkeypatch.setattr(maint, "_call", lambda m, r, **kw: (_ for _ in ()).throw(
+        maint.MaintError("GET /audit/backlog answered 502 Bearer ghp_1234567890abcdef1234567890abcdef1234", status=502))
+        if r == "/audit/backlog" else real_call(m, r, **kw))
+    assert wiki(capsys, "review", "next", "--state-dir", state)[0] == 1
+    monkeypatch.setattr(maint, "_call", real_call)
+    ro2_saved = json.loads((review_cli._folder(state, "AUD-RO2") / "review.json").read_text(encoding="utf-8"))
+    assert "ghp_1234567890abcdef1234567890abcdef1234" not in ro2_saved["active_fault"]["error"]
+    real_unlink = Path.unlink
+
+    def fail_ptr_unlink(self, *args, **kwargs):
+        if self == review_cli._pointer(state, "kb-a"):
+            raise OSError("read-only pointer fs")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(review_cli, "_save", lambda *a, **kw: (_ for _ in ()).throw(OSError("read-only fs")))
+    monkeypatch.setattr(Path, "unlink", fail_ptr_unlink)
+    try:
+        code, end_ro2 = wiki(capsys, "review", "end", "--run", "AUD-RO2", "--early-reason", "writer 502",
+                             "--state-dir", state)
+    finally:
+        monkeypatch.setattr(review_cli, "_save", real_save)
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert code == 0 and end_ro2["lease"]["released"] is True and M.active_lease(gate.writer, "auditor") is None
+
+    # R2-3: Post-commit best-effort workspace.pull archive error (TarError) does not turn committed submit into exit 1.
+    # Also verify WAIO-10788 exact English excuse is blocked as non_fault_excuse.
+    assert wiki(capsys, "review", "begin", "--run", "AUD-PULL", "--max", 10, "--state-dir", state)[0] == 0
+    code, ref_en = wiki(
+        capsys, "review", "end", "--run", "AUD-PULL",
+        "--early-reason", "Current agent execution budget exhausted before concept review limit",
+        "--state-dir", state,
+    )
+    assert code == 2 and ref_en["detail"]["code"] == "early_reason_unverified"
+    assert ref_en["detail"]["reason_rejected"] == "non_fault_excuse"
+    code, t_pull = wiki(capsys, "review", "next", "--state-dir", state)
+    assert code == 0, t_pull
+    assert wiki(capsys, "review", "verdict", t_pull["path"], "unverified", "--note", "p", "--state-dir", state)[0] == 0
+    monkeypatch.setattr(workspace, "pull", lambda *a, **kw: (_ for _ in ()).throw(tarfile.ReadError("truncated gzip")))
+    code, sub_pull = wiki(capsys, "review", "submit", "--state-dir", state)
+    monkeypatch.setattr(workspace, "pull", real_pull)
+    assert code == 0 and len(sub_pull["reviews"]) == 1 and sub_pull["pending"] == 0, sub_pull
+    pull_rec = json.loads((review_cli._folder(state, "AUD-PULL") / "review.json").read_text(encoding="utf-8"))
+    pull_rec["concepts_done"] = "deadline"
+    pull_rec["triage_done"] = "deadline"
+    (review_cli._folder(state, "AUD-PULL") / "review.json").write_text(json.dumps(pull_rec), encoding="utf-8")
+    assert wiki(capsys, "review", "end", "--run", "AUD-PULL", "--state-dir", state)[0] == 0

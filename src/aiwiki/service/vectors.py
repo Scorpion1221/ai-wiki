@@ -17,6 +17,8 @@ import json
 import math
 import os
 import re
+import struct
+import sys
 import threading
 import time
 import unicodedata
@@ -25,6 +27,7 @@ import urllib.request
 from array import array
 from collections import Counter, OrderedDict
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,6 +63,17 @@ _SERIES_DATE_RE = re.compile(
     r"(?:-([a-z]{2,6}-\d{1,6}))?$"
 )
 _PRE_DATE_TICKET_RE = re.compile(r"-([a-z]{2,5}-\d{4,6})$")
+_PRODUCTION_PATROL_RE = re.compile(r"(?:^|-)production-patrol(?:$|-)")
+_READOUT_POST_DUR_RE = re.compile(
+    r"^(.+-(?:readout|production-patrol)|readout|production-patrol)"
+    r"-(?:\d+[hd]|day(\d+)-day(\d+)|day\d+|first-day)$"
+)
+_READOUT_PRE_DUR_RE = re.compile(
+    r"-(?:(\d+[hd])|day(\d+)-day(\d+)|day\d+|first-day)"
+    r"(?=-(?:readout|production-patrol)(?:$|-))"
+)
+_READOUT_TRAILING_INT_RE = re.compile(r"(?:^|-)\d+$")
+_READOUT_TRAILING_RANGE_RE = re.compile(r"(?:^|-)(?:(?:\d+[hd]?|day\d+|first-day)-to|day\d+|first-day)$")
 _QUERY_DATE_RE = re.compile(
     r"(?:"
     r"(?<![0-9])20\d{2}[-/.](?:1[0-2]|0?[1-9])(?:[-/.](?:3[01]|[12]\d|0?[1-9]))?(?![0-9])"
@@ -232,18 +246,54 @@ class _Index:
         return self.matrix
 
 
+_BIN_MAGIC = b"AWVEC001"
+_BIN_HEADER = struct.Struct("<8sI")
+_BIN_SHA_BYTES = 32
+_BIN_LOAD_CHUNK_RECS = 4096
+_BIN_NORM_MIN = 0.99
+_BIN_NORM_MAX = 1.01
+
+
+def _encode_bin_record(sha: str, vec: array, dims: int) -> bytes | None:
+    if (
+        not isinstance(sha, str)
+        or len(sha) != _BIN_SHA_BYTES * 2
+        or not isinstance(vec, array)
+        or vec.typecode != "f"
+        or len(vec) != dims
+    ):
+        return None
+    try:
+        digest = bytes.fromhex(sha)
+    except ValueError:
+        return None
+    if len(digest) != _BIN_SHA_BYTES:
+        return None
+    if sys.byteorder == "little":
+        raw_vec = vec.tobytes()
+    else:
+        raw_vec = np.frombuffer(vec, dtype=np.float32).astype("<f4").tobytes()
+    if len(raw_vec) != dims * 4:
+        return None
+    return digest + raw_vec
+
+
 class Store:
     """The vector side of one bundle path: a disk cache shared by every snapshot, and the index of
     the newest snapshot it was asked about. Thread-safe; one builder at a time, always working on
     the newest index, so a pull during a build never embeds a chunk twice.
 
-    The cache file holds exactly the current index's vectors once a build completes (it is
-    rewritten atomically, so it never grows with history); an unwritable cache directory only
-    means the vectors live in memory until the next restart."""
+    The cache file uses a fixed-width binary format (``.vec``) holding exactly the current index's
+    vectors once a build completes (rewritten atomically, so it never grows with history); legacy
+    ``.jsonl`` caches are migrated transparently on startup without deleting the ``.jsonl`` file so
+    rollbacks remain safe. An unwritable cache directory only means the vectors live in memory until
+    the next restart."""
 
     def __init__(self, config: Settings, bundle: Path):
         self.config = config
-        self.path = config.cache_dir / f"{_sha(str(bundle.resolve()))[:12]}-{config.tag}.jsonl"
+        stem = f"{_sha(str(bundle.resolve()))[:12]}-{config.tag}"
+        self.path = config.cache_dir / f"{stem}.vec"
+        self.legacy_path = config.cache_dir / f"{stem}.jsonl"
         self.lock = threading.Lock()
         self.cache: dict[str, array] = {}
         self.index: _Index | None = None
@@ -259,29 +309,152 @@ class Store:
         self.queries: OrderedDict[str, array] = OrderedDict()
         self._load()
 
-    def _load(self) -> None:
+    def _load_bin(self) -> bool:
+        dims = self.config.dims
+        rec_size = _BIN_SHA_BYTES + dims * 4
+        dt = np.dtype([("sha", f"V{_BIN_SHA_BYTES}"), ("vec", "<f4", (dims,))])
+        chunk_bytes = rec_size * _BIN_LOAD_CHUNK_RECS
         try:
-            raw = self.path.read_bytes()
+            with open(self.path, "rb") as f:
+                hdr = f.read(_BIN_HEADER.size)
+                if len(hdr) != _BIN_HEADER.size:
+                    return False
+                magic, file_dims = _BIN_HEADER.unpack(hdr)
+                if magic != _BIN_MAGIC or file_dims != dims:
+                    return False
+                while True:
+                    buf = f.read(chunk_bytes)
+                    if not buf:
+                        break
+                    n_recs = len(buf) // rec_size
+                    if n_recs == 0:
+                        break  # torn trailing bytes (< 1 full record)
+                    usable = memoryview(buf)[: n_recs * rec_size]
+                    recs = np.frombuffer(usable, dtype=dt, count=n_recs)
+                    vecs = recs["vec"]
+                    finite = np.isfinite(vecs).all(axis=1)
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        norms = np.linalg.norm(vecs, axis=1)
+                    valid = finite & (norms > _BIN_NORM_MIN) & (norms < _BIN_NORM_MAX)
+                    native_vecs = (
+                        np.ascontiguousarray(vecs, dtype=np.float32) if sys.byteorder != "little" else vecs
+                    )
+                    shas = recs["sha"]
+                    for i in np.flatnonzero(valid):
+                        idx = int(i)
+                        arr = array("f")
+                        arr.frombytes(native_vecs[idx].tobytes())
+                        self.cache[bytes(shas[idx]).hex()] = arr
+                    if len(buf) < chunk_bytes:
+                        break
         except OSError:
-            return
-        complete, _sep, _torn = raw.rpartition(b"\n")  # a torn last line after a crash is dropped
-        for line in complete.decode("utf-8", "replace").splitlines():
-            try:
-                row = json.loads(line)
-                vec = _unit(row["v"])
-                sha = row["s"]
-            except (ValueError, KeyError, TypeError):
-                continue
-            if vec is not None and len(vec) == self.config.dims and isinstance(sha, str):
-                self.cache[sha] = vec
+            return False
+        return True
 
-    def _append(self, rows: list[tuple[str, array]]) -> None:
+    def _load_jsonl(self) -> bool:
+        dims = self.config.dims
+        try:
+            with open(self.legacy_path, "rb") as f:
+                for raw_line in f:
+                    if not raw_line.endswith(b"\n"):
+                        continue  # a torn last line after a crash is dropped
+                    try:
+                        row = json.loads(raw_line)
+                        sha = row["s"]
+                        raw_v = row["v"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if not isinstance(sha, str) or not isinstance(raw_v, list) or len(raw_v) != dims:
+                        continue
+                    try:
+                        arr = np.asarray(raw_v, dtype=np.float64)
+                    except (TypeError, ValueError):
+                        continue
+                    if arr.ndim != 1 or arr.shape[0] != dims or not np.isfinite(arr).all():
+                        continue
+                    norm = float(np.linalg.norm(arr))
+                    if not norm or not math.isfinite(norm):
+                        continue
+                    unit = array("f")
+                    unit.frombytes((arr / norm).astype(np.float32).tobytes())
+                    self.cache[sha] = unit
+        except OSError:
+            return False
+        return True
+
+    def _write_bin_atomic(self, items: dict[str, array]) -> None:
+        dims = self.config.dims
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write("".join(json.dumps({"s": sha, "v": [round(x, 6) for x in vec]}) + "\n"
-                                for sha, vec in rows))
+            with open(tmp, "wb") as f:
+                f.write(_BIN_HEADER.pack(_BIN_MAGIC, dims))
+                for sha, vec in items.items():
+                    rec = _encode_bin_record(sha, vec, dims)
+                    if rec is not None:
+                        f.write(rec)
+            os.replace(tmp, self.path)
             self.disk_error = None
+        except OSError as exc:
+            self.disk_error = _why(exc)
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+    def _load(self) -> None:
+        vec_stat = None
+        legacy_stat = None
+        with suppress(OSError):
+            vec_stat = self.path.stat()
+        with suppress(OSError):
+            legacy_stat = self.legacy_path.stat()
+
+        vec_ok = self._load_bin() if vec_stat is not None else False
+        need_legacy = legacy_stat is not None and (
+            not vec_ok or vec_stat is None or legacy_stat.st_mtime_ns > vec_stat.st_mtime_ns
+        )
+        if need_legacy:
+            self._load_jsonl()
+            if self.cache:
+                self._write_bin_atomic(self.cache)
+
+    def _append(self, rows: list[tuple[str, array]]) -> None:
+        if not rows:
+            return
+        dims = self.config.dims
+        rec_size = _BIN_SHA_BYTES + dims * 4
+        payload = bytearray()
+        for sha, vec in rows:
+            rec = _encode_bin_record(sha, vec, dims)
+            if rec is not None:
+                payload.extend(rec)
+        if not payload:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            need_init = True
+            if self.path.is_file():
+                with open(self.path, "r+b") as f:
+                    hdr = f.read(_BIN_HEADER.size)
+                    if len(hdr) == _BIN_HEADER.size:
+                        magic, file_dims = _BIN_HEADER.unpack(hdr)
+                        if magic == _BIN_MAGIC and file_dims == dims:
+                            f.seek(0, os.SEEK_END)
+                            size = f.tell()
+                            if size >= _BIN_HEADER.size:
+                                rem = (size - _BIN_HEADER.size) % rec_size
+                                if rem:
+                                    f.truncate(size - rem)
+                                    f.seek(0, os.SEEK_END)
+                                f.write(payload)
+                                need_init = False
+            if need_init:
+                with self.lock:
+                    snapshot_cache = dict(self.cache)
+                for sha, vec in rows:
+                    snapshot_cache[sha] = vec
+                self._write_bin_atomic(snapshot_cache)
+            else:
+                self.disk_error = None
         except OSError as exc:
             self.disk_error = _why(exc)
 
@@ -292,15 +465,7 @@ class Store:
                 return
             keep = {sha: self.cache[sha] for sha in index.shas if sha in self.cache}
             self.cache = keep
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                for sha, vec in keep.items():
-                    f.write(json.dumps({"s": sha, "v": [round(x, 6) for x in vec]}) + "\n")
-            os.replace(tmp, self.path)
-            self.disk_error = None
-        except OSError as exc:
-            self.disk_error = _why(exc)
+        self._write_bin_atomic(keep)
 
     def ensure(self, key: object, concepts, restart: bool = True) -> _Index:
         """The index for snapshot ``key`` (its (path, title, description, body) concepts), starting
@@ -373,16 +538,15 @@ class Store:
                     time.sleep(min(60, 2 ** failures))
                     continue
                 failures = 0
-                rows = []
+                rows = [(index.shas[i], vec) for i, vec in zip(part, vectors, strict=True)]
+                self._append(rows)
                 with self.lock:
                     for i, vec in zip(part, vectors, strict=True):
                         sha = index.shas[i]
                         self.cache[sha] = vec
-                        rows.append((sha, vec))
                         if i in index.pending:
                             index.vectors[i] = vec  # before leaving pending: rank reads vectors once pending is empty
                             del index.pending[i]
-                self._append(rows)
                 index.error = None
         finally:
             with self.lock:
@@ -508,9 +672,12 @@ def _valid_range_end(start: datetime.date, end_part: str | None) -> bool:
 def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | None:
     """Return ``((directory, normalized_base), stripped_ticket_tokens)`` for a dated snapshot path.
 
-    Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``) and
-    surrounding issue-ticket suffixes while preserving ``-cohort`` and leaving HTTP status or
-    non-ticket slugs untouched. Returns ``None`` for non-dated or invalid-date paths.
+    Strips valid calendar ``YYYY-MM-DD`` (or ``-to-...`` range / single-day ``-HHMM``),
+    surrounding issue-ticket suffixes, and readout/production-patrol-adjacent
+    ``-Nh``/``-Nd``/``-dayN``/``-dayN-dayM`` (ascending)/``-first-day`` elapsed-duration tokens
+    while preserving ``-cohort`` and leaving non-readout windows, ``-to-``/cross-unit/descending
+    ranges, HTTP status, or non-ticket slugs untouched. Returns ``None`` for non-dated or
+    invalid-date paths.
     """
     if not path.endswith(".md"):
         return None
@@ -531,6 +698,20 @@ def dated_series_info(path: str) -> tuple[tuple[str, str], tuple[str, ...]] | No
     if pre_match:
         tickets.append(pre_match.group(1))
         prefix = prefix[: pre_match.start()]
+    if "readout" in prefix or _PRODUCTION_PATROL_RE.search(prefix):
+        post = _READOUT_POST_DUR_RE.match(prefix)
+        if post:
+            if post.group(2) is None or int(post.group(3)) >= int(post.group(2)):
+                prefix = post.group(1)
+        else:
+            pre = _READOUT_PRE_DUR_RE.search(prefix)
+            if pre:
+                head = prefix[: pre.start()]
+                blocked = bool(_READOUT_TRAILING_RANGE_RE.search(head)) or (
+                    pre.group(1) is not None and bool(_READOUT_TRAILING_INT_RE.search(head))
+                )
+                if not blocked and (pre.group(2) is None or int(pre.group(3)) >= int(pre.group(2))):
+                    prefix = head + prefix[pre.end() :]
     if not prefix:
         return None
     base = prefix + (cohort or "")

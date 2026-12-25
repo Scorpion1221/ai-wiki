@@ -101,6 +101,7 @@ def embedder(tmp_path, monkeypatch):
     V._stores.clear()
     yield e
     e.server.shutdown()
+    e.server.server_close()
     V._stores.clear()
 
 
@@ -242,6 +243,7 @@ def test_a_search_never_waits_for_chunk_embedding(tmp_path, embedder) -> None:
     assert time.monotonic() - started < 0.5
     assert retrieval["mode"] == "lexical" and "being built" in retrieval["reason"]
     assert [r["path"] for r in rows] == [r["path"] for r in B._lexical_search_page(root, "needle", 10)[0]]
+    _builder_idle(root)  # let the slow 1s background build finish before fixture teardown closes the server
 
 
 def test_chunk_vectors_are_cached_on_disk_and_only_changes_are_embedded(tmp_path, embedder) -> None:
@@ -268,9 +270,9 @@ def test_a_torn_cache_line_is_embedded_again(tmp_path, embedder) -> None:
     root = _bundle(tmp_path / "kb")
     _ready(root)
     _builder_idle(root)  # the compaction that ends the build rewrites the file: tear it afterwards
-    cache = next((tmp_path / "embed-cache").glob("*.jsonl"))
-    lines = cache.read_text(encoding="utf-8").splitlines()
-    cache.write_text("\n".join(lines[:-1] + [lines[-1][:20]]) + "\n", encoding="utf-8")
+    cache = next((tmp_path / "embed-cache").glob("*.vec"))
+    raw = cache.read_bytes()
+    cache.write_bytes(raw[:-10])  # truncate the final fixed-width vector record mid-write
 
     V._stores.clear()
     embedder.requests.clear()
@@ -463,8 +465,10 @@ def test_the_cache_keeps_only_current_chunks(tmp_path, embedder) -> None:
         _ready(root)
     _builder_idle(root)  # compaction runs when the builder finishes
 
-    cache = next((tmp_path / "embed-cache").glob("*.jsonl"))
-    assert len(cache.read_text(encoding="utf-8").splitlines()) == 3
+    cache = next((tmp_path / "embed-cache").glob("*.vec"))
+    rec_size = V._BIN_SHA_BYTES + DIMS * 4
+    payload_bytes = len(cache.read_bytes()) - V._BIN_HEADER.size
+    assert payload_bytes == 3 * rec_size
 
 
 def test_total_counts_every_lexical_match_whatever_the_embedder_does(tmp_path, embedder) -> None:
@@ -643,6 +647,7 @@ def test_the_warmer_leaves_a_builder_that_gave_up_to_the_next_search(tmp_path, e
         while len(embedder.requests) == asked:              # a search restarts the build
             assert time.monotonic() < end
             time.sleep(0.01)
+        _builder_idle(root)                                  # let the restarted builder give up while sleep is mocked
 
 
 def test_rank_matches_a_reference_scan_and_builds_the_matrix_once(tmp_path, embedder) -> None:
@@ -974,3 +979,144 @@ def test_fuse_never_buries_exact_identifier_l1_behind_100_vector_only_pages() ->
         multipliers=mults,
     )
     assert prose_ranked[0] == vector_only[0]
+
+
+def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safely() -> None:
+    """2026-12-15 (0.3.70): group -dayN, -first-day, -Nh, and -Nd readout siblings into one
+    dated series for search de-crowding without colliding non-readout metric windows or ranges."""
+    # Pre-readout -first-day + -dayN
+    s1 = "experiments/whiteboard-tutor-review-invite-ab-first-day-readout-2026-12-02.md"
+    s2 = "experiments/whiteboard-tutor-review-invite-ab-day3-readout-2026-12-04.md"
+    s3 = "experiments/whiteboard-tutor-review-invite-ab-day13-readout-2026-12-14.md"
+    assert V.dated_series_info(s1) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+    assert V.dated_series_info(s2) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+    assert V.dated_series_info(s3) == (("experiments", "whiteboard-tutor-review-invite-ab-readout"), ())
+
+    # Mixed -17h and -dayN with pre-date ticket preserved
+    p1 = "experiments/ios-weekly-price-test-17h-readout-waio-7078-2026-12-11.md"
+    p2 = "experiments/ios-weekly-price-test-day4-readout-waio-7436-2026-12-14.md"
+    assert V.dated_series_info(p1) == (("experiments", "ios-weekly-price-test-readout"), ("waio-7078",))
+    assert V.dated_series_info(p2) == (("experiments", "ios-weekly-price-test-readout"), ("waio-7436",))
+
+    # Post-readout -dayN, -Nh, -Nd, -first-day
+    assert V.dated_series_info("experiments/plugin-autogrammar-readout-day4-2026-11-24.md") == (
+        ("experiments", "plugin-autogrammar-readout"), ()
+    )
+    assert V.dated_series_info("experiments/plugin-autogrammar-readout-day7-2026-11-27.md") == (
+        ("experiments", "plugin-autogrammar-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-24h-2026-11-22.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-7d-2026-11-29.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-lp-readout-first-day-2026-11-21.md") == (
+        ("experiments", "web-lp-readout"), ()
+    )
+
+    # Metrics readout uniting first-day with subsequent daily readouts
+    m1 = "metrics/meta-ios-012-auto-campaigns-first-day-readout-waio-5900-2026-12-03.md"
+    m2 = "metrics/meta-ios-012-auto-campaigns-readout-2026-12-04.md"
+    assert V.dated_series_info(m1) == (("metrics", "meta-ios-012-auto-campaigns-readout"), ("waio-5900",))
+    assert V.dated_series_info(m2) == (("metrics", "meta-ios-012-auto-campaigns-readout"), ())
+
+    # Numeric campaign ID before -dayN-readout still strips -dayN
+    assert V.dated_series_info("experiments/meta-ios-012-day3-readout-2026-12-05.md") == (
+        ("experiments", "meta-ios-012-readout"), ()
+    )
+
+    # Ascending -dayN-dayM ranges normalize cleanly (0.3.82)
+    assert V.dated_series_info("experiments/humanizer-en-flywheel-v2-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "humanizer-en-flywheel-v2-readout"), ()
+    )
+    assert V.dated_series_info(
+        "experiments/detector-v84-prod-ab-day4-day6-readout-fallback-guardrail-waio-7783-2026-12-16.md"
+    ) == (("experiments", "detector-v84-prod-ab-readout-fallback-guardrail"), ("waio-7783",))
+    assert V.dated_series_info("experiments/foo-readout-day2-day3-2026-12-09.md") == (
+        ("experiments", "foo-readout"), ()
+    )
+
+    # Production patrol chains normalize -Nh/-dayN/-dayN-dayM alongside readout (0.3.82)
+    pp1 = "experiments/writing-topup-v4-and-limit-retention-11h-production-patrol-waio-7268-2026-12-11.md"
+    pp2 = "experiments/writing-topup-v4-and-limit-retention-day2-production-patrol-waio-7268-2026-12-12.md"
+    pp3 = "experiments/writing-topup-v4-and-limit-retention-day3-production-patrol-waio-7268-2026-12-13.md"
+    pp4 = "experiments/writing-topup-v4-and-limit-retention-day4-day5-production-patrol-waio-7268-2026-12-15.md"
+    for pp in (pp1, pp2, pp3, pp4):
+        assert V.dated_series_info(pp) == (
+            ("experiments", "writing-topup-v4-and-limit-retention-production-patrol"), ("waio-7268",)
+        )
+    assert V.dated_series_info("experiments/foo-production-patrol-day2-day3-2026-12-12.md") == (
+        ("experiments", "foo-production-patrol"), ()
+    )
+
+    # Negative guards: fractional -2-2d, -to-/cross-unit/descending/triple ranges,
+    # non-adjacent tokens, substring trap reproduction-patrol, and non-readout metric windows MUST NOT collapse.
+    assert V.dated_series_info("experiments/web-checkout-2-2d-readout-2026-11-16.md") == (
+        ("experiments", "web-checkout-2-2d-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day5-day2-readout-2026-12-09.md") == (
+        ("experiments", "foo-day5-day2-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-readout-day5-day2-2026-12-09.md") == (
+        ("experiments", "foo-readout-day5-day2"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-day2-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-day2-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-day2-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-reproduction-patrol-2026-12-09.md") == (
+        ("experiments", "foo-day2-reproduction-patrol"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-extra-production-patrol-2026-12-09.md") == (
+        ("experiments", "foo-day2-extra-production-patrol"), ()
+    )
+    assert V.dated_series_info("metrics/ios-new-user-orders-day0-day7-pay-rate-waio-7839-2026-12-12.md") == (
+        ("metrics", "ios-new-user-orders-day0-day7-pay-rate"), ("waio-7839",)
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-12h-to-24h-readout-2026-12-09.md") == (
+        ("experiments", "foo-12h-to-24h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-24h-to-day2-readout-2026-12-09.md") == (
+        ("experiments", "foo-24h-to-day2-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-1d-to-day3-readout-2026-12-09.md") == (
+        ("experiments", "foo-1d-to-day3-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day1-to-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day1-to-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/foo-day2-48h-readout-2026-12-09.md") == (
+        ("experiments", "foo-day2-48h-readout"), ()
+    )
+    assert V.dated_series_info("experiments/tutor-3d-24h-readout-2026-12-01.md") == (
+        ("experiments", "tutor-3d-readout"), ()
+    )
+    assert V.dated_series_info("experiments/web-wt-3d-model-readout-2026-12-01.md") == (
+        ("experiments", "web-wt-3d-model-readout"), ()
+    )
+    assert V.dated_series_info("experiments/detector-readout-7d-cancel-2026-12-01.md") == (
+        ("experiments", "detector-readout-7d-cancel"), ()
+    )
+    assert V.dated_series_info("metrics/retention-7d-2026-12-01.md") != (
+        V.dated_series_info("metrics/retention-30d-2026-12-01.md")
+    )
+
+    # End-to-end fuse de-crowding across -dayN/-first-day siblings and production-patrol siblings
+    overview = "features/whiteboard-tutor-review-invite-overview.md"
+    ranked = V.fuse([s3, s2, s1, overview], set(), [s3, s2, s1, overview], "tutor review invite")
+    assert ranked[0] == s3
+    assert ranked.index(overview) < ranked.index(s2) < ranked.index(s1)
+
+    launch = "experiments/writing-topup-v4-and-limit-retention-production-launch-waio-7268-2026-12-10.md"
+    ranked_pp = V.fuse([pp4, pp3, pp2, pp1, launch], set(), [pp4, pp3, pp2, pp1, launch], "writing topup v4")
+    assert ranked_pp[0] == pp4
+    assert ranked_pp.index(launch) < ranked_pp.index(pp3) < ranked_pp.index(pp2)
+    # Explicit ticket query bypasses de-crowding on the matching waio-7268 patrol snapshots
+    ranked_ticket = V.fuse([pp4, pp3, pp2, launch], set(), [pp4, pp3, pp2, launch], "WAIO-7268 patrol")
+    assert ranked_ticket[:3] == [pp4, pp3, pp2]
