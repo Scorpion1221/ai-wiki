@@ -96,7 +96,7 @@ _LOOP_GUARD_MAX_SAMPLES = 20
 _NOTE_TEMPLATE_RULES = (
     (re.compile(r"https?://\S+"), "<URL>"),
     (re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]{1,9}-\d+(?:-\d+)?(?![A-Za-z0-9_])"), "<ISSUE>"),
-    (re.compile(r"(?<![A-Za-z0-9_])(?:[a-z0-9]+-)*batch-\d{4}-?\d{2}-?\d{2}(?:-[0-9a-f]{4,8}-\d+|-)?(?![A-Za-z0-9_])",
+    (re.compile(r"(?<![A-Za-z0-9_-])(?:[a-z0-9_]+-)*batch-\d{4}-?\d{2}-?\d{2}(?:-[0-9a-f]{4,8}-\d+|-)?(?![A-Za-z0-9_])",
                 re.I), "<SRC>"),
     (re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{4}-\d{2}(?![A-Za-z0-9_])"), "<SRC>"),
     (re.compile(r"(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?(?![A-Za-z0-9_])"),
@@ -1096,11 +1096,13 @@ def _float_ts(value: object) -> float | None:
 
 
 def _note_template(note: str) -> str:
-    """Normalize variable tokens (IDs, batches, dates, SHAs, numbers, paths) so repeated
-    script-generated verdict notes collapse to a single comparable template."""
+    """Redact secrets first, then normalize variable tokens (IDs, batches, dates, SHAs, numbers,
+    paths) so repeated script-generated verdict notes collapse safely without leaking secrets."""
     text = (note or "").strip()
     if not text:
         return ""
+    redacted, _ = secrets.redact(text)
+    text = failure_runtime.redact(redacted)
     for pattern, placeholder in _NOTE_TEMPLATE_RULES:
         text = pattern.sub(placeholder, text)
     return " ".join(text.split())
@@ -1237,7 +1239,6 @@ def _record_verdict_telemetry(state: dict, *, phase: str, target: str, note: str
         f"repeated {phase} verdict note template ({matches}x in this run); inspect each item individually and write "
         "item-specific evidence notes rather than running templated/scripted loops"
     )
-    print(f"ai-wiki: warning: {warning}", file=sys.stderr)
     return [warning]
 
 
@@ -1263,7 +1264,7 @@ def _loop_guard_summary(state: dict) -> dict | None:
                 continue
             counts = collections.Counter(v for v in phase_map.values() if isinstance(v, str) and v)
             for tpl, cnt in counts.items():
-                if cnt >= NOTE_TEMPLATE_WARN_AT:
+                if NOTE_TEMPLATE_WARN_AT > 0 and cnt >= NOTE_TEMPLATE_WARN_AT:
                     repeated.append({"phase": phase, "count": cnt, "template": _clean_error(tpl, limit=120)})
     repeated.sort(key=lambda row: (-row["count"], row["phase"], row["template"]))
     samples = raw.get("samples") if isinstance(raw.get("samples"), list) else []
@@ -2136,13 +2137,24 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
             code, result = end(state_dir, selected, a.run, early_reason=a.early_reason)
     except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS, ValueError) as exc:
         code = FAILED if isinstance(exc, (*_RUNTIME_ERRORS, ValueError)) else exc.code
+        detail = getattr(exc, "detail", None)
+        if (
+            isinstance(detail, dict)
+            and detail.get("code") == "rapid_verdict_loop"
+            and not maint._same_stream(sys.stdout, sys.stderr)
+        ):
+            print(f"ai-wiki: {exc}", file=sys.stderr)
         if a.json:
-            detail = getattr(exc, "detail", None)
-            if isinstance(detail, dict) and detail.get("code") == "rapid_verdict_loop":
-                print(f"ai-wiki: {exc}", file=sys.stderr)
             print(json.dumps({"error": str(exc), "detail": detail}, ensure_ascii=False))
             return code
         verb = f"{a.action} {a.triage_action}" if a.action == "triage" else a.action
         cli._fail(str(exc), help_command=f"ai-wiki review {verb} --help", code=code)
     maint._print(result, a.json, f"triage_{a.triage_action}" if a.action == "triage" else a.action)
+    if (
+        isinstance(result, dict)
+        and result.get("warnings")
+        and not maint._same_stream(sys.stdout, sys.stderr)
+    ):
+        for warning in result["warnings"]:
+            print(f"ai-wiki: warning: {warning}", file=sys.stderr)
     return code

@@ -463,7 +463,7 @@ def test_review_end_surfaces_loop_guard_and_omits_when_clean(tmp_path: Path, cap
     )
     assert code == 0 and "loop_guard" not in end_clean
 
-    # Triggered run (1 rapid refusal + 3x repeated note with fake secret) -> redacted loop_guard in review end
+    # Triggered run: 1 rapid refusal + 3x repeated notes with hyphenated and non-hyphenated live-format secrets
     dirty_dir, _, _ = _seed_review_state(
         tmp_path / "dirty-end",
         run="RUN-END-DIRTY",
@@ -479,19 +479,27 @@ def test_review_end_surfaces_loop_guard_and_omits_when_clean(tmp_path: Path, cap
         capsys, "-b", "kb", "review", "verdict", "metrics/c1.md", "unverified",
         "--note", "too fast", "--state-dir", str(dirty_dir),
     )[0] == 2
-    secret_tok = "sk-live-1234567890abcdef1234567890"
+    slack_tok = "-".join(("xoxb", "1234567890", "1234567890", "AbCdEfGhIjKlMnOpQrStUvWx"))
+    gh_tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
     for idx, rel in enumerate(("metrics/c1.md", "metrics/c2.md", "metrics/c3.md")):
         clock["now"] = t0 + 10.0 + idx * 5.0
         assert _run_cli(
             capsys, "-b", "kb", "review", "verdict", rel, "unverified",
-            "--note", f"token {secret_tok} mentioned in PROJ-{100 + idx} without attribution",
+            "--note", f"leak {slack_tok} and {gh_tok} in PROJ-{100 + idx} without attribution",
             "--state-dir", str(dirty_dir),
         )[0] == 0
-    dirty_state = review_cli._load(dirty_dir, "kb")
-    dirty_state["pending"] = {}
-    dirty_state["concepts_done"] = "backlog_empty"
-    dirty_state["triage_done"] = "backlog_empty"
-    review_cli._save(dirty_dir, dirty_state)
+
+    # Verify secrets were redacted BEFORE persisting to review.json (loop_guard.templates/samples)
+    raw_saved = review_cli._load(dirty_dir, "kb")
+    lg_persisted = json.dumps(raw_saved["loop_guard"], ensure_ascii=False)
+    for secret_part in (slack_tok, "AbCdEfGhIjKlMnOpQrStUvWx", gh_tok):
+        assert secret_part not in lg_persisted
+    assert "<redacted" in lg_persisted
+
+    raw_saved["pending"] = {}
+    raw_saved["concepts_done"] = "backlog_empty"
+    raw_saved["triage_done"] = "backlog_empty"
+    review_cli._save(dirty_dir, raw_saved)
     code, end_dirty, _ = _run_cli(
         capsys, "-b", "kb", "review", "end", "--run", "RUN-END-DIRTY", "--state-dir", str(dirty_dir),
     )
@@ -499,7 +507,110 @@ def test_review_end_surfaces_loop_guard_and_omits_when_clean(tmp_path: Path, cap
     lg = end_dirty["loop_guard"]
     assert lg["rapid_refusals"] == 1 and lg["concept_rapid_refusals"] == 1
     assert lg["templated_notes"] == 1
-    assert secret_tok not in json.dumps(lg)
+    lg_json = json.dumps(lg, ensure_ascii=False)
+    for secret_part in (slack_tok, "AbCdEfGhIjKlMnOpQrStUvWx", gh_tok):
+        assert secret_part not in lg_json
+    assert "<redacted" in lg_json
+
+    # NOTE_TEMPLATE_WARN_AT <= 0 disables repeated_templates in _loop_guard_summary too
+    monkeypatch.setattr(review_cli, "NOTE_TEMPLATE_WARN_AT", 0)
+    disabled_summ = review_cli._loop_guard_summary(raw_saved)
+    assert disabled_summ is not None and disabled_summ["repeated_templates"] == []
+
+
+def test_stream_safety_merged_stderr_toon_stderr_triage_templates_and_linear_regex(
+    tmp_path: Path, capsys, monkeypatch,
+) -> None:
+    """R1-02 & R1-03: `--json 2>&1` stays valid JSON on exit-2 rapid refusal and exit-0 template warning;
+    non-`--json` TOON refusal mirrors to stderr when stdout is redirected; triage template warning works;
+    `_note_template` runs in linear time on long hyphenated strings."""
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+
+    # (1) `--json 2>&1` on rapid_verdict_loop refusal must remain valid single-object JSON (no stderr prefix)
+    sd_rapid, _, _ = _seed_review_state(
+        tmp_path / "merged-rapid",
+        run="RUN-MERGED-RAPID",
+        concepts={"metrics/a.md": "---\ntype: Metric\ntitle: A\n---\nA\n"},
+        taken_at=time.time(),
+    )
+    proc_merged_refusal = subprocess.run(
+        [
+            sys.executable, "-c",
+            "from aiwiki.cli.entry import main; import sys; "
+            "raise SystemExit(main(['-b', 'kb', 'review', 'verdict', 'metrics/a.md', 'verified', "
+            "'--note', 'fast', '--state-dir', sys.argv[1], '--json']))",
+            str(sd_rapid),
+        ],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+    )
+    assert proc_merged_refusal.returncode == 2
+    parsed_refusal = json.loads(proc_merged_refusal.stdout)
+    assert parsed_refusal["detail"]["code"] == "rapid_verdict_loop"
+
+    # (2) Non-`--json` TOON refusal mirrors to stderr when stdout is /dev/null (as `./tr >/dev/null` does)
+    st_r = review_cli._load(sd_rapid, "kb")
+    st_r["entries"]["metrics/a.md"]["taken_at"] = time.time()
+    review_cli._save(sd_rapid, st_r)
+    proc_toon = subprocess.run(
+        [
+            sys.executable, "-c",
+            "from aiwiki.cli.entry import main; import sys; "
+            "raise SystemExit(main(['-b', 'kb', 'review', 'verdict', 'metrics/a.md', 'verified', "
+            "'--note', 'fast', '--state-dir', sys.argv[1]]))",
+            str(sd_rapid),
+        ],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    assert proc_toon.returncode == 2
+    assert "automated verdict loops are forbidden" in proc_toon.stderr
+
+    # (3) `--json 2>&1` on exit-0 repeated-template warning stays valid JSON (and triage template warning fires)
+    t_old = time.time() - 60.0
+    sd_tpl, _, _ = _seed_review_state(
+        tmp_path / "merged-tpl",
+        run="RUN-MERGED-TPL",
+        triage_items={
+            "it_111111111111": {"a.md": "# A\n"},
+            "it_222222222222": {"b.md": "# B\n"},
+            "it_333333333333": {"c.md": "# C\n"},
+        },
+        taken_at=t_old,
+    )
+    # Seed 2 prior triage verdicts with the same template, then invoke 3rd via subprocess with stderr=STDOUT
+    st_tpl = review_cli._load(sd_tpl, "kb")
+    for iid in ("it_111111111111", "it_222222222222"):
+        review_cli._record_verdict_telemetry(st_tpl, phase="triage", target=iid, note="仅有状态变更，无新增结论。")
+    st_tpl["loop_guard"]["last_verdict"]["triage"]["at"] = t_old
+    review_cli._save(sd_tpl, st_tpl)
+
+    proc_merged_warn = subprocess.run(
+        [
+            sys.executable, "-c",
+            "from aiwiki.cli.entry import main; import sys; "
+            "raise SystemExit(main(['-b', 'kb', 'review', 'triage', 'verdict', 'it_333333333333', 'upheld', "
+            "'--note', '仅有状态变更，无新增结论。', '--state-dir', sys.argv[1], '--json']))",
+            str(sd_tpl),
+        ],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+    )
+    assert proc_merged_warn.returncode == 0
+    parsed_warn = json.loads(proc_merged_warn.stdout)
+    assert len(parsed_warn.get("warnings") or []) == 1 and "3x" in parsed_warn["warnings"][0]
+
+    # (4) Separate stderr on triage 3rd template warning DOES emit warning to stderr
+    monkeypatch.setattr(review_cli, "TRIAGE_MIN_DWELL_S", 1.0)
+    monkeypatch.setattr(review_cli, "_clock_ts", lambda: t_old + 100.0)
+    code, res_t, err_t = _run_cli(
+        capsys, "-b", "kb", "review", "triage", "verdict", "it_333333333333", "upheld",
+        "--note", "仅有状态变更，无新增结论。", "--state-dir", str(sd_tpl),
+    )
+    assert code == 0 and len(res_t.get("warnings") or []) == 1 and "warning:" in err_t.lower()
+
+    # (5) Linear-time regex guard on long hyphenated string (no quadratic backtracking)
+    start_m = time.monotonic()
+    out_tpl = review_cli._note_template("a-" * 5000 + "end")
+    elapsed_m = time.monotonic() - start_m
+    assert elapsed_m < 0.2 and out_tpl.endswith("end"), f"slow _note_template: {elapsed_m:.3f}s"
 
 
 def test_next_evidence_and_triage_next_persist_loop_guard_timestamps(tmp_path: Path, capsys, monkeypatch) -> None:
