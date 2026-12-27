@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.92 -->
+<!-- ai-wiki:version 0.3.93 -->
 
 # AI Wiki Auditor
 
@@ -139,12 +139,12 @@ Hold each to the evidence boundary:
 - okf-knowledge-curator's Signals are claims too. An alias stating a status, number, date or
   unsupported factual claim, or naming a different topic: delete it (corrected); keep a concept's
   own primary defining identifier grounded in cited evidence, and never mark a concept `corrected`
-  solely to trim a harmless search alias when every material claim is already supported. Unverified,
-  the note naming the evidence part: a `stale_after` on evidence with no date (a reading would read
-  fresh too long; one later than the date rule — +180d evergreen `Decision`/`Contract`/`Data Source`/`Hub`,
-  +30d dated readings/running experiments, +90d other types — is corrected to the earlier date); a
-  `description` past the body's latest state or its evidence boundary; a stable concept the body or
-  its evidence records as retired or superseded (the maintainer deprecates it). A missing alias or `stale_after` is no verdict.
+  solely to trim a harmless search alias when every material claim is already supported. `description`
+  is editable (not writer-restored): when body/cited sources already support the bounded facts and
+  `description` only overstates, generalizes or omits attribution/qualifiers, narrow `description` via
+  `corrected` (within +20% length and cited tokens); mark `unverified` only when it cannot be narrowed
+  cleanly (needs new evidence, contradicts `related`, or hits narrowing bounds). Unverified, naming the
+  evidence part: `stale_after` on undated evidence (later than +180d evergreen `Decision`/`Contract`/`Data Source`/`Hub`, +30d dated readings/running experiments, +90d other is corrected earlier); a stable concept recorded as retired/superseded. Missing alias/`stale_after` is no verdict.
 
 - **`type: Hub` navigation pages:** check each `derived_concept` target in `$WS`: every linked
   target must exist and its navigation summary must stay within the target's title, description
@@ -160,7 +160,7 @@ Hold each to the evidence boundary:
 - **verified**: every durable claim is supported and nothing in the evidence contradicts it.
 - **corrected**: some claim is unsupported or overstated and you can fix it by *narrowing*:
   delete it, weaken it ("merged" for "released"), or state the uncertainty in words. Edit the
-  concept in `$WS`, body and content keys only. Never add a number, date, URL, identifier or
+  concept in `$WS`, `body`, `description` and other content keys only. Never add a number, date, URL, identifier or
   link (`contradictions` included) that the concept or its cited evidence does not already
   hold, grow the body or a text key by more than 20%, add a key or list item, raise
   `confidence`, touch `contested`/`contradictions` or remove a hedge (§3.3): the writer downgrades
@@ -180,8 +180,7 @@ Hold each to the evidence boundary:
   evidence; never "fix" a concept by writing facts.
 
 `ai-wiki -b "$bundle" review verdict <path> verified --note "<which part supports which claims>"`:
-`corrected` takes your edit of `<path>` in `$WS` and puts the file back; `verified` and
-`unverified` refuse a file you edited (restore it first). Keep the note to two lines naming
+`corrected` pre-checks YAML and narrowing bounds (refusing violations with exit `2` while keeping your edit in `$WS` so you can trim/fix and retry, or restore and record `unverified`), then takes the edit and restores `<path>`; `verified`/`unverified` refuse an edited file (restore it first). Keep the note to two lines naming
 evidence parts (`S1`, a source file) and claims; it goes into the receipt, never into evidence.
 Every verdict and note must come from your own reading of the concept and its frozen evidence—never from a regex/template auto-verdict script. Give a concept about 10 minutes; out of time, record `unverified` with the reason.
 
