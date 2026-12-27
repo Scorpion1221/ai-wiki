@@ -649,3 +649,81 @@ def test_end_to_end_local_refusal_then_trim_commits_cleanly_on_writer(
     assert judged["reviews"][0]["outcome"] == "corrected"
     assert "downgrade" not in judged["reviews"][0]
     assert "据报降幅约 77% 对应消耗减少。" in judged["files"]["metrics/a.md"]
+
+
+def test_r1_fixes_non_string_keys_confidence_raise_and_novel_token_shortcircuit(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Regression tests for R1-1 (non-string YAML keys & mixed-key frozen dicts), R1-2 (confidence
+    raise diagnostic), and R1-3 (short-circuiting D_NOVEL_TOKEN scan at 8 hits)."""
+    from aiwiki.runtime import audit as runtime_audit
+
+    t0 = 1_766_800_000.0
+    monkeypatch.setattr(review_cli, "_clock_ts", lambda: t0 + 10.0)
+    conf_doc = BASE_CONCEPT.replace("status: stable\n", "status: stable\nconfidence: medium\n")
+    state_dir, ws = _make_review_run(
+        tmp_path,
+        concepts={"metrics/a.md": conf_doc},
+        sources={"sources/s1.md.source": BASE_SOURCE},
+        write_hashes=True,
+        taken_at=t0,
+    )
+
+    # R1-2: raising confidence: medium -> high must NOT report bogus char growth ("6 to 4 chars").
+    raised = conf_doc.replace("confidence: medium", "confidence: high")
+    (ws / "metrics/a.md").write_text(raised, encoding="utf-8")
+    code, res, err = _run_cli(
+        capsys, "-b", "kb", "review", "verdict", "metrics/a.md", "corrected",
+        "--note", "raised confidence", "--state-dir", str(state_dir),
+    )
+    assert code == 2 and res["detail"]["downgrade"] == "D_GROWTH"
+    assert res["detail"]["fields"] == [{"field": "confidence", "reason": "widened"}]
+    assert "grew from" not in res["error"] and "revert the widened field" in res["error"]
+    assert "grew from" not in err
+
+    # R1-1a: non-string YAML frontmatter keys (bool `true:` and date `2027-01-25:` already in before)
+    # must return exit 2 cleanly (never TypeError in sorted() or json.dumps()).
+    for extra_key, expected_field in (("true: note\n", "True"), ("2027-01-25: note\n", "2027-01-25")):
+        with_non_str = conf_doc.replace("status: stable\n", f"status: stable\n{extra_key}")
+        (ws / "metrics/a.md").write_text(with_non_str, encoding="utf-8")
+        code_k, res_k, _ = _run_cli(
+            capsys, "-b", "kb", "review", "verdict", "metrics/a.md", "corrected",
+            "--note", f"non-string key {expected_field}", "--state-dir", str(state_dir),
+        )
+        assert code_k == 2 and res_k["detail"]["downgrade"] == "D_GROWTH", res_k
+        assert res_k["detail"]["fields"] == [{"field": expected_field, "reason": "widened"}]
+
+    # R1-1b: mixed int/str mapping inside a writer-restored key (`sources:`) must return exit 2
+    # (`correction_invalid_okf`) rather than crashing with TypeError in bookkeeping.substantive_change.
+    mixed_frozen = conf_doc.replace(
+        "sources:\n- id: s1\n  resource: ../sources/s1.md.source\n",
+        "sources:\n  1: a\n  b: c\n",
+    )
+    (ws / "metrics/a.md").write_text(mixed_frozen, encoding="utf-8")
+    code_m, res_m, _ = _run_cli(
+        capsys, "-b", "kb", "review", "verdict", "metrics/a.md", "corrected",
+        "--note", "mixed key frozen dict", "--state-dir", str(state_dir),
+    )
+    assert code_m == 2 and res_m["detail"]["code"] == "correction_invalid_okf", res_m
+
+    # R1-3: D_NOVEL_TOKEN stops scanning `known` after 8 novel hits.
+    extra_tokens = " ".join(f"novel_tok_{i:02d}" for i in range(20))
+    many_novel = conf_doc.replace("样本不证明因果。", f"{extra_tokens}，样本不证明因果。")
+    (ws / "metrics/a.md").write_text(many_novel, encoding="utf-8")
+    real_known = runtime_audit._known
+    calls_against_known = 0
+
+    def counting_known(tok: str, text: str) -> bool:
+        nonlocal calls_against_known
+        if BASE_SOURCE in text:
+            calls_against_known += 1
+        return real_known(tok, text)
+
+    monkeypatch.setattr(runtime_audit, "_known", counting_known)
+    code_n, res_n, _ = _run_cli(
+        capsys, "-b", "kb", "review", "verdict", "metrics/a.md", "corrected",
+        "--note", "20 novel tokens", "--state-dir", str(state_dir),
+    )
+    assert code_n == 2 and res_n["detail"]["downgrade"] == "D_NOVEL_TOKEN"
+    assert len(res_n["detail"]["novel_tokens"]) == 8
+    assert calls_against_known == 8

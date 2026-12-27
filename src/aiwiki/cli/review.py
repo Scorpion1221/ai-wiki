@@ -33,6 +33,7 @@ import collections
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -1409,9 +1410,9 @@ def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> No
                     break
         if sources_complete:
             known = "\n".join(known_parts)
-            novel = [tok for tok in missing_before if not runtime_audit._known(tok, known)]
+            novel = list(itertools.islice((tok for tok in missing_before if not runtime_audit._known(tok, known)), 8))
             if novel:
-                shown = [_clean_error(tok, limit=60) for tok in novel[:8]]
+                shown = [_clean_error(tok, limit=60) for tok in novel]
                 raise MaintError(
                     f"{path}: correction would be downgraded (D_NOVEL_TOKEN): token(s) {', '.join(shown)} are "
                     "not in the concept or its cited frozen sources; remove them and retry review verdict "
@@ -1451,19 +1452,23 @@ def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> No
             "after_len": body_after,
             "max_len": math.floor(runtime_audit.MAX_GROWTH * body_before),
         })
-    for key in sorted((set(head.frontmatter) | set(edit.frontmatter)) - set(frozen_keys)):
+    for key in sorted(
+        (set(head.frontmatter) | set(edit.frontmatter)) - set(frozen_keys),
+        key=lambda k: (str(k), type(k).__qualname__),
+    ):
         old_v, new_v = head.frontmatter.get(key), edit.frontmatter.get(key)
         if runtime_audit._widens(key, old_v, new_v):
-            if isinstance(old_v, str) and isinstance(new_v, str):
+            field_name = _clean_error(str(key), limit=80)
+            if key != "confidence" and isinstance(old_v, str) and isinstance(new_v, str):
                 b_len, a_len = len(old_v.strip()), len(new_v.strip())
                 widened.append({
-                    "field": key,
+                    "field": field_name,
                     "before_len": b_len,
                     "after_len": a_len,
                     "max_len": math.floor(runtime_audit.MAX_GROWTH * b_len),
                 })
             else:
-                widened.append({"field": key, "reason": "widened"})
+                widened.append({"field": field_name, "reason": "widened"})
     if widened:
         parts = [
             f"{row['field']} grew from {row['before_len']} to {row['after_len']} chars (max {row['max_len']}, +20%)"
@@ -1471,9 +1476,17 @@ def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> No
             else f"{row['field']} widened (added key/item, raised confidence, or modified caveat)"
             for row in widened
         ]
+        has_len = any("max_len" in row for row in widened)
+        has_other = any("max_len" not in row for row in widened)
+        if has_len and has_other:
+            fix_hint = "trim text growth within +20% and revert widened field(s), then retry review verdict corrected"
+        elif has_len:
+            fix_hint = "trim redundant words to stay within +20% and retry review verdict corrected"
+        else:
+            fix_hint = "revert the widened field(s) and retry review verdict corrected"
         raise MaintError(
-            f"{path}: correction would be downgraded (D_GROWTH): {'; '.join(parts)}; trim redundant words to stay "
-            "within +20% and retry review verdict corrected, or restore the file and record unverified",
+            f"{path}: correction would be downgraded (D_GROWTH): {'; '.join(parts)}; {fix_hint}, "
+            "or restore the file and record unverified",
             USAGE,
             detail={
                 "code": "correction_would_downgrade",
@@ -1506,7 +1519,9 @@ def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> No
             before, after, actor="process:ai-wiki-auditor", trusted_now=maint._now(),
             stage="review", verdict="verified",
         )[0]
-    except (bookkeeping.BookkeepingError, OKFDocumentError) as exc:
+        changed_cs = bookkeeping.substantive_change(before, after, stage="changeset")
+        changed_rev = bookkeeping.substantive_change(before, kept, stage="review")
+    except (bookkeeping.BookkeepingError, OKFDocumentError, TypeError) as exc:
         reason = _clean_error(str(exc), limit=200)
         raise MaintError(
             f"{path}: invalid OKF document: {reason}; fix and retry review verdict corrected, "
@@ -1514,9 +1529,7 @@ def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> No
             USAGE,
             detail={"code": "correction_invalid_okf", "path": path, "reason": reason},
         ) from None
-    if bookkeeping.substantive_change(before, after, stage="changeset") and not bookkeeping.substantive_change(
-        before, kept, stage="review"
-    ):
+    if changed_cs and not changed_rev:
         restored_keys = sorted(k for k in frozen_keys if head.frontmatter.get(k) != edit.frontmatter.get(k))
         names = ", ".join(restored_keys) if restored_keys else "writer-restored keys"
         raise MaintError(
