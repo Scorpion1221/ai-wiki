@@ -606,11 +606,15 @@ def test_stream_safety_merged_stderr_toon_stderr_triage_templates_and_linear_reg
     )
     assert code == 0 and len(res_t.get("warnings") or []) == 1 and "warning:" in err_t.lower()
 
-    # (5) Linear-time regex guard on long hyphenated string (no quadratic backtracking)
-    start_m = time.monotonic()
-    out_tpl = review_cli._note_template("a-" * 5000 + "end")
-    elapsed_m = time.monotonic() - start_m
-    assert elapsed_m < 0.2 and out_tpl.endswith("end"), f"slow _note_template: {elapsed_m:.3f}s"
+    # (5) Linear-time regex guard across every rule in _NOTE_TEMPLATE_RULES (no quadratic backtracking)
+    for sample in ("a-" * 5000 + "end", "batch-" * 5000 + "end"):
+        start_m = time.monotonic()
+        text = sample
+        for pattern, placeholder in review_cli._NOTE_TEMPLATE_RULES:
+            text = pattern.sub(placeholder, text)
+        elapsed_m = time.monotonic() - start_m
+        assert elapsed_m < 0.2 and text.endswith("end"), f"slow _NOTE_TEMPLATE_RULES: {elapsed_m:.3f}s"
+    assert review_cli._note_template("metrics/foo-bar.md checked on 2026-12-27") == "<PATH> checked on <DATE>"
 
 
 def test_next_evidence_and_triage_next_persist_loop_guard_timestamps(tmp_path: Path, capsys, monkeypatch) -> None:
