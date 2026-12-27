@@ -8,6 +8,7 @@ from __future__ import annotations
 import bisect
 import copy
 import hashlib
+import heapq
 import math
 import os
 import posixpath
@@ -15,6 +16,7 @@ import re
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -28,6 +30,11 @@ from datetime import date
 from pathlib import Path
 
 import yaml
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - CLI-only install without [service] extra
+    _np = None  # type: ignore[assignment]
 
 from aiwiki.engine.document import (
     FRESHNESS_STALE,
@@ -894,6 +901,10 @@ def grep(root: Path, pattern: str, subdir: str | None = None, fixed: bool = Fals
 _LATIN_CJK_BOUNDARY = re.compile(rf"(?<=[a-z0-9])(?=[{_CJK}])|(?<=[{_CJK}])(?=[a-z0-9])")
 _NORM_TOKEN_RE = re.compile(rf"[a-z0-9]+|[{_CJK}]+")
 _CJK_GE3_RE = re.compile(rf"[{_CJK}]{{3,}}")
+_CJK_RUN_RE = re.compile(rf"[{_CJK}]+")
+_CJK_LO = 0x4E00
+_CJK_HI = 0x9FFF
+_CJK_SPAN = _CJK_HI - _CJK_LO + 1
 _ALNUM_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _LATIN_TERM_RE = re.compile(r"[a-z0-9]+")
 _LATIN_PHRASE_RE = re.compile(r"[a-z0-9]+(?: [a-z0-9]+)+")
@@ -1161,6 +1172,13 @@ _IDX_MAGIC = b"AWIDX001"
 _IDX_HEADER = struct.Struct("<8s16sI")
 _IDX_REC_HEADER = struct.Struct("<16s6I12I")
 _IDX_MAX_ENTRY_BYTES = 32 << 20  # sanity cap per concept entry (fail open on corruption)
+_CJK_CSR_MAGIC = b"AWCK0001"
+_CJK_CSR_HEADER = struct.Struct("<8s16s16sIIIIB3x")
+_CJK_CSR_MAX_BYTES = 256 << 20  # sanity cap for sidecar CJK CSR cache (fail open on corruption)
+_CJK_CSR_ALGO_SIG = hashlib.blake2b(
+    "\0".join(("cjk-csr-v1", sys.byteorder, _CJK)).encode("utf-8"),
+    digest_size=16,
+).digest()
 _IDX_ALGO_SIG = hashlib.blake2b(
     "\0".join(
         (
@@ -1233,6 +1251,477 @@ def _search_index_cache_path(root: Path) -> Path | None:
         return None
     bundle_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
     return cfg.cache_dir / f"{bundle_hash}-search-index-v1.idx"
+
+
+def _cjk_csr_cache_path(root: Path) -> Path | None:
+    cfg = _vectors.settings()
+    if cfg is None:
+        return None
+    bundle_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return cfg.cache_dir / f"{bundle_hash}-cjk-csr-v1.bin"
+
+
+def _cjk_csr_corpus_digest(entry_keys: list[bytes]) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(len(entry_keys).to_bytes(4, "little"))
+    for k in entry_keys:
+        h.update(k)
+    return h.digest()
+
+
+def _cjk_csr_key(term: str) -> int | None:
+    """Pack a ``_CJK`` unigram (``ord(c0)``) or bigram (``(ord(c0)<<16)|ord(c1)``) into a uint32 key."""
+    ln = len(term)
+    if ln == 1:
+        o0 = ord(term)
+        return o0 if _CJK_LO <= o0 <= _CJK_HI else None
+    if ln == 2:
+        o0 = ord(term[0])
+        o1 = ord(term[1])
+        return ((o0 << 16) | o1) if (_CJK_LO <= o0 <= _CJK_HI and _CJK_LO <= o1 <= _CJK_HI) else None
+    return None
+
+
+@dataclass(frozen=True)
+class _CjkCsrIndex:
+    """Compact flat-array CSR inverted index for all ``_CJK`` unigrams & bigrams (0 Python objects/key).
+
+    - ``keys``: strictly ascending uint32 keys (``0x4E00..0x9FFF`` unigrams, ``(c0<<16)|c1`` bigrams).
+    - ``p_off`` / ``e_off``: length ``len(keys) + 1`` uint32 slice offsets into ``postings`` / ``extra``.
+    - ``postings``: uint32 ``(doc << 16) | (mask << 10) | cnt_slot`` (same packing as ``_InvertedIndex.latin``).
+    - ``extra``: ``array('H')`` (or ``array('I')`` if any TF > 65535) holding per-field TFs for ``cnt_slot == 0``.
+    """
+
+    keys: array
+    p_off: array
+    e_off: array
+    postings: array
+    extra: array
+
+
+def _empty_cjk_csr() -> _CjkCsrIndex:
+    return _CjkCsrIndex(array("I"), array("I", (0,)), array("I", (0,)), array("I"), array("H"))
+
+
+def _build_cjk_csr_py(fields_all: list[tuple[str, ...]]) -> _CjkCsrIndex:
+    """Exact pure-Python builder for ``_CjkCsrIndex`` (fallback when NumPy is unavailable)."""
+    if not fields_all:
+        return _empty_cjk_csr()
+    cjk_map: dict[int, int | array] = {}
+    cjk_extra: dict[int, array] = {}
+
+    def _add(tok: int, val: int, extra: tuple[int, ...] | list[int] | None = None) -> None:
+        prev = cjk_map.get(tok)
+        if prev is None:
+            cjk_map[tok] = val
+        elif isinstance(prev, int):
+            cjk_map[tok] = array("I", (prev, val))
+        else:
+            prev.append(val)
+        if extra is not None:
+            ex = cjk_extra.get(tok)
+            if ex is None:
+                cjk_extra[tok] = array("I" if any(x > 65535 for x in extra) else "H", extra)
+            else:
+                if ex.typecode == "H" and any(x > 65535 for x in extra):
+                    ex = array("I", ex)
+                    cjk_extra[tok] = ex
+                ex.extend(extra)
+
+    for doc, frow in enumerate(fields_all):
+        doc_tf: dict[int, tuple[int, int] | list[int]] = {}
+        for fi in range(6):
+            text = frow[fi]
+            if not text or text.isascii():
+                continue
+            runs = _CJK_RUN_RE.findall(text)
+            if not runs:
+                continue
+            fc: dict[int, int] = {}
+            fc_get = fc.get
+            for run in runs:
+                ords = [ord(ch) for ch in run]
+                for o in ords:
+                    fc[o] = fc_get(o, 0) + 1
+                rlen = len(ords)
+                if rlen >= 2:
+                    prev_dup = False
+                    for i in range(rlen - 1):
+                        o0 = ords[i]
+                        o1 = ords[i + 1]
+                        if o0 == o1:
+                            if prev_dup:
+                                prev_dup = False
+                                continue
+                            prev_dup = True
+                        else:
+                            prev_dup = False
+                        bk = (o0 << 16) | o1
+                        fc[bk] = fc_get(bk, 0) + 1
+            bit = 1 << fi
+            for tok, c in fc.items():
+                prev = doc_tf.get(tok)
+                if prev is None:
+                    doc_tf[tok] = (bit, c)
+                elif isinstance(prev, tuple):
+                    doc_tf[tok] = [prev[0] | bit, prev[1], c]
+                else:
+                    prev[0] |= bit
+                    prev.append(c)
+        base = doc << 16
+        for tok, entry in doc_tf.items():
+            if isinstance(entry, tuple):
+                bit, c = entry
+                if c <= 1023:
+                    _add(tok, base | (bit << 10) | c)
+                else:
+                    _add(tok, base | (bit << 10), (c,))
+            else:
+                _add(tok, base | (entry[0] << 10), entry[1:])
+
+    if not cjk_map:
+        return _empty_cjk_csr()
+    sorted_keys = sorted(cjk_map)
+    out_keys = array("I", sorted_keys)
+    out_p_off = array("I", (0,))
+    out_e_off = array("I", (0,))
+    out_p = array("I")
+    use_u32_e = any(ex.typecode == "I" for ex in cjk_extra.values())
+    out_e = array("I" if use_u32_e else "H")
+    for k in sorted_keys:
+        vals = cjk_map[k]
+        if isinstance(vals, int):
+            out_p.append(vals)
+        else:
+            out_p.extend(vals)
+        out_p_off.append(len(out_p))
+        ex = cjk_extra.get(k)
+        if ex is not None:
+            if ex.typecode == out_e.typecode:
+                out_e.extend(ex)
+            else:
+                out_e.extend(array(out_e.typecode, ex))
+        out_e_off.append(len(out_e))
+    return _CjkCsrIndex(out_keys, out_p_off, out_e_off, out_p, out_e)
+
+
+def _build_cjk_csr_np(fields_all: list[tuple[str, ...]]) -> _CjkCsrIndex:
+    """Batched zero-copy NumPy builder for ``_CjkCsrIndex`` (~4.4s cold / ~6ms 5-doc overlay on 5.6k docs)."""
+    if not fields_all:
+        return _empty_cjk_csr()
+    if _np is None:
+        return _build_cjk_csr_py(fields_all)
+    np = _np
+    n_uni_buckets = 2
+    n_bi_buckets = 16
+    n_buckets = n_uni_buckets + n_bi_buckets
+    bucket_bufs: list[bytearray | None] = [bytearray() for _ in range(n_buckets)]
+    overflow_counts: dict[tuple[int, int, int], int] = {}
+    batch_docs = 64
+    n_docs = len(fields_all)
+
+    for b_start in range(0, n_docs, batch_docs):
+        b_end = min(n_docs, b_start + batch_docs)
+        seg_texts: list[str] = []
+        seg_df_codes: list[int] = []
+        seg_lens: list[int] = []
+        for doc in range(b_start, b_end):
+            frow = fields_all[doc]
+            for fi in range(6):
+                text = frow[fi]
+                if text and not text.isascii():
+                    seg_texts.append(text)
+                    seg_df_codes.append((doc << 3) | fi)
+                    seg_lens.append(len(text))
+        if not seg_texts:
+            continue
+        joined = "\x00".join(seg_texts)
+        raw_bytes = joined.encode("utf-16-le")
+        codes = np.frombuffer(raw_bytes, dtype=np.uint16)
+        del joined
+        expected_u16 = sum(seg_lens) + len(seg_lens) - 1
+        lens_arr = seg_lens if len(codes) == expected_u16 else [len(s.encode("utf-16-le")) >> 1 for s in seg_texts]
+        n_segs = len(lens_arr)
+        repeats = np.empty(n_segs * 2 - 1, dtype=np.int32)
+        repeats[0::2] = lens_arr
+        if n_segs > 1:
+            repeats[1::2] = 1
+        df_vals = np.empty(n_segs * 2 - 1, dtype=np.uint32)
+        df_vals[0::2] = seg_df_codes
+        if n_segs > 1:
+            df_vals[1::2] = 0
+        df_per_pos = np.repeat(df_vals, repeats)
+        del seg_texts, seg_df_codes, seg_lens, lens_arr, repeats, df_vals
+
+        is_cjk = (codes >= _CJK_LO) & (codes <= _CJK_HI)
+        if not is_cjk.any():
+            del codes, raw_bytes, df_per_pos, is_cjk
+            continue
+
+        # 1. Unigrams: pack (code << 32) | (df_code << 13) | min(cnt, 8191)
+        u_pos = np.flatnonzero(is_cjk)
+        u_packed = (codes[u_pos].astype(np.uint64) << np.uint64(32)) | (
+            df_per_pos[u_pos].astype(np.uint64) << np.uint64(13)
+        )
+        del u_pos
+        u_uniq, u_cnts = np.unique(u_packed, return_counts=True)
+        del u_packed
+        if (u_cnts >= 8191).any():
+            for oi in np.flatnonzero(u_cnts >= 8191).tolist():
+                val = int(u_uniq[oi])
+                df_c = (val >> 13) & 0x7FFFF
+                overflow_counts[(val >> 32, df_c >> 3, df_c & 7)] = int(u_cnts[oi])
+            u_cnts = np.minimum(u_cnts, 8191)
+        u_entries = u_uniq | u_cnts.astype(np.uint64)
+        u_hi = (u_uniq >> np.uint64(32)) >= np.uint64(0x7000)
+        b0 = bucket_bufs[0]
+        b1 = bucket_bufs[1]
+        assert b0 is not None and b1 is not None
+        if (~u_hi).any():
+            b0.extend(u_entries[~u_hi].tobytes())
+        if u_hi.any():
+            b1.extend(u_entries[u_hi].tobytes())
+        del u_uniq, u_cnts, u_entries, u_hi
+
+        # 2. Bigrams (non-overlapping repeated-char runs match str.count identically)
+        adj = is_cjk[:-1] & is_cjk[1:]
+        if adj.any():
+            same = adj & (codes[:-1] == codes[1:])
+            if same.any():
+                overlap = np.flatnonzero(same[:-1] & same[1:])
+                if len(overlap):
+                    prev_killed = -2
+                    for oi in overlap.tolist():
+                        if oi == prev_killed:
+                            continue
+                        adj[oi + 1] = False
+                        prev_killed = oi + 1
+            b_pos = np.flatnonzero(adj)
+            b_keys = (codes[b_pos].astype(np.uint64) << np.uint64(16)) | codes[b_pos + 1].astype(np.uint64)
+            b_packed = (b_keys << np.uint64(32)) | (df_per_pos[b_pos].astype(np.uint64) << np.uint64(13))
+            del b_pos, b_keys
+            b_uniq, b_cnts = np.unique(b_packed, return_counts=True)
+            del b_packed
+            if (b_cnts >= 8191).any():
+                for oi in np.flatnonzero(b_cnts >= 8191).tolist():
+                    val = int(b_uniq[oi])
+                    df_c = (val >> 13) & 0x7FFFF
+                    overflow_counts[(val >> 32, df_c >> 3, df_c & 7)] = int(b_cnts[oi])
+                b_cnts = np.minimum(b_cnts, 8191)
+            b_entries = b_uniq | b_cnts.astype(np.uint64)
+            c0_vals = ((b_uniq >> np.uint64(48)) - np.uint64(_CJK_LO)).astype(np.uint32)
+            b_ids = (c0_vals * n_bi_buckets) // _CJK_SPAN
+            for bi in range(n_bi_buckets):
+                m = b_ids == bi
+                if m.any():
+                    bb = bucket_bufs[n_uni_buckets + bi]
+                    assert bb is not None
+                    bb.extend(b_entries[m].tobytes())
+            del b_uniq, b_cnts, b_entries, c0_vals, b_ids
+        del codes, raw_bytes, df_per_pos, is_cjk, adj
+
+    out_keys = array("I")
+    out_p_off = array("I", (0,))
+    out_e_off = array("I", (0,))
+    out_p = array("I")
+    use_u32_e = any(c > 65535 for c in overflow_counts.values())
+    out_e = array("I" if use_u32_e else "H")
+    has_ov = bool(overflow_counts)
+
+    for bi in range(n_buckets):
+        buf = bucket_bufs[bi]
+        bucket_bufs[bi] = None
+        if not buf:
+            continue
+        arr = np.frombuffer(buf, dtype=np.uint64)
+        arr.sort()
+        n = len(arr)
+        kd = arr >> np.uint64(16)
+        fi_arr = ((arr >> np.uint64(13)) & np.uint64(7)).astype(np.uint8)
+        cnt_arr = (arr & np.uint64(0x1FFF)).astype(np.uint16)
+
+        is_new_kd = np.empty(n, dtype=np.bool_)
+        is_new_kd[0] = True
+        if n > 1:
+            is_new_kd[1:] = kd[1:] != kd[:-1]
+        kd_starts = np.flatnonzero(is_new_kd)
+        kd_counts = np.diff(np.append(kd_starts, n)).astype(np.uint8)
+        del is_new_kd
+
+        n_post = len(kd_starts)
+        post_keys = (kd[kd_starts] >> np.uint64(16)).astype(np.uint32)
+        post_docs = (kd[kd_starts] & np.uint64(0xFFFF)).astype(np.uint32)
+        del kd
+        first_fi = fi_arr[kd_starts].astype(np.uint32)
+        first_cnt = cnt_arr[kd_starts].astype(np.uint32)
+
+        is_simple = (kd_counts == 1) & (first_cnt <= 1023)
+        post_vals = np.empty(n_post, dtype=np.uint32)
+        post_vals[is_simple] = (
+            (post_docs[is_simple] << np.uint32(16))
+            | ((np.uint32(1) << first_fi[is_simple]) << np.uint32(10))
+            | first_cnt[is_simple]
+        )
+        del first_fi, first_cnt
+
+        complex_idx = np.flatnonzero(~is_simple)
+        del is_simple
+        e_add_vals = None
+        if len(complex_idx):
+            c_lens = kd_counts[complex_idx].astype(np.int64)
+            c_flag = np.zeros(n_post, dtype=np.bool_)
+            c_flag[complex_idx] = True
+            row_mask = np.repeat(c_flag, kd_counts)
+            c_fi_flat = fi_arr[row_mask].tolist()
+            c_cnt_flat = cnt_arr[row_mask].tolist()
+            del c_flag, row_mask
+            c_docs = post_docs[complex_idx].tolist()
+            c_keys = post_keys[complex_idx].tolist()
+            c_lens_list = c_lens.tolist()
+            c_packed = np.empty(len(complex_idx), dtype=np.uint32)
+            pos_flat = 0
+            for ci, (ln, d_int, k_int) in enumerate(zip(c_lens_list, c_docs, c_keys, strict=True)):
+                mask = 0
+                for j in range(pos_flat, pos_flat + ln):
+                    f_j = c_fi_flat[j]
+                    c_j = c_cnt_flat[j]
+                    if has_ov and c_j == 8191:
+                        c_j = overflow_counts[(k_int, d_int, f_j)]
+                    mask |= 1 << f_j
+                    out_e.append(c_j)
+                pos_flat += ln
+                c_packed[ci] = (d_int << 16) | (mask << 10)
+            post_vals[complex_idx] = c_packed
+            e_add_vals = c_lens.astype(np.uint32)
+            del c_lens, c_fi_flat, c_cnt_flat, c_docs, c_keys, c_lens_list, c_packed
+
+        del arr, buf, fi_arr, cnt_arr, kd_starts, kd_counts, post_docs
+        is_new_k = np.empty(n_post, dtype=np.bool_)
+        is_new_k[0] = True
+        if n_post > 1:
+            is_new_k[1:] = post_keys[1:] != post_keys[:-1]
+        k_starts = np.flatnonzero(is_new_k)
+        uniq_k = post_keys[k_starts]
+        k_counts = np.diff(np.append(k_starts, n_post)).astype(np.uint32)
+        del is_new_k, post_keys
+
+        out_keys.frombytes(uniq_k.tobytes())
+        p_base = len(out_p)
+        out_p.frombytes(post_vals.tobytes())
+        out_p_off.frombytes((k_starts.astype(np.uint32) + k_counts + np.uint32(p_base)).tobytes())
+        del post_vals
+
+        if e_add_vals is None:
+            out_e_off.extend([len(out_e)] * len(uniq_k))
+        else:
+            e_base = len(out_e) - int(e_add_vals.sum())
+            key_e_add = np.zeros(len(uniq_k), dtype=np.uint32)
+            key_indices = np.searchsorted(k_starts, complex_idx, side="right") - 1
+            np.add.at(key_e_add, key_indices, e_add_vals)
+            out_e_off.frombytes((np.cumsum(key_e_add, dtype=np.uint32) + np.uint32(e_base)).tobytes())
+            del e_add_vals, key_e_add, key_indices
+        del complex_idx, k_starts, uniq_k, k_counts
+        if n_docs >= 256:
+            _malloc.trim()
+
+    return _CjkCsrIndex(out_keys, out_p_off, out_e_off, out_p, out_e)
+
+
+def _build_cjk_csr(fields_all: list[tuple[str, ...]]) -> _CjkCsrIndex:
+    return _build_cjk_csr_np(fields_all) if _np is not None else _build_cjk_csr_py(fields_all)
+
+
+def _load_cjk_csr_cache(path: Path, expected_digest: bytes, expected_n_docs: int) -> _CjkCsrIndex | None:
+    """Load validated ``_CjkCsrIndex`` from atomic sidecar cache; fail open with None on any mismatch."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < _CJK_CSR_HEADER.size or file_size > _CJK_CSR_MAX_BYTES:
+            return None
+        with open(path, "rb") as f:
+            hdr = f.read(_CJK_CSR_HEADER.size)
+            if len(hdr) != _CJK_CSR_HEADER.size:
+                return None
+            magic, sig, digest, n_docs, n_keys, n_p, n_e, e_tc_byte = _CJK_CSR_HEADER.unpack(hdr)
+            if magic != _CJK_CSR_MAGIC or sig != _CJK_CSR_ALGO_SIG or digest != expected_digest:
+                return None
+            if n_docs != expected_n_docs or e_tc_byte not in (ord("H"), ord("I")):
+                return None
+            e_tc = chr(e_tc_byte)
+            e_itemsize = 2 if e_tc == "H" else 4
+            n_off = n_keys + 1
+            expected_bytes = _CJK_CSR_HEADER.size + (n_keys + n_off + n_off + n_p) * 4 + n_e * e_itemsize
+            if expected_bytes != file_size:
+                return None
+            keys = array("I")
+            keys.frombytes(f.read(n_keys * 4))
+            p_off = array("I")
+            p_off.frombytes(f.read(n_off * 4))
+            e_off = array("I")
+            e_off.frombytes(f.read(n_off * 4))
+            postings = array("I")
+            postings.frombytes(f.read(n_p * 4))
+            extra = array(e_tc)
+            extra.frombytes(f.read(n_e * e_itemsize))
+        if p_off[0] != 0 or p_off[-1] != n_p or e_off[0] != 0 or e_off[-1] != n_e:
+            return None
+        if n_keys > 1:
+            if _np is not None:
+                ka = _np.frombuffer(keys, dtype=_np.uint32)
+                po = _np.frombuffer(p_off, dtype=_np.uint32)
+                eo = _np.frombuffer(e_off, dtype=_np.uint32)
+                if not (
+                    bool((ka[1:] > ka[:-1]).all())
+                    and bool((po[1:] >= po[:-1]).all())
+                    and bool((eo[1:] >= eo[:-1]).all())
+                ):
+                    return None
+            else:
+                if any(keys[i] >= keys[i + 1] for i in range(n_keys - 1)):
+                    return None
+                if any(p_off[i] > p_off[i + 1] for i in range(n_keys)):
+                    return None
+                if any(e_off[i] > e_off[i + 1] for i in range(n_keys)):
+                    return None
+        return _CjkCsrIndex(keys, p_off, e_off, postings, extra)
+    except (OSError, struct.error, ValueError):
+        return None
+
+
+def _persist_cjk_csr_cache(root: Path, search_index: _SearchIndex, keys: list[bytes] | None = None) -> None:
+    """Atomically write base ``_CjkCsrIndex`` to its sidecar cache file (does not alter ``.idx``)."""
+    path = _cjk_csr_cache_path(root)
+    inv = search_index._inv_base
+    if path is None or inv is None or search_index._inv_overlay is not None:
+        return
+    csr = inv.cjk
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry_keys = keys if keys is not None else search_index._keys
+        if entry_keys is None:
+            entry_keys = [_search_entry_key(_raw_search_inputs(rec[1], rec[2], rec[3])) for rec in search_index.records]
+        digest = _cjk_csr_corpus_digest(entry_keys)
+        hdr = _CJK_CSR_HEADER.pack(
+            _CJK_CSR_MAGIC,
+            _CJK_CSR_ALGO_SIG,
+            digest,
+            len(search_index.fields),
+            len(csr.keys),
+            len(csr.postings),
+            len(csr.extra),
+            ord(csr.extra.typecode),
+        )
+        with open(tmp, "wb", buffering=65536) as f:
+            f.write(hdr)
+            f.write(csr.keys.tobytes())
+            f.write(csr.p_off.tobytes())
+            f.write(csr.e_off.tobytes())
+            f.write(csr.postings.tobytes())
+            f.write(csr.extra.tobytes())
+        os.replace(tmp, path)
+    except OSError:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def _load_search_index_cache(
@@ -1349,6 +1838,7 @@ class _InvertedIndex:
     latin: dict[str, int | array | tuple[int | array, array]]
     cjk_bm: dict[str, int]
     camel: dict[str, int | array]
+    cjk: _CjkCsrIndex = field(default_factory=_empty_cjk_csr)
 
 
 def _append_latin_posting(
@@ -1413,11 +1903,12 @@ def _build_inverted_index(
     camel_all: list[tuple[str, ...]],
     *,
     cjk_bm: dict[str, int] | None = None,
+    cjk_csr: _CjkCsrIndex | None = None,
 ) -> _InvertedIndex:
     """Build an immutable ``_InvertedIndex`` for ``fields_all`` and ``camel_all``."""
     n_docs = len(fields_all)
     if not n_docs:
-        return _InvertedIndex(0, {}, {}, {})
+        return _InvertedIndex(0, {}, {}, {}, _empty_cjk_csr())
 
     latin: dict[str, int | array | tuple[int | array, array]] = {}
     latin_extra: dict[str, array] = {}
@@ -1513,7 +2004,10 @@ def _build_inverted_index(
             else:
                 prev_c.append(val_c)
 
-    return _InvertedIndex(n_docs=n_docs, latin=latin, cjk_bm=cjk_bm, camel=camel)
+    if cjk_csr is None:
+        cjk_csr = _build_cjk_csr(fields_all)
+
+    return _InvertedIndex(n_docs=n_docs, latin=latin, cjk_bm=cjk_bm, camel=camel, cjk=cjk_csr)
 
 
 def _patch_sub_memo(
@@ -1672,6 +2166,7 @@ class _SearchIndex:
 
     def __init__(self, snapshot: _Snapshot) -> None:
         self.records = snapshot.records
+        self.path_to_doc: dict[str, int] = {rec[1]: i for i, rec in enumerate(self.records)}
         basis = snapshot.basis() if snapshot.basis is not None else None
         previous = basis.derived.get(_SearchIndex) if basis is not None else None
         # A record the scan carried over (the very tuple) has the same fields: only a pull's changed concepts
@@ -1778,6 +2273,8 @@ class _SearchIndex:
         self._inv_surviving_mask: int = 0
         self._inv_overlay_docs: tuple[int, ...] = ()
         self._inv_overlay: _InvertedIndex | None = None
+        cjk_csr_from_disk = False
+        rebuilt_cjk_base = False
         self.memo: OrderedDict[str, tuple[array, array, bytes, float]] = OrderedDict()
         self._sub_memo: OrderedDict[str, tuple[array, array]] = OrderedDict()
         self._camel_memo: OrderedDict[str, tuple[array, bytes]] = OrderedDict()
@@ -1813,6 +2310,7 @@ class _SearchIndex:
                 self._inv_overlay = previous._inv_overlay
             elif use_inv:
                 self._inv_base = _build_inverted_index(self.fields, self.camel_fields)
+                rebuilt_cjk_base = True
             with previous.lock:
                 self.memo = OrderedDict(previous.memo)
                 self._sub_memo = OrderedDict(previous._sub_memo)
@@ -1875,8 +2373,10 @@ class _SearchIndex:
                     )
                 else:
                     self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+                    rebuilt_cjk_base = True
             elif use_inv:
                 self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+                rebuilt_cjk_base = True
 
             if len(text_removed_old) <= _MEMO_PATCH_MAX_DOCS and len(text_changed_new) <= _MEMO_PATCH_MAX_DOCS:
                 with previous.lock:
@@ -1907,7 +2407,18 @@ class _SearchIndex:
         else:
             self.characters, built_cjk_bm = self._build_chars_and_cjk_bm(build_bm=use_inv)
             if use_inv:
-                self._inv_base = _build_inverted_index(self.fields, self.camel_fields, cjk_bm=built_cjk_bm)
+                cached_csr: _CjkCsrIndex | None = None
+                if previous is None and entry_keys is not None:
+                    csr_path = _cjk_csr_cache_path(snapshot.root)
+                    if csr_path is not None and csr_path.is_file():
+                        cached_csr = _load_cjk_csr_cache(
+                            csr_path, _cjk_csr_corpus_digest(entry_keys), len(self.fields)
+                        )
+                        cjk_csr_from_disk = cached_csr is not None
+                self._inv_base = _build_inverted_index(
+                    self.fields, self.camel_fields, cjk_bm=built_cjk_bm, cjk_csr=cached_csr
+                )
+                rebuilt_cjk_base = not cjk_csr_from_disk
 
         self._day_cache: tuple[date, list[dict], list[int], list[float]] | None = (today, metas, ranks, mults)
         self.lock = threading.Lock()
@@ -1920,8 +2431,18 @@ class _SearchIndex:
                 or (previous is not None and previous._needs_persist and not previous._persisted)
             )
         )
-        self._keys: list[bytes] | None = entry_keys if self._needs_persist else None
+        self._needs_cjk_persist: bool = (
+            use_inv
+            and self._inv_base is not None
+            and self._inv_overlay is None
+            and (
+                rebuilt_cjk_base
+                or (previous is not None and previous._needs_cjk_persist and not previous._cjk_persisted)
+            )
+        )
+        self._keys: list[bytes] | None = entry_keys if (self._needs_persist or self._needs_cjk_persist) else None
         self._persisted: bool = False
+        self._cjk_persisted: bool = False
 
     def _build_chars_and_cjk_bm(self, *, build_bm: bool) -> tuple[Counter, dict[str, int] | None]:
         chars: Counter = Counter()
@@ -2255,6 +2776,125 @@ class _SearchIndex:
             bm ^= lsb
         return _merge_sorted_by_doc(base_docs, ov_docs)
 
+    def _cjk_postings_from_inv(self, term: str, key: int) -> tuple[array, array, bytes, float]:
+        assert self._inv_base is not None
+        n_fields = len(self.fields)
+        weights = tuple(_SEARCH_WEIGHTS.values())
+        avgs = self.averages
+        lengths = self.lengths
+        b2d = self._inv_base_to_doc
+        ov = self._inv_overlay
+        base_csr = self._inv_base.cjk
+        b_pos = bisect.bisect_left(base_csr.keys, key)
+        has_base = b_pos < len(base_csr.keys) and base_csr.keys[b_pos] == key
+        ov_csr = ov.cjk if ov is not None else None
+        has_ov = False
+        o_pos = 0
+        if ov_csr is not None and ov_csr.keys:
+            o_pos = bisect.bisect_left(ov_csr.keys, key)
+            has_ov = o_pos < len(ov_csr.keys) and ov_csr.keys[o_pos] == key
+        if not has_base and not has_ov:
+            return array("I"), array("d"), b"", math.log(1 + (n_fields + 0.5) / 0.5)
+
+        is_bigram = len(term) == 2
+
+        # Zero-remap fast path (cold start or freshly compacted base with no overlay).
+        if b2d is None and not has_ov:
+            p0, p1 = base_csr.p_off[b_pos], base_csr.p_off[b_pos + 1]
+            ei = base_csr.e_off[b_pos]
+            df = p1 - p0
+            idf = math.log(1 + (n_fields - df + 0.5) / (df + 0.5))
+            term_weight = (
+                math.sqrt(df / max(1, min(self.characters[term[0]], self.characters[term[1]])))
+                if is_bigram
+                else 1.0
+            )
+            scale = term_weight * idf
+            docs = array("I")
+            contributions = array("d")
+            matched = bytearray()
+            extra = base_csr.extra
+            for val in base_csr.postings[p0:p1]:
+                doc = val >> 16
+                mask = (val >> 10) & 63
+                cnt = val & 0x3FF
+                dl = lengths[doc]
+                if cnt:
+                    fi = mask.bit_length() - 1
+                    length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                    weighted_tf = weights[fi] * cnt / max(length_norm, 0.1)
+                else:
+                    weighted_tf = 0.0
+                    m = mask
+                    while m:
+                        lsb = m & -m
+                        fi = lsb.bit_length() - 1
+                        m ^= lsb
+                        c = extra[ei]
+                        ei += 1
+                        length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                        weighted_tf += weights[fi] * c / max(length_norm, 0.1)
+                docs.append(doc)
+                contributions.append(scale * (weighted_tf * 2.2) / (weighted_tf + 1.2))
+                matched.append(mask)
+            return docs, contributions, bytes(matched), idf
+
+        # Base + Overlay path: extract surviving base & overlay (doc, mask, weighted_tf), merge sorted.
+        def _extract_csr(
+            csr: _CjkCsrIndex, pos: int, doc_map: array | tuple[int, ...] | None
+        ) -> list[tuple[int, int, float]]:
+            p0, p1 = csr.p_off[pos], csr.p_off[pos + 1]
+            ei = csr.e_off[pos]
+            extra = csr.extra
+            out: list[tuple[int, int, float]] = []
+            for val in csr.postings[p0:p1]:
+                raw_doc = val >> 16
+                mask = (val >> 10) & 63
+                cnt = val & 0x3FF
+                nd = raw_doc if doc_map is None else doc_map[raw_doc]
+                if nd < 0:
+                    if not cnt:
+                        ei += mask.bit_count()
+                    continue
+                dl = lengths[nd]
+                if cnt:
+                    fi = mask.bit_length() - 1
+                    length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                    weighted_tf = weights[fi] * cnt / max(length_norm, 0.1)
+                else:
+                    weighted_tf = 0.0
+                    m = mask
+                    while m:
+                        lsb = m & -m
+                        fi = lsb.bit_length() - 1
+                        m ^= lsb
+                        c = extra[ei]
+                        ei += 1
+                        length_norm = 0.25 + 0.75 * (dl[fi] / avgs[fi])
+                        weighted_tf += weights[fi] * c / max(length_norm, 0.1)
+                out.append((nd, mask, weighted_tf))
+            return out
+
+        base_items = _extract_csr(base_csr, b_pos, b2d) if has_base else []
+        ov_items = _extract_csr(ov_csr, o_pos, self._inv_overlay_docs) if (has_ov and ov_csr is not None) else []
+        merged = _merge_sorted_by_doc(base_items, ov_items)
+        df = len(merged)
+        idf = math.log(1 + (n_fields - df + 0.5) / (df + 0.5))
+        term_weight = (
+            math.sqrt(df / max(1, min(self.characters[term[0]], self.characters[term[1]])))
+            if is_bigram
+            else 1.0
+        )
+        scale = term_weight * idf
+        docs = array("I")
+        contributions = array("d")
+        matched = bytearray()
+        for doc, mask, weighted_tf in merged:
+            docs.append(doc)
+            contributions.append(scale * (weighted_tf * 2.2) / (weighted_tf + 1.2))
+            matched.append(mask)
+        return docs, contributions, bytes(matched), idf
+
     def postings(self, term: str) -> tuple[array, array, bytes, float]:
         """The concepts ``term`` matches in record order, its score contribution to each, the
         fields it matches there (bit i for field i of ``_SEARCH_WEIGHTS``), and the term's IDF."""
@@ -2266,6 +2906,10 @@ class _SearchIndex:
         if is_latin and len(term) >= 2 and self._inv_base is not None:
             return self._memo_store(term, self._latin_postings_from_inv(term))
         if not is_latin:
+            if self._inv_base is not None:
+                cjk_key = _cjk_csr_key(term)
+                if cjk_key is not None:
+                    return self._memo_store(term, self._cjk_postings_from_inv(term, cjk_key))
             raw_cached: tuple[array, bytes, array] | None = None
             with self.lock:
                 if term in self._raw_cjk_memo:
@@ -2630,6 +3274,7 @@ def _attach_navigation(
     rows: list[dict],
     snapshot: _Snapshot,
     records: dict[str, tuple[dict, str]] | None = None,
+    path_to_doc: dict[str, int] | None = None,
 ) -> None:
     """Annotate returned search rows with optional ``superseded_by`` and inbound ``hub`` pointers."""
     if not rows:
@@ -2637,10 +3282,26 @@ def _attach_navigation(
     graph = snapshot.derived.get(_LinkGraph)
     if graph is None and any(rec[1].startswith("hubs/") for rec in snapshot.records):
         graph = _derived(snapshot, _LinkGraph)
-    rec_map = records if records is not None else {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
+    p2d = path_to_doc
+    if records is None and p2d is None:
+        si = snapshot.derived.get(_SearchIndex)
+        if si is not None:
+            p2d = si.path_to_doc
+    rec_map = (
+        records
+        if records is not None
+        else (None if p2d is not None else {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records})
+    )
+    snap_records = snapshot.records
     for row in rows:
         rel = str(row.get("path") or "")
-        fm = rec_map[rel][0] if rel in rec_map else None
+        if rec_map is not None:
+            fm = rec_map[rel][0] if rel in rec_map else None
+        elif p2d is not None:
+            di = p2d.get(rel)
+            fm = snap_records[di][2] if di is not None else None
+        else:
+            fm = None
         if isinstance(fm, dict):
             sup = fm.get("superseded_by")
             if isinstance(sup, str) and sup.strip():
@@ -2667,64 +3328,84 @@ def hybrid_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[
     snapshot, index = _vector_view(root, vstore)
     effective_query, _ = _strip_boolean_operators(query)
     vec_future = _VECTOR_POOL.submit(vstore.rank, index, effective_query) if effective_query.strip() else None
-    raw_scored = _lexical_scored(root, query, snapshot)
+    lex_eval = _lexical_eval(root, query, snapshot)
     vector, why = vec_future.result() if vec_future is not None else ([], "empty query")
     state = _vector_state(vstore.state(index))
     if not vector:
-        ranked = _rank_lexical_scored(raw_scored, apply_active_quality=True, query=effective_query)
-        rows = _lexical_rows(ranked[:top_k], query)
-        _attach_navigation(rows, snapshot)
+        if lex_eval is None:
+            return [], 0, {"mode": "lexical", "reason": why, **state}
+        ranked, total = lex_eval.top_lexical(top_k=top_k, apply_active_quality=True, query=effective_query)
+        rows = _lexical_rows(ranked, query)
+        _attach_navigation(rows, snapshot, path_to_doc=lex_eval.index.path_to_doc)
         for row in rows:
             row["retrieval"] = "lexical"
-        return rows, len(ranked), {"mode": "lexical", "reason": why, **state}
+        return rows, total, {"mode": "lexical", "reason": why, **state}
     # Hybrid path applies damped active quality only to active identity-field exact-phrase hits
     # (which fuse() keeps in lexical order without scaling); all other active hits stay at 1.0 and
     # are scaled once in fuse().
-    ranked = _rank_lexical_scored(raw_scored, apply_active_quality=False)
-    lexical_paths = [entry[4][0] for entry in ranked]
-    by_path = {entry[4][0]: entry for entry in ranked}
-    phrase = {entry[4][0] for entry in ranked if entry[0]}
-    # Anchor the lexical RRF tail-noise floor to the top raw non-phrase BM25+subphrase score
-    # across ALL candidates (including active_phrase and deprecated matches) so phrase_score
-    # never inflates the floor on prose queries while identity-field exact ticket matches still
-    # filter ubiquitous-prefix tail noise (e.g. waio-only hits on WAIO-7057).
-    top_base = max((entry[5] for entry in ranked), default=0.0)
-    if top_base > 0.0:
-        score_floor = top_base * _RRF_LEX_SCORE_FLOOR
-        rrf_lexical = [entry[4][0] for entry in ranked if entry[0] or entry[5] >= score_floor]
-    else:
-        rrf_lexical = lexical_paths
-    records = {rel: (fm, body) for _path, rel, fm, body, _text in snapshot.records}
-    search_index = _derived(snapshot, _SearchIndex)
+    search_index = lex_eval.index if lex_eval is not None else _derived(snapshot, _SearchIndex)
+    p2d = search_index.path_to_doc
+    snap_records = search_index.records
     _metas, _ranks, all_mults = search_index.metadata_view()
-    mult_by_path = {rec[1]: mult for rec, mult in zip(search_index.records, all_mults, strict=True)}
+    if lex_eval is not None:
+        rrf_lexical, phrase, rest_hyb = lex_eval.hybrid_candidates()
+    else:
+        rrf_lexical, phrase, rest_hyb = [], set(), []
     multipliers: dict[str, float] = {}
     for path in (*rrf_lexical[:_vectors.CANDIDATES], *vector[:_vectors.CANDIDATES]):
         if path in multipliers:
             continue
-        if path in mult_by_path:
-            multipliers[path] = mult_by_path[path]
-        elif path in records:
-            multipliers[path] = _quality_multiplier(path, concept_metadata(records[path][0]))
+        di = p2d.get(path)
+        if di is not None:
+            multipliers[path] = all_mults[di]
     fused = _vectors.fuse(rrf_lexical, phrase, vector, effective_query, multipliers=multipliers)
-    placed = set(fused)
-    order = fused + [p for p in lexical_paths if p not in placed]  # lexical matches past the fusion
+    if lex_eval is not None:
+        vector_only_in_fused = sum(1 for p in fused if lex_eval.matched_doc_for_path(p) is None)
+        total = lex_eval.total + vector_only_in_fused
+    else:
+        total = len(fused)
+
+    if top_k is not None and top_k <= 0:
+        return [], total, {"mode": "hybrid", **state}
+    if top_k is not None and top_k <= len(fused):
+        order_slice = fused[:top_k]
+    elif lex_eval is None:
+        order_slice = fused if top_k is None else fused[:top_k]
+    else:
+        placed = set(fused)
+        if top_k is None:
+            rest_hyb.sort(reverse=True)
+            extra_docs = rest_hyb
+        else:
+            extra_docs = heapq.nlargest(top_k, rest_hyb)
+        order_slice = list(fused)
+        for item in extra_docs:
+            p = snap_records[item[4]][1]
+            if p not in placed:
+                order_slice.append(p)
+                if top_k is not None and len(order_slice) >= top_k:
+                    break
+
     vector_rank = {path: i + 1 for i, path in enumerate(vector)}
     rows = []
-    for path in order[:top_k]:
-        if path in by_path:
-            (row,) = _lexical_rows([by_path[path]], query)
-        elif path in records:
-            row = _vector_only_row(path, *records[path])
+    for path in order_slice:
+        matched_doc = lex_eval.matched_doc_for_path(path) if lex_eval is not None else None
+        if matched_doc is not None and lex_eval is not None:
+            entry = lex_eval.materialize_doc(matched_doc, apply_active_quality=False)
+            (row,) = _lexical_rows([entry], query)
+            row["retrieval"] = "both" if path in vector_rank else "lexical"
         else:
-            continue
-        row["retrieval"] = "both" if path in by_path and path in vector_rank else (
-            "lexical" if path in by_path else "vector")
+            di = p2d.get(path)
+            if di is None:
+                continue
+            _p, _rel, fm, body, _t = snap_records[di]
+            row = _vector_only_row(path, fm, body)
+            row["retrieval"] = "vector"
         if path in vector_rank:
             row["vector_rank"] = vector_rank[path]
         rows.append(row)
-    _attach_navigation(rows, snapshot, records)
-    return rows, len(order), {"mode": "hybrid", **state}
+    _attach_navigation(rows, snapshot, path_to_doc=p2d)
+    return rows, total, {"mode": "hybrid", **state}
 
 
 def embedding_state(root: Path) -> dict | None:
@@ -2825,10 +3506,23 @@ def warm(root: Path) -> bool:
     view = replaced = None  # the last references to the previous generation (its snapshot, indexes, matrix)
     if freed:
         _malloc.trim()  # once they are gone: the trims at its scan and matrix ran while reads still held it
-    if vstore is not None and search_index._needs_persist and not search_index._persisted:
-        _persist_search_index_cache(root, search_index)
-        search_index._persisted = True
-        search_index._keys = None
+    if vstore is not None:
+        need_idx = search_index._needs_persist and not search_index._persisted
+        need_cjk = search_index._needs_cjk_persist and not search_index._cjk_persisted
+        if need_idx or need_cjk:
+            shared_keys = search_index._keys
+            if shared_keys is None and need_idx and need_cjk:
+                shared_keys = [
+                    _search_entry_key(_raw_search_inputs(rec[1], rec[2], rec[3])) for rec in search_index.records
+                ]
+                search_index._keys = shared_keys
+            if need_idx:
+                _persist_search_index_cache(root, search_index)
+                search_index._persisted = True
+            if need_cjk:
+                _persist_cjk_csr_cache(root, search_index, keys=shared_keys)
+                search_index._cjk_persisted = True
+            search_index._keys = None
     return False
 
 
@@ -2857,25 +3551,356 @@ def _vector_only_row(rel: str, fm: dict, body: str) -> dict:
 def _lexical_search_page(root: Path, query: str, top_k: int | None = 10) -> tuple[list[dict], int]:
     """The lexical ranking: every concept matching a query term, best first."""
     snapshot = _read_snapshot(root)
-    ranked = _lexical_ranking(root, query, snapshot)
-    rows = _lexical_rows(ranked[:top_k], query)
-    _attach_navigation(rows, snapshot)
-    return rows, len(ranked)
+    lex_eval = _lexical_eval(root, query, snapshot)
+    if lex_eval is None:
+        return [], 0
+    effective_query, _ = _strip_boolean_operators(query)
+    ranked, total = lex_eval.top_lexical(top_k=top_k, apply_active_quality=True, query=effective_query)
+    rows = _lexical_rows(ranked, query)
+    _attach_navigation(rows, snapshot, path_to_doc=lex_eval.index.path_to_doc)
+    return rows, total
 
 
 _LEXICAL_ACTIVE_DAMP = 0.15  # active quality spread (~±3-4%) for pure lexical & hybrid identity-phrase hits
+_WIDE_DENSE_POSTINGS_MIN = 512  # switch to dense array accumulation when total postings across query terms >= this
 
 
-def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
-    """Raw BM25-style lexical scores and precomputed multipliers per matching concept (one postings pass)."""
+class _LexicalEval:
+    """Intermediate lexical scoring state: avoids allocating 5,000+ ``match`` dicts & term lists
+    on wide queries while preserving 100% bit-identical Top-K selection, exact ``total``,
+    ``top_base``, dated-series crowding thresholds, and O(1) materialization for vector hits."""
+
+    __slots__ = (
+        "index",
+        "records",
+        "metas",
+        "ranks",
+        "mults",
+        "term_names",
+        "effective_n_terms",
+        "matched_docs",
+        "total",
+        "top_base",
+        "dense",
+        "tbits_arr",
+        "fmask_arr",
+        "raw_arr",
+        "nps_arr",
+        "tbits_dict",
+        "fmask_dict",
+        "raw_dict",
+        "nps_dict",
+        "has_phrase_docs",
+        "active_phrase_docs",
+    )
+
+    def __init__(
+        self,
+        *,
+        index: _SearchIndex,
+        metas: list[dict],
+        ranks: list[int],
+        mults: list[float],
+        term_names: list[str],
+        effective_n_terms: int,
+        matched_docs: list[int],
+        top_base: float,
+        dense: bool,
+        tbits_arr: list[int] | None,
+        fmask_arr: list[int] | None,
+        raw_arr: list[float] | None,
+        nps_arr: list[float] | None,
+        tbits_dict: dict[int, int] | None,
+        fmask_dict: dict[int, int] | None,
+        raw_dict: dict[int, float] | None,
+        nps_dict: dict[int, float] | None,
+        has_phrase_docs: set[int],
+        active_phrase_docs: set[int],
+    ) -> None:
+        self.index = index
+        self.records = index.records
+        self.metas = metas
+        self.ranks = ranks
+        self.mults = mults
+        self.term_names = term_names
+        self.effective_n_terms = effective_n_terms
+        self.matched_docs = matched_docs
+        self.total = len(matched_docs)
+        self.top_base = top_base
+        self.dense = dense
+        self.tbits_arr = tbits_arr
+        self.fmask_arr = fmask_arr
+        self.raw_arr = raw_arr
+        self.nps_arr = nps_arr
+        self.tbits_dict = tbits_dict
+        self.fmask_dict = fmask_dict
+        self.raw_dict = raw_dict
+        self.nps_dict = nps_dict
+        self.has_phrase_docs = has_phrase_docs
+        self.active_phrase_docs = active_phrase_docs
+
+    def matched_doc_for_path(self, path: str) -> int | None:
+        di = self.index.path_to_doc.get(path)
+        if di is None:
+            return None
+        if self.dense:
+            assert self.tbits_arr is not None
+            return di if self.tbits_arr[di] else None
+        assert self.tbits_dict is not None
+        return di if di in self.tbits_dict else None
+
+    def _build_match(self, doc: int) -> dict:
+        field_names = tuple(_SEARCH_WEIGHTS.keys())
+        if self.dense:
+            assert self.tbits_arr is not None and self.fmask_arr is not None
+            tb = self.tbits_arr[doc]
+            mask = self.fmask_arr[doc]
+        else:
+            assert self.tbits_dict is not None and self.fmask_dict is not None
+            tb = self.tbits_dict[doc]
+            mask = self.fmask_dict[doc]
+        term_names = self.term_names
+        mterms: list[str] = []
+        t = tb
+        while t:
+            lsb = t & -t
+            mterms.append(term_names[lsb.bit_length() - 1])
+            t ^= lsb
+        return {
+            "phrase": doc in self.has_phrase_docs,
+            "coverage": round(len(mterms) / self.effective_n_terms, 3),
+            "fields": [name for i, name in enumerate(field_names) if mask >> i & 1],
+            "terms": mterms,
+        }
+
+    def materialize_doc(
+        self,
+        doc: int,
+        *,
+        apply_active_quality: bool,
+        eff_score: float | None = None,
+    ) -> tuple:
+        _path, rel, fm, body, _text = self.records[doc]
+        meta = self.metas[doc]
+        active_phrase = doc in self.active_phrase_docs
+        if self.dense:
+            assert self.raw_arr is not None and self.nps_arr is not None
+            raw_score = self.raw_arr[doc]
+            nps = self.nps_arr[doc]
+        else:
+            assert self.raw_dict is not None and self.nps_dict is not None
+            raw_score = self.raw_dict[doc]
+            nps = self.nps_dict[doc]
+        if eff_score is None:
+            mult = self.mults[doc]
+            if mult <= _vectors.RRF_INACTIVE_CAP:
+                eff = mult
+            elif apply_active_quality or active_phrase:
+                eff = 1.0 + _LEXICAL_ACTIVE_DAMP * (mult - 1.0)
+            else:
+                eff = 1.0
+            eff_score = round(raw_score * eff, 4)
+        match = self._build_match(doc)
+        return (active_phrase, eff_score, self.ranks[doc], meta["generated_at"], (rel, fm, body, match, meta), nps)
+
+    def materialize_all_raw(self) -> list[tuple]:
+        """Full raw tuples for ``_lexical_scored`` compatibility in ascending ``doc`` order."""
+        records = self.records
+        metas = self.metas
+        ranks = self.ranks
+        mults = self.mults
+        ap_docs = self.active_phrase_docs
+        raw_src = self.raw_arr if self.dense else self.raw_dict
+        nps_src = self.nps_arr if self.dense else self.nps_dict
+        assert raw_src is not None and nps_src is not None
+        out: list[tuple] = []
+        for doc in sorted(self.matched_docs):
+            _path, rel, fm, body, _text = records[doc]
+            meta = metas[doc]
+            match = self._build_match(doc)
+            out.append(
+                (
+                    doc in ap_docs,
+                    raw_src[doc],
+                    mults[doc],
+                    ranks[doc],
+                    meta["generated_at"],
+                    (rel, fm, body, match, meta),
+                    nps_src[doc],
+                )
+            )
+        return out
+
+    def top_lexical(
+        self,
+        *,
+        top_k: int | None,
+        apply_active_quality: bool,
+        query: str = "",
+    ) -> tuple[list[tuple], int]:
+        """Exact top-``top_k`` lexical entries matching ``_rank_lexical_scored(...)[:top_k]`` bit-for-bit."""
+        if top_k is not None and top_k <= 0:
+            return [], self.total
+        metas = self.metas
+        ranks = self.ranks
+        mults = self.mults
+        records = self.records
+        ap_docs = self.active_phrase_docs
+        inactive_cap = _vectors.RRF_INACTIVE_CAP
+        damp = _LEXICAL_ACTIVE_DAMP
+        raw_src = self.raw_arr if self.dense else self.raw_dict
+        assert raw_src is not None
+
+        ap_cands: list[tuple[float, int, str, int, int]] = []
+        rest_scores: list[tuple[float, int]] = []
+        for doc in self.matched_docs:
+            mult = mults[doc]
+            ap = doc in ap_docs
+            if mult <= inactive_cap:
+                eff = mult
+            elif apply_active_quality or ap:
+                eff = 1.0 + damp * (mult - 1.0)
+            else:
+                eff = 1.0
+            sc = round(raw_src[doc] * eff, 4)
+            if ap:
+                ap_cands.append((sc, ranks[doc], metas[doc]["generated_at"], -doc, doc))
+            else:
+                rest_scores.append((sc, doc))
+
+        ap_cands.sort(reverse=True)
+        if top_k is not None and len(ap_cands) >= top_k:
+            return [
+                self.materialize_doc(x[4], apply_active_quality=apply_active_quality, eff_score=x[0])
+                for x in ap_cands[:top_k]
+            ], self.total
+
+        need = None if top_k is None else (top_k - len(ap_cands))
+        do_crowd = apply_active_quality and bool(query) and self.total > 1 and not _vectors.query_mentions_date(query)
+
+        if need is None or len(rest_scores) <= need:
+            pool = [
+                (sc, ranks[d], metas[d]["generated_at"], -d, d)
+                for sc, d in rest_scores
+            ]
+            pool.sort(reverse=True)
+            if do_crowd and pool:
+                first_paths = [records[x[4]][1] for x in ap_cands]
+                rest_paths = [records[x[4]][1] for x in pool]
+                inactive = {records[x[4]][1] for x in pool if mults[x[4]] <= inactive_cap}
+                penalties = _vectors.series_crowd_penalties(
+                    rest_paths, query, seed_paths=first_paths, inactive_paths=inactive,
+                )
+                if penalties:
+                    # Preserve Timsort stability from the initial sort by sorting on (sc, rank, gen_at) only.
+                    pool = [
+                        (round(sc * penalties[records[d][1]], 4), rk, ga, nd, d)
+                        if records[d][1] in penalties
+                        else (sc, rk, ga, nd, d)
+                        for sc, rk, ga, nd, d in pool
+                    ]
+                    pool.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            top_rest = pool if need is None else pool[:need]
+        else:
+            top_need = heapq.nlargest(
+                need,
+                ((sc, ranks[d], metas[d]["generated_at"], -d, d) for sc, d in rest_scores),
+            )
+            if do_crowd:
+                # Any doc with pre-penalty score < round(cutoff * SERIES_CROWD_FLOOR, 4) can neither
+                # overtake the top-`need` docs (whose post-penalty scores are all >= thresh) nor
+                # affect series_crowd_penalties counts of any higher-scoring doc.
+                thresh = round(top_need[-1][0] * _vectors.SERIES_CROWD_FLOOR, 4)
+                pool = [
+                    (sc, ranks[d], metas[d]["generated_at"], -d, d)
+                    for sc, d in rest_scores
+                    if sc >= thresh
+                ]
+                pool.sort(reverse=True)
+                first_paths = [records[x[4]][1] for x in ap_cands]
+                rest_paths = [records[x[4]][1] for x in pool]
+                inactive = {records[x[4]][1] for x in pool if mults[x[4]] <= inactive_cap}
+                penalties = _vectors.series_crowd_penalties(
+                    rest_paths, query, seed_paths=first_paths, inactive_paths=inactive,
+                )
+                if penalties:
+                    pool = [
+                        (round(sc * penalties[records[d][1]], 4), rk, ga, nd, d)
+                        if records[d][1] in penalties
+                        else (sc, rk, ga, nd, d)
+                        for sc, rk, ga, nd, d in pool
+                    ]
+                    pool.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+                top_rest = pool[:need]
+            else:
+                top_rest = top_need
+
+        out = [
+            self.materialize_doc(x[4], apply_active_quality=apply_active_quality, eff_score=x[0])
+            for x in ap_cands
+        ]
+        out.extend(
+            self.materialize_doc(x[4], apply_active_quality=apply_active_quality, eff_score=x[0])
+            for x in top_rest
+        )
+        return out, self.total
+
+    def hybrid_candidates(self) -> tuple[list[str], set[str], list[tuple[float, int, str, int, int]]]:
+        """Exact ``(rrf_lexical, phrase_set, rest_hyb_tuples)`` for ``hybrid_search_page``."""
+        metas = self.metas
+        ranks = self.ranks
+        mults = self.mults
+        records = self.records
+        ap_docs = self.active_phrase_docs
+        inactive_cap = _vectors.RRF_INACTIVE_CAP
+        damp = _LEXICAL_ACTIVE_DAMP
+        raw_src = self.raw_arr if self.dense else self.raw_dict
+        nps_src = self.nps_arr if self.dense else self.nps_dict
+        assert raw_src is not None and nps_src is not None
+
+        score_floor = self.top_base * _RRF_LEX_SCORE_FLOOR if self.top_base > 0.0 else 0.0
+        ap_cands: list[tuple[float, int, str, int, int]] = []
+        rest_all: list[tuple[float, int, str, int, int]] = []
+        rest_elig: list[tuple[float, int, str, int, int]] = []
+        for doc in self.matched_docs:
+            mult = mults[doc]
+            ap = doc in ap_docs
+            if mult <= inactive_cap:
+                eff = mult
+            elif ap:
+                eff = 1.0 + damp * (mult - 1.0)
+            else:
+                eff = 1.0
+            sc = round(raw_src[doc] * eff, 4)
+            tup = (sc, ranks[doc], metas[doc]["generated_at"], -doc, doc)
+            if ap:
+                ap_cands.append(tup)
+            else:
+                rest_all.append(tup)
+                if score_floor == 0.0 or nps_src[doc] >= score_floor:
+                    rest_elig.append(tup)
+
+        ap_cands.sort(reverse=True)
+        top_elig = (
+            sorted(rest_elig, reverse=True)
+            if len(rest_elig) <= _vectors.CANDIDATES
+            else heapq.nlargest(_vectors.CANDIDATES, rest_elig)
+        )
+        ap_paths = [records[x[4]][1] for x in ap_cands]
+        rrf_lexical = ap_paths + [records[x[4]][1] for x in top_elig]
+        return rrf_lexical, set(ap_paths), rest_all
+
+
+def _lexical_eval(root: Path, query: str, snapshot: _Snapshot | None = None) -> _LexicalEval | None:
+    """Fast single-pass BM25-style lexical evaluation using dense/sparse bitmask accumulation."""
     cleaned_query, stripped_bool = _strip_boolean_operators(query)
     phrase = "" if stripped_bool else _normalize_search_text(query)
     terms = _tokens(cleaned_query)
     if not terms:
-        return []
+        return None
     index = _derived(snapshot or _read_snapshot(root), _SearchIndex)
     if not index.records:
-        return []
+        return None
 
     subphrases = _subphrases(cleaned_query, phrase)
     n_terms = len(terms)
@@ -2916,84 +3941,204 @@ def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -
             scored_terms.append((term, entry))
 
     effective_n_terms = max(1, len(scored_terms))
-
-    # Each concept's lexical score sums its terms' contributions in query order, as it always has.
-    lexical: dict[int, float] = {}
-    matched_terms: dict[int, list[str]] = {}
-    matched_fields: dict[int, int] = {}
-    matched_idf: dict[int, float] = {}
+    term_names = [t for t, _ in scored_terms]
+    n_docs = len(index.records)
+    total_postings = sum(len(entry[0]) for _, entry in scored_terms)
+    if total_postings == 0:
+        return None
+    dense = total_postings >= _WIDE_DENSE_POSTINGS_MIN
     total_idf = 0.0
-    for term, (docs, contributions, masks, idf) in scored_terms:
-        total_idf += idf
-        for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
-            lexical[doc] = lexical.get(doc, 0.0) + contribution
-            if doc in matched_terms:
-                matched_terms[doc].append(term)
-                matched_fields[doc] |= mask
-                if use_idf_cov:
-                    matched_idf[doc] += idf
+
+    # Accumulate term contributions in query order using an integer bitmask per doc instead of
+    # allocating thousands of per-doc Python lists.
+    tbits_arr: list[int] | None = None
+    fmask_arr: list[int] | None = None
+    lex_arr: list[float] | None = None
+    midf_arr: list[float] | None = None
+    tbits_dict: dict[int, int] | None = None
+    fmask_dict: dict[int, int] | None = None
+    lex_dict: dict[int, float] | None = None
+    midf_dict: dict[int, float] | None = None
+    matched_docs: list[int] = []
+
+    if dense:
+        lex_arr = [0.0] * n_docs
+        tbits_arr = [0] * n_docs
+        fmask_arr = [0] * n_docs
+        if use_idf_cov:
+            midf_arr = [0.0] * n_docs
+        for ti, (_term, (docs, contributions, masks, idf)) in enumerate(scored_terms):
+            total_idf += idf
+            tbit = 1 << ti
+            if use_idf_cov and midf_arr is not None:
+                for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
+                    tb = tbits_arr[doc]
+                    if not tb:
+                        matched_docs.append(doc)
+                    tbits_arr[doc] = tb | tbit
+                    lex_arr[doc] += contribution
+                    fmask_arr[doc] |= mask
+                    midf_arr[doc] += idf
             else:
-                matched_terms[doc] = [term]
-                matched_fields[doc] = mask
-                if use_idf_cov:
-                    matched_idf[doc] = idf
+                for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
+                    tb = tbits_arr[doc]
+                    if not tb:
+                        matched_docs.append(doc)
+                    tbits_arr[doc] = tb | tbit
+                    lex_arr[doc] += contribution
+                    fmask_arr[doc] |= mask
+    else:
+        lex_dict = {}
+        tbits_dict = {}
+        fmask_dict = {}
+        if use_idf_cov:
+            midf_dict = {}
+        for ti, (_term, (docs, contributions, masks, idf)) in enumerate(scored_terms):
+            total_idf += idf
+            tbit = 1 << ti
+            if use_idf_cov and midf_dict is not None:
+                for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
+                    if doc in tbits_dict:
+                        lex_dict[doc] += contribution
+                        tbits_dict[doc] |= tbit
+                        fmask_dict[doc] |= mask
+                        midf_dict[doc] += idf
+                    else:
+                        matched_docs.append(doc)
+                        lex_dict[doc] = contribution
+                        tbits_dict[doc] = tbit
+                        fmask_dict[doc] = mask
+                        midf_dict[doc] = idf
+            else:
+                for doc, contribution, mask in zip(docs, contributions, masks, strict=True):
+                    if doc in tbits_dict:
+                        lex_dict[doc] += contribution
+                        tbits_dict[doc] |= tbit
+                        fmask_dict[doc] |= mask
+                    else:
+                        matched_docs.append(doc)
+                        lex_dict[doc] = contribution
+                        tbits_dict[doc] = tbit
+                        fmask_dict[doc] = mask
+
+    if not matched_docs:
+        return None
+
+    sub_scores: dict[int, float] = {}
+    if subphrases:
+        for sub in subphrases:
+            sdocs, sweights = index.subphrase_weights(sub, base_postings)
+            if dense and tbits_arr is not None:
+                for d, bw in zip(sdocs, sweights, strict=True):
+                    tb = tbits_arr[d]
+                    if tb and (tb & (tb - 1)):
+                        sub_scores[d] = sub_scores.get(d, 0.0) + bw * 0.6
+            elif tbits_dict is not None:
+                for d, bw in zip(sdocs, sweights, strict=True):
+                    tb = tbits_dict.get(d, 0)
+                    if tb and (tb & (tb - 1)):
+                        sub_scores[d] = sub_scores.get(d, 0.0) + bw * 0.6
 
     metas, ranks, mults = index.metadata_view()
     check_phrase = (not expanded_any) and n_terms > 1 and bool(phrase)
     padded_phrase = _phrase_needle(phrase) if check_phrase else ""
+    all_terms_mask = (1 << n_terms) - 1
     weights = tuple(_SEARCH_WEIGHTS.values())
     field_names = tuple(_SEARCH_WEIGHTS.keys())
     identity_fields = tuple(name in _IDENTITY_PHRASE_FIELDS for name in field_names)
     fields_all = index.fields
-    records = index.records
+    inactive_cap = _vectors.RRF_INACTIVE_CAP
+    sub_get = sub_scores.get
+    inv_total_idf = (0.25 / total_idf) if (use_idf_cov and total_idf > 0.0) else 0.0
 
-    sub_scores: dict[int, float] = {}
-    if subphrases and lexical:
-        for sub in subphrases:
-            sdocs, sweights = index.subphrase_weights(sub, base_postings)
-            for d, bw in zip(sdocs, sweights, strict=True):
-                mterms = matched_terms.get(d)
-                if mterms is not None and len(mterms) >= 2:
-                    sub_scores[d] = sub_scores.get(d, 0.0) + bw * 0.6
+    has_phrase_docs: set[int] = set()
+    active_phrase_docs: set[int] = set()
+    top_base = 0.0
+    raw_arr: list[float] | None = [0.0] * n_docs if dense else None
+    nps_arr: list[float] | None = [0.0] * n_docs if dense else None
+    raw_dict: dict[int, float] | None = None if dense else {}
+    nps_dict: dict[int, float] | None = None if dense else {}
 
-    scored = []
-    for doc in sorted(lexical):
-        _path, rel, fm, body, _text = records[doc]
-        mterms = matched_terms[doc]
-        dfields = fields_all[doc]
-        phrase_score = 0.0
-        has_phrase = False
-        has_identity_phrase = False
-        if check_phrase and len(mterms) == n_terms:
-            for is_identity, w, text in zip(identity_fields, weights, dfields, strict=True):
-                if padded_phrase in text:
-                    phrase_score += w * 2.0
-                    has_phrase = True
-                    if is_identity:
-                        has_identity_phrase = True
-        sub_score = sub_scores.get(doc, 0.0)
-        base_lex = lexical[doc]
-        if use_idf_cov and total_idf > 0.0:
-            base_lex *= 0.75 + 0.25 * (matched_idf[doc] / total_idf)
-        meta = metas[doc]
-        non_phrase_score = round(base_lex + sub_score, 4)
-        raw_score = base_lex + phrase_score + sub_score
-        knowledge_rank = ranks[doc]
-        # Hard exact-phrase pinning applies only to active (mult > RRF_INACTIVE_CAP, i.e.
-        # non-deprecated, non-stale, stable) identity-field hits (path, title, aliases), so
-        # stale/draft/deprecated concepts and non-identity matches retain BM25 phrase_score
-        # and truthful match["phrase"] without bypassing RRF/vector ranking or lifecycle demotion.
-        active_phrase = has_identity_phrase and mults[doc] > _vectors.RRF_INACTIVE_CAP
-        mask = matched_fields[doc]
-        match = {
-            "phrase": has_phrase,
-            "coverage": round(len(mterms) / effective_n_terms, 3),
-            "fields": [field for i, field in enumerate(field_names) if mask >> i & 1],
-            "terms": mterms,
-        }
-        scored.append((active_phrase, raw_score, mults[doc], knowledge_rank, meta["generated_at"],
-                       (rel, fm, body, match, meta), non_phrase_score))
-    return scored
+    if dense:
+        assert lex_arr is not None and tbits_arr is not None and raw_arr is not None and nps_arr is not None
+        for doc in matched_docs:
+            base_lex = lex_arr[doc]
+            if inv_total_idf and midf_arr is not None:
+                base_lex *= 0.75 + inv_total_idf * midf_arr[doc]
+            sub_score = sub_get(doc, 0.0)
+            nps = round(base_lex + sub_score, 4)
+            nps_arr[doc] = nps
+            if nps > top_base:
+                top_base = nps
+            phrase_score = 0.0
+            if check_phrase and tbits_arr[doc] == all_terms_mask:
+                has_phrase = False
+                has_identity_phrase = False
+                for is_identity, w, text in zip(identity_fields, weights, fields_all[doc], strict=True):
+                    if padded_phrase in text:
+                        phrase_score += w * 2.0
+                        has_phrase = True
+                        if is_identity:
+                            has_identity_phrase = True
+                if has_phrase:
+                    has_phrase_docs.add(doc)
+                    if has_identity_phrase and mults[doc] > inactive_cap:
+                        active_phrase_docs.add(doc)
+            raw_arr[doc] = base_lex + phrase_score + sub_score
+    else:
+        assert lex_dict is not None and tbits_dict is not None and raw_dict is not None and nps_dict is not None
+        for doc in matched_docs:
+            base_lex = lex_dict[doc]
+            if inv_total_idf and midf_dict is not None:
+                base_lex *= 0.75 + inv_total_idf * midf_dict[doc]
+            sub_score = sub_get(doc, 0.0)
+            nps = round(base_lex + sub_score, 4)
+            nps_dict[doc] = nps
+            if nps > top_base:
+                top_base = nps
+            phrase_score = 0.0
+            if check_phrase and tbits_dict[doc] == all_terms_mask:
+                has_phrase = False
+                has_identity_phrase = False
+                for is_identity, w, text in zip(identity_fields, weights, fields_all[doc], strict=True):
+                    if padded_phrase in text:
+                        phrase_score += w * 2.0
+                        has_phrase = True
+                        if is_identity:
+                            has_identity_phrase = True
+                if has_phrase:
+                    has_phrase_docs.add(doc)
+                    if has_identity_phrase and mults[doc] > inactive_cap:
+                        active_phrase_docs.add(doc)
+            raw_dict[doc] = base_lex + phrase_score + sub_score
+
+    return _LexicalEval(
+        index=index,
+        metas=metas,
+        ranks=ranks,
+        mults=mults,
+        term_names=term_names,
+        effective_n_terms=effective_n_terms,
+        matched_docs=matched_docs,
+        top_base=top_base,
+        dense=dense,
+        tbits_arr=tbits_arr,
+        fmask_arr=fmask_arr,
+        raw_arr=raw_arr,
+        nps_arr=nps_arr,
+        tbits_dict=tbits_dict,
+        fmask_dict=fmask_dict,
+        raw_dict=raw_dict,
+        nps_dict=nps_dict,
+        has_phrase_docs=has_phrase_docs,
+        active_phrase_docs=active_phrase_docs,
+    )
+
+
+def _lexical_scored(root: Path, query: str, snapshot: _Snapshot | None = None) -> list[tuple]:
+    """Raw BM25-style lexical scores and precomputed multipliers per matching concept (one postings pass)."""
+    lex_eval = _lexical_eval(root, query, snapshot)
+    return [] if lex_eval is None else lex_eval.materialize_all_raw()
 
 
 def _rank_lexical_scored(scored: list[tuple], *, apply_active_quality: bool, query: str = "") -> list[tuple]:

@@ -2013,15 +2013,18 @@ def test_incremental_pull_preserves_memos_and_base_overlay_across_mutations_and_
     B.drop_snapshots()
     snap0 = take_settled_snap()
     idx0 = B._derived(snap0, B._SearchIndex)
-    # Warm all memos on snap0
+    # Warm all memos on snap0 (including 3-char non-indexed CJK terms to exercise _raw_cjk_memo carry-over)
     idx0.postings("sharedtok")
     idx0.postings("支付")
     idx0.postings("留存")
     idx0.postings("独有")
+    idx0.postings("支付留")
+    idx0.postings("独有汉")
     idx0.subphrase_weights("web exp exposure")
     idx0.subphrase_weights("a b")
     idx0.camel_field_postings("alpha")
     assert "sharedtok" in idx0.memo and "支付" in idx0.memo
+    assert "支付留" in idx0._raw_cjk_memo and "独有汉" in idx0._raw_cjk_memo
     assert "web exp exposure" in idx0._sub_memo and "a b" in idx0._sub_memo
 
     # Pull 1: frontmatter-only change (verified timestamp toggled; searchable fields identical).
@@ -2069,12 +2072,12 @@ def test_incremental_pull_preserves_memos_and_base_overlay_across_mutations_and_
     assert idx2._inv_base is idx0._inv_base
     assert idx2._inv_overlay is not None
     assert "web exp exposure" in idx2._sub_memo and "a b" in idx2._sub_memo
-    assert "支付" in idx2._raw_cjk_memo and "独有" in idx2._raw_cjk_memo
+    assert "支付留" in idx2._raw_cjk_memo and "独有汉" in idx2._raw_cjk_memo
     # Characters updated incrementally and zero-count removed chars ('独', '有', '汉') dropped cleanly.
     assert dict(idx2.characters) == dict(ref2.characters)
     assert "独" not in idx2.characters
 
-    # Warm CJK bigram carried via _raw_cjk_memo must rescore WITHOUT scanning unchanged doc body.
+    # Both CJK CSR bigrams ('支付') and carried 3-char _raw_cjk_memo ('支付留') must rescore WITHOUT scanning body.
     cjk_scans: list[str] = []
 
     class _CjkTrap(str):
@@ -2086,7 +2089,8 @@ def test_incremental_pull_preserves_memos_and_base_overlay_across_mutations_and_
     orig_z = idx2.fields[z_i2]
     idx2.fields[z_i2] = (*orig_z[:5], _CjkTrap(orig_z[5]))
     assert idx2.postings("支付") == ref2.postings("支付")
-    assert cjk_scans == [], f"post-pull carried CJK term must rescore from raw counts without body scan: {cjk_scans}"
+    assert idx2.postings("支付留") == ref2.postings("支付留")
+    assert cjk_scans == [], f"post-pull CJK CSR & carried raw CJK must rescore without body scan: {cjk_scans}"
     idx2.fields[z_i2] = orig_z
 
     # Every postings / subphrase / camel lookup on snap2 matches linear reference bit-for-bit,
@@ -2240,3 +2244,414 @@ def test_incremental_pull_memo_carryover_thread_safety_and_fallbacks(
     assert list(pdocs) == [0, 1, 2]
     assert list(pmasks) == [32, 32, 32]
     assert ptfs.typecode == "I" and list(ptfs) == [3, 66000, 7]
+
+
+def test_cjk_csr_index_eliminates_cold_cjk_scans_and_matches_linear_exactness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-27 (0.3.92): cold CJK unigram & bigram postings are served from compact _CjkCsrIndex
+    with zero body scans even on high-DF/straddling bigrams, matching linear scan bit-for-bit across
+    non-overlapping repeated-char runs, multi-field/overflow TF, astral surrogates, and py/np builders."""
+    _write_concept(
+        tmp_path,
+        "features/cjk-core.md",
+        "数据分析 次日入金",
+        "核心数据 次日 入金 付费墙 天天 一一 一一一 一一一一 一一一一一 " + ("测验 " * 1030) + " 🚀数据分析🔥测试",
+        aliases=["商业数据事实层", "入金差距"],
+        tags=["数据", "入金"],
+        description="次日 10点 满7天 入金差距 数据事实",
+    )
+    _write_concept(
+        tmp_path,
+        "features/cjk-single.md",
+        "单字天点",
+        "只有正文含 天 与 点 以及 一一一 和 付费 决策。",
+    )
+    # Distractor contains BOTH '业' and '数' (and '据' and '事') separately, NEVER adjacent:
+    # under cjk_bm alone it was a false candidate whose body got scanned on '业数' / '据事'.
+    distractors = []
+    for i in range(8):
+        rel = f"notes/cjk-straddle-distractor-{i:02d}.md"
+        _write_concept(
+            tmp_path,
+            rel,
+            f"业务报告 {i}",
+            f"这里有 业 和 数 分开出现，还有 据 和 事 分开出现，以及 天 与 点 在第 {i} 篇。",
+        )
+        distractors.append(rel)
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+    ref = _force_linear_index(snap, monkeypatch)
+
+    assert idx._inv_base is not None and idx._inv_base.cjk is not None
+
+    # Trap BOTH distractor body (false candidate for '业数'/'据事' and true match for '天'/'点')
+    # and cjk-core body to prove cold CJK unigrams & bigrams perform ZERO body scans.
+    scanned: list[str] = []
+
+    class _CjkScanTrap(str):
+        def __contains__(self, item: object) -> bool:
+            scanned.append(str(item))
+            return super().__contains__(item)
+
+    for rel in (distractors[0], "features/cjk-core.md"):
+        di = next(i for i, rec in enumerate(idx.records) if rec[1] == rel)
+        idx.fields[di] = (*idx.fields[di][:5], _CjkScanTrap(idx.fields[di][5]))
+
+    for term in ("天", "点", "数据", "次日", "入金", "业数", "据事", "一一", "天天", "测验", "测试", "不存"):
+        assert idx.postings(term) == ref.postings(term), term
+    assert scanned == [], f"_CjkCsrIndex must serve cold CJK unigrams/bigrams with 0 body scans: {scanned}"
+
+    # Verify NumPy and pure-Python CJK CSR builders produce identical arrays on tricky edge cases
+    # including >1023, >8191, and >65535 TF overflows, multi-field hits, repeated chars, and astral chars.
+    edge_fields = [
+        (" 商业 ", " 🚀数据分析🔥 ", "", " 数据 ", " 一一一 一一一一 ", " " + ("测验 " * 1030) + " 一一一一一 "),
+        ("", "", "", "", "", " " + ("超长 " * 66000)),
+        (" ascii only ", "", "", "", "", " plain english text "),
+        ("", " 天天 ", "", "", "", " " + ("高频 " * 8200) + " 天 "),
+    ]
+    csr_np = B._build_cjk_csr_np(edge_fields)
+    csr_py = B._build_cjk_csr_py(edge_fields)
+    assert csr_np.keys == csr_py.keys
+    assert csr_np.p_off == csr_py.p_off
+    assert csr_np.e_off == csr_py.e_off
+    assert csr_np.postings == csr_py.postings
+    assert csr_np.extra == csr_py.extra
+    assert csr_np.extra.typecode == "I"
+
+
+def test_cjk_csr_base_overlay_incremental_pulls_compaction_and_sidecar_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-27 (0.3.92): _CjkCsrIndex supports zero-copy Base+Overlay across pulls (inserts,
+    multi-field deletes, overlay re-edits, compaction, GC release) and atomic sidecar disk caching
+    without modifying search-index-v1.idx."""
+    import gc
+    import time as _time
+    import weakref
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    _write_concept(
+        tmp_path,
+        "features/cjk-b-first.md",
+        "支付 支付首篇",
+        "支付留存 数据核心 天",
+        tags=["支付"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/cjk-m-middle.md",
+        "支付中篇",
+        "支付 支付 支付 支付留存 独有汉词 冷词 天",
+        tags=["支付"],
+    )
+    _write_concept(
+        tmp_path,
+        "features/cjk-z-last.md",
+        "支付尾篇",
+        "支付留存 冷词 稳定数据",
+        tags=["支付"],
+        description="支付尾篇描述",
+    )
+
+    # Configure embed cache dir to exercise atomic sidecar cache persistence + load + invalidation + corruption.
+    cache_dir = tmp_path / ".embed-cache"
+    monkeypatch.setenv("AIWIKI_EMBED_CACHE", str(cache_dir))
+    monkeypatch.setenv("AIWIKI_EMBED_URL", "http://127.0.0.1:1/unused")
+    monkeypatch.setenv("AIWIKI_EMBED_MODEL", "test-model")
+    monkeypatch.setenv("AIWIKI_EMBED_KEY", "test-key")
+    B._vectors._stores.clear()
+    B.drop_snapshots()
+
+    snap0 = B._snapshot(tmp_path)
+    idx0 = B._derived(snap0, B._SearchIndex)
+    assert idx0._inv_base is not None and idx0._inv_base.cjk is not None
+    # Persist both .idx and sidecar -cjk-csr-v1.bin directly.
+    B._persist_search_index_cache(tmp_path, idx0)
+    B._persist_cjk_csr_cache(tmp_path, idx0)
+    csr_path = B._cjk_csr_cache_path(tmp_path)
+    assert csr_path is not None and csr_path.is_file()
+
+    # Cold reload from sidecar cache must NOT invoke _build_cjk_csr!
+    def _forbid_build(*_args, **_kwargs):
+        raise AssertionError("_build_cjk_csr should not run on valid sidecar cache hit")
+
+    monkeypatch.setattr(B, "_build_cjk_csr", _forbid_build)
+    B.drop_snapshots()
+    snap_cached = B._snapshot(tmp_path)
+    idx_cached = B._derived(snap_cached, B._SearchIndex)
+    assert idx_cached._inv_base is not None and idx_cached._inv_base.cjk == idx0._inv_base.cjk
+    monkeypatch.undo()
+    monkeypatch.setattr(B, "time", clock)
+    monkeypatch.setenv("AIWIKI_EMBED_CACHE", str(cache_dir))
+    monkeypatch.setenv("AIWIKI_EMBED_URL", "http://127.0.0.1:1/unused")
+    monkeypatch.setenv("AIWIKI_EMBED_MODEL", "test-model")
+    monkeypatch.setenv("AIWIKI_EMBED_KEY", "test-key")
+
+    # Corrupt sidecar cache (both short header AND valid 60-byte header + trailing garbage) fails open cleanly.
+    valid_bytes = csr_path.read_bytes()
+    csr_path.write_bytes(valid_bytes + b"\x00\x01\x02\x03")
+    B.drop_snapshots()
+    snap_trailing = B._snapshot(tmp_path)
+    idx_trailing = B._derived(snap_trailing, B._SearchIndex)
+    assert idx_trailing._inv_base is not None and idx_trailing._inv_base.cjk == idx0._inv_base.cjk
+    assert idx_trailing._needs_cjk_persist is True
+
+    csr_path.write_bytes(b"AWCK0001corrupt-truncated")
+    B.drop_snapshots()
+    snap_corrupt = B._snapshot(tmp_path)
+    idx_corrupt = B._derived(snap_corrupt, B._SearchIndex)
+    assert idx_corrupt._inv_base is not None and idx_corrupt._inv_base.cjk == idx0._inv_base.cjk
+
+    # Re-persist valid sidecar cache, then modify a concept and confirm corpus digest invalidates stale cache.
+    B._persist_cjk_csr_cache(tmp_path, idx_corrupt)
+    _write_concept(
+        tmp_path,
+        "features/cjk-z-last.md",
+        "支付尾篇",
+        "支付留存 冷词 稳定数据 触发失效",
+        tags=["支付"],
+        description="支付尾篇描述",
+    )
+    B.drop_snapshots()
+    snap_inval = B._snapshot(tmp_path)
+    idx_inval = B._derived(snap_inval, B._SearchIndex)
+    assert len(idx_inval.postings("触发")[0]) == 1
+    # Restore original cjk-z-last before Pull 1 test
+    _write_concept(
+        tmp_path,
+        "features/cjk-z-last.md",
+        "支付尾篇",
+        "支付留存 冷词 稳定数据",
+        tags=["支付"],
+        description="支付尾篇描述",
+    )
+    B.drop_snapshots()
+    snap_corrupt = B._snapshot(tmp_path)
+    idx_corrupt = B._derived(snap_corrupt, B._SearchIndex)
+
+    # Pull 1: delete multi-field middle doc, insert new doc before all, edit first doc.
+    (tmp_path / "features/cjk-m-middle.md").unlink()
+    _write_concept(tmp_path, "analytics/cjk-a-ins.md", "支付新增", "支付留存 新增热词 天天", tags=["支付"])
+    _write_concept(tmp_path, "features/cjk-b-first.md", "支付首篇改", "支付变化 新数据", tags=["支付"])
+    snap1 = B._snapshot(tmp_path)
+    idx1 = B._derived(snap1, B._SearchIndex)
+    ref1 = _force_linear_index(snap1, monkeypatch)
+    assert idx1._inv_base is idx_corrupt._inv_base
+    assert idx1._inv_overlay is not None and idx1._inv_overlay.cjk is not None
+
+    # Trap unchanged tail doc body to confirm cold CJK lookup on Base+Overlay does 0 body scans.
+    scans: list[str] = []
+
+    class _Trap(str):
+        def __contains__(self, item: object) -> bool:
+            scans.append(str(item))
+            return super().__contains__(item)
+
+    z_i = next(i for i, rec in enumerate(idx1.records) if rec[1] == "features/cjk-z-last.md")
+    orig_z = idx1.fields[z_i]
+    idx1.fields[z_i] = (*orig_z[:5], _Trap(orig_z[5]))
+    for term in ("支付", "留存", "独有", "冷词", "新增", "变化", "天天", "天", "数据"):
+        assert idx1.postings(term) == ref1.postings(term), term
+    assert scans == [], f"Base+Overlay CJK CSR must not scan unchanged doc body: {scans}"
+    idx1.fields[z_i] = orig_z
+
+    # Pull 2: compaction via _INV_COMPACT_DOCS=1 + GC release of previous snapshots.
+    monkeypatch.setattr(B, "_INV_COMPACT_DOCS", 1)
+    _write_concept(tmp_path, "features/cjk-c-extra.md", "额外概念", "支付 额外数据")
+    snap2 = B._snapshot(tmp_path)
+    idx2 = B._derived(snap2, B._SearchIndex)
+    ref2 = _force_linear_index(snap2, monkeypatch)
+    assert idx2._inv_base is not idx_corrupt._inv_base and idx2._inv_overlay is None
+    for term in ("支付", "额外", "数据", "冷词"):
+        assert idx2.postings(term) == ref2.postings(term), term
+
+    w_snap = weakref.ref(snap_corrupt)
+    w_idx = weakref.ref(idx_corrupt)
+    del snap0, idx0, snap_cached, idx_cached, snap_corrupt, idx_corrupt, snap2, idx2, ref1, ref2
+    B.drop_snapshots()
+    gc.collect()
+    assert w_snap() is None and w_idx() is None
+    assert len(idx1.postings("支付")[0]) == 3
+
+
+def test_wide_query_bounded_topk_lexical_and_hybrid_exact_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-27 (0.3.92): cached path_to_doc and mathematically exact bounded Top-K lexical/hybrid
+    paths match full-materialization _lexical_scored/_rank_lexical_scored identically across >100
+    wide-matching concepts, dated-series crowding & ties, RRF_LEX_SCORE_FLOOR vs inactive docs,
+    low-lexical-rank vector hits, pure vector-only hits, and top_k in (5, 10, 120, None)."""
+    # 1. Active identity-field exact phrase + inactive deprecated identity-field exact phrase
+    _write_concept(
+        tmp_path,
+        "decisions/wide-target-active.md",
+        "支付回调 2026 决策",
+        "2026 支付回调 决策 细节 web_pay_cb",
+        tags=["2026", "payments"],
+    )
+    _write_concept(
+        tmp_path,
+        "decisions/wide-target-deprecated.md",
+        "支付回调 2026 决策 旧版",
+        "2026 支付回调 旧版",
+        status="deprecated",
+        superseded_by="decisions/wide-target-active.md",
+    )
+    # 2. Dated-series siblings that trigger SERIES_CROWD_FLOOR (0.72) boundary + post-penalty ties
+    for day in range(1, 9):
+        _write_concept(
+            tmp_path,
+            f"metrics/daily-pay-2026-12-{day:02d}.md",
+            f"支付回调 日报 2026-12-{day:02d}",
+            "2026 支付回调 支付回调 指标日报",
+        )
+    # 3. 125 wide-matching docs sharing ubiquitous token '2026' + varying relevance so total > CANDIDATES (100)
+    for i in range(125):
+        extra = " 支付回调" if i < 20 else (" 回调" if i < 60 else "")
+        _write_concept(
+            tmp_path,
+            f"notes/wide-item-{i:03d}.md",
+            f"Wide Item {i:03d}",
+            f"2026 general note {i}{extra} web_pay_cb a-b" if i % 5 == 0 else f"2026 general note {i}{extra}",
+        )
+    # 4. Pure vector-only concept (does NOT contain '2026' or '支付' or '回调')
+    _write_concept(
+        tmp_path,
+        "references/vector-only-semantic.md",
+        "Semantic Neighbor",
+        "Completely distinct vocabulary for semantic vector retrieval.",
+    )
+    # 5. Low-lexical-rank concept (only matches ubiquitous '2026' once in long body -> ranks > 120 lexically)
+    _write_concept(
+        tmp_path,
+        "references/low-lex-high-vec.md",
+        "Low Lex High Vec",
+        ("fillerword " * 120) + "2026",
+    )
+    # 6. Hub linking to wide-target-active to verify _attach_navigation parity
+    _write_concept(
+        tmp_path,
+        "hubs/payments-wide-hub.md",
+        "Payments Wide Hub",
+        "See [target](../decisions/wide-target-active.md) and [vec](../references/vector-only-semantic.md).",
+    )
+
+    B.drop_snapshots()
+    snap = B._snapshot(tmp_path)
+    idx = B._derived(snap, B._SearchIndex)
+    assert hasattr(idx, "path_to_doc")
+    assert idx.path_to_doc == {rec[1]: i for i, rec in enumerate(idx.records)}
+
+    def _ref_lexical_page(q: str, top_k: int | None):
+        ranked = B._lexical_ranking(tmp_path, q, snap)
+        rows = B._lexical_rows(ranked[:top_k], q)
+        B._attach_navigation(rows, snap)
+        return rows, len(ranked)
+
+    def _ref_hybrid_page(q: str, vector: list[str], top_k: int | None):
+        eff_q, _ = B._strip_boolean_operators(q)
+        raw = B._lexical_scored(tmp_path, q, snap)
+        ranked = B._rank_lexical_scored(raw, apply_active_quality=False)
+        lex_paths = [e[4][0] for e in ranked]
+        by_path = {e[4][0]: e for e in ranked}
+        phrase = {e[4][0] for e in ranked if e[0]}
+        top_b = max((e[5] for e in ranked), default=0.0)
+        if top_b > 0.0:
+            fl = top_b * B._RRF_LEX_SCORE_FLOOR
+            rrf_lex = [e[4][0] for e in ranked if e[0] or e[5] >= fl]
+        else:
+            rrf_lex = lex_paths
+        records = {rel: (fm, body) for _p, rel, fm, body, _t in snap.records}
+        _m, _r, mults = idx.metadata_view()
+        mp = {rec[1]: mult for rec, mult in zip(idx.records, mults, strict=True)}
+        multipliers = {p: mp[p] for p in (*rrf_lex[:B._vectors.CANDIDATES], *vector[:B._vectors.CANDIDATES]) if p in mp}
+        fused = B._vectors.fuse(rrf_lex, phrase, vector, eff_q, multipliers=multipliers)
+        placed = set(fused)
+        order = fused + [p for p in lex_paths if p not in placed]
+        vrank = {p: i + 1 for i, p in enumerate(vector)}
+        rows = []
+        for p in order[:top_k]:
+            if p in by_path:
+                (row,) = B._lexical_rows([by_path[p]], q)
+            elif p in records:
+                row = B._vector_only_row(p, *records[p])
+            else:
+                continue
+            row["retrieval"] = "both" if p in by_path and p in vrank else ("lexical" if p in by_path else "vector")
+            if p in vrank:
+                row["vector_rank"] = vrank[p]
+            rows.append(row)
+        B._attach_navigation(rows, snap, records)
+        return rows, len(order)
+
+    queries = [
+        "支付回调 2026",
+        "支付回调 2026 决策",
+        "2026 支付回调 web_pay_cb",
+        "2026 a-b",  # 1-token query + subphrase 'a b' -> guards dense tb & (tb - 1) (>=2 terms) check
+        "2026 支付回调 指标 日报 决策 旧版 细节 恢复 失败",  # >= 9 terms (IDF coverage path)
+        "2026",
+    ]
+
+    # Make sure dense accumulation path (>= _WIDE_DENSE_POSTINGS_MIN) is exercised on subphrase query too!
+    monkeypatch.setattr(B, "_WIDE_DENSE_POSTINGS_MIN", 10)
+    # Pure lexical path parity across top_k values
+    for q in queries:
+        for top_k in (5, 10, 120, None):
+            got_rows, got_total = B._lexical_search_page(tmp_path, q, top_k)
+            ref_rows, ref_total = _ref_lexical_page(q, top_k)
+            assert got_total == ref_total, (q, top_k)
+            assert got_rows == ref_rows, (q, top_k)
+
+    # Single-term query + subphrase ('2026 a-b') must NOT add subphrase bonus when only 1 term matched.
+    ab_scores = {r["path"]: r["score"] for r in B._lexical_search_page(tmp_path, "2026 a-b", None)[0]}
+    base_scores = {r["path"]: r["score"] for r in B._lexical_search_page(tmp_path, "2026", None)[0]}
+    assert ab_scores["notes/wide-item-000.md"] == base_scores["notes/wide-item-000.md"]
+
+    # Hybrid path parity with a mock vector store returning vector-only + low-lexical-rank + normal hits
+    fake_vector = [
+        "references/low-lex-high-vec.md",
+        "references/vector-only-semantic.md",
+        "notes/wide-item-120.md",
+        "decisions/wide-target-deprecated.md",
+        "decisions/wide-target-active.md",
+    ]
+
+    class _FakeVStore:
+        def ensure(self, s, _inputs, restart=True):
+            return object()
+
+        def rank(self, _index, _q):
+            return list(fake_vector), None
+
+        def state(self, _index):
+            return {"model": "fake", "chunks": 1, "embedded": 1, "ready": True}
+
+    monkeypatch.setattr(B._vectors, "store", lambda _root: _FakeVStore())
+    monkeypatch.setattr(B, "_vector_view", lambda _root, _vs: (snap, object()))
+
+    for q in queries:
+        for top_k in (5, 10, 120, None):
+            got_rows, got_total, got_ret = B.hybrid_search_page(tmp_path, q, top_k)
+            ref_rows, ref_total = _ref_hybrid_page(q, fake_vector, top_k)
+            assert got_ret is not None and got_ret["mode"] == "hybrid"
+            assert got_total == ref_total, (q, top_k)
+            assert got_rows == ref_rows, (q, top_k)
+            # Confirm low-lexical-rank vector hit gets retrieval=='both' with real lexical score/match!
+            low_row = next((r for r in got_rows if r["path"] == "references/low-lex-high-vec.md"), None)
+            if low_row is not None:
+                assert low_row["retrieval"] == "both"
+                assert low_row["score"] is not None and "2026" in low_row["match"]["terms"]
+            vec_only = next((r for r in got_rows if r["path"] == "references/vector-only-semantic.md"), None)
+            if vec_only is not None:
+                assert vec_only["retrieval"] == "vector" and vec_only["score"] is None
