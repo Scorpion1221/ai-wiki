@@ -1176,9 +1176,20 @@ _CJK_CSR_MAGIC = b"AWCK0001"
 _CJK_CSR_HEADER = struct.Struct("<8s16s16sIIIIB3x")
 _CJK_CSR_MAX_BYTES = 256 << 20  # sanity cap for sidecar CJK CSR cache (fail open on corruption)
 _CJK_CSR_ALGO_SIG = hashlib.blake2b(
-    "\0".join(("cjk-csr-v1", sys.byteorder, _CJK)).encode("utf-8"),
+    "\0".join(
+        (
+            "cjk-csr-v1",
+            sys.byteorder,
+            unicodedata.unidata_version,
+            _CJK,
+            _NORM_TOKEN_RE.pattern,
+            ",".join(_SEARCH_WEIGHTS.keys()),
+        )
+    ).encode("utf-8"),
     digest_size=16,
 ).digest()
+_MASK_BIT_COUNTS = tuple(m.bit_count() for m in range(64))
+_MASK_BIT_COUNTS_NP = _np.array(_MASK_BIT_COUNTS, dtype=_np.uint32) if _np is not None else None
 _IDX_ALGO_SIG = hashlib.blake2b(
     "\0".join(
         (
@@ -1437,7 +1448,7 @@ def _build_cjk_csr_np(fields_all: list[tuple[str, ...]]) -> _CjkCsrIndex:
             continue
         joined = "\x00".join(seg_texts)
         raw_bytes = joined.encode("utf-16-le")
-        codes = np.frombuffer(raw_bytes, dtype=np.uint16)
+        codes = np.frombuffer(raw_bytes, dtype="<u2")
         del joined
         expected_u16 = sum(seg_lens) + len(seg_lens) - 1
         lens_arr = seg_lens if len(codes) == expected_u16 else [len(s.encode("utf-16-le")) >> 1 for s in seg_texts]
@@ -1634,10 +1645,10 @@ def _build_cjk_csr(fields_all: list[tuple[str, ...]]) -> _CjkCsrIndex:
 def _load_cjk_csr_cache(path: Path, expected_digest: bytes, expected_n_docs: int) -> _CjkCsrIndex | None:
     """Load validated ``_CjkCsrIndex`` from atomic sidecar cache; fail open with None on any mismatch."""
     try:
-        file_size = path.stat().st_size
-        if file_size < _CJK_CSR_HEADER.size or file_size > _CJK_CSR_MAX_BYTES:
-            return None
         with open(path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size < _CJK_CSR_HEADER.size or file_size > _CJK_CSR_MAX_BYTES:
+                return None
             hdr = f.read(_CJK_CSR_HEADER.size)
             if len(hdr) != _CJK_CSR_HEADER.size:
                 return None
@@ -1645,6 +1656,8 @@ def _load_cjk_csr_cache(path: Path, expected_digest: bytes, expected_n_docs: int
             if magic != _CJK_CSR_MAGIC or sig != _CJK_CSR_ALGO_SIG or digest != expected_digest:
                 return None
             if n_docs != expected_n_docs or e_tc_byte not in (ord("H"), ord("I")):
+                return None
+            if n_p > 0 and n_docs == 0:
                 return None
             e_tc = chr(e_tc_byte)
             e_itemsize = 2 if e_tc == "H" else 4
@@ -1662,25 +1675,66 @@ def _load_cjk_csr_cache(path: Path, expected_digest: bytes, expected_n_docs: int
             postings.frombytes(f.read(n_p * 4))
             extra = array(e_tc)
             extra.frombytes(f.read(n_e * e_itemsize))
+        if (
+            len(keys) != n_keys
+            or len(p_off) != n_off
+            or len(e_off) != n_off
+            or len(postings) != n_p
+            or len(extra) != n_e
+        ):
+            return None
         if p_off[0] != 0 or p_off[-1] != n_p or e_off[0] != 0 or e_off[-1] != n_e:
             return None
-        if n_keys > 1:
-            if _np is not None:
-                ka = _np.frombuffer(keys, dtype=_np.uint32)
-                po = _np.frombuffer(p_off, dtype=_np.uint32)
-                eo = _np.frombuffer(e_off, dtype=_np.uint32)
-                if not (
-                    bool((ka[1:] > ka[:-1]).all())
-                    and bool((po[1:] >= po[:-1]).all())
-                    and bool((eo[1:] >= eo[:-1]).all())
-                ):
+        if _np is not None:
+            np = _np
+            if n_keys > 1:
+                ka = np.frombuffer(keys, dtype=np.uint32)
+                if not bool((ka[1:] > ka[:-1]).all()):
                     return None
-            else:
-                if any(keys[i] >= keys[i + 1] for i in range(n_keys - 1)):
+            if n_keys > 0:
+                po = np.frombuffer(p_off, dtype=np.uint32)
+                eo = np.frombuffer(e_off, dtype=np.uint32)
+                if not (bool((po[1:] > po[:-1]).all()) and bool((eo[1:] >= eo[:-1]).all())):
                     return None
-                if any(p_off[i] > p_off[i + 1] for i in range(n_keys)):
+            if n_p > 0:
+                pa = np.frombuffer(postings, dtype=np.uint32)
+                docs_a = pa >> np.uint32(16)
+                masks_a = (pa >> np.uint32(10)) & np.uint32(63)
+                if int(docs_a.max()) >= n_docs or not bool((masks_a != 0).all()):
                     return None
-                if any(e_off[i] > e_off[i + 1] for i in range(n_keys)):
+                zero_cnt = (pa & np.uint32(0x3FF)) == 0
+                assert _MASK_BIT_COUNTS_NP is not None
+                need_e = np.where(zero_cnt, _MASK_BIT_COUNTS_NP[masks_a], np.uint32(0))
+                cum_e = np.cumsum(need_e, dtype=np.uint64)
+                if int(cum_e[-1]) != n_e:
+                    return None
+                if n_keys > 0:
+                    po_ends = np.frombuffer(p_off, dtype=np.uint32)[1:]
+                    eo_ends = np.frombuffer(e_off, dtype=np.uint32)[1:].astype(np.uint64)
+                    if not bool((cum_e[po_ends - 1] == eo_ends).all()):
+                        return None
+        else:
+            if any(keys[i] >= keys[i + 1] for i in range(n_keys - 1)):
+                return None
+            if any(p_off[i] >= p_off[i + 1] for i in range(n_keys)):
+                return None
+            if any(e_off[i] > e_off[i + 1] for i in range(n_keys)):
+                return None
+            if n_p > 0:
+                bc_tbl = _MASK_BIT_COUNTS
+                cum = 0
+                for ki in range(n_keys):
+                    for val in postings[p_off[ki] : p_off[ki + 1]]:
+                        if (val >> 16) >= n_docs:
+                            return None
+                        mask = (val >> 10) & 63
+                        if mask == 0:
+                            return None
+                        if (val & 0x3FF) == 0:
+                            cum += bc_tbl[mask]
+                    if cum != e_off[ki + 1]:
+                        return None
+                if cum != n_e:
                     return None
         return _CjkCsrIndex(keys, p_off, e_off, postings, extra)
     except (OSError, struct.error, ValueError):
@@ -1691,7 +1745,13 @@ def _persist_cjk_csr_cache(root: Path, search_index: _SearchIndex, keys: list[by
     """Atomically write base ``_CjkCsrIndex`` to its sidecar cache file (does not alter ``.idx``)."""
     path = _cjk_csr_cache_path(root)
     inv = search_index._inv_base
-    if path is None or inv is None or search_index._inv_overlay is not None:
+    if (
+        path is None
+        or inv is None
+        or search_index._inv_overlay is not None
+        or search_index._inv_base_to_doc is not None
+        or inv.n_docs != len(search_index.fields)
+    ):
         return
     csr = inv.cjk
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -2435,6 +2495,8 @@ class _SearchIndex:
             use_inv
             and self._inv_base is not None
             and self._inv_overlay is None
+            and self._inv_base_to_doc is None
+            and self._inv_base.n_docs == len(self.fields)
             and (
                 rebuilt_cjk_base
                 or (previous is not None and previous._needs_cjk_persist and not previous._cjk_persisted)
@@ -4049,7 +4111,7 @@ def _lexical_eval(root: Path, query: str, snapshot: _Snapshot | None = None) -> 
     fields_all = index.fields
     inactive_cap = _vectors.RRF_INACTIVE_CAP
     sub_get = sub_scores.get
-    inv_total_idf = (0.25 / total_idf) if (use_idf_cov and total_idf > 0.0) else 0.0
+    apply_idf_cov = use_idf_cov and total_idf > 0.0
 
     has_phrase_docs: set[int] = set()
     active_phrase_docs: set[int] = set()
@@ -4063,8 +4125,8 @@ def _lexical_eval(root: Path, query: str, snapshot: _Snapshot | None = None) -> 
         assert lex_arr is not None and tbits_arr is not None and raw_arr is not None and nps_arr is not None
         for doc in matched_docs:
             base_lex = lex_arr[doc]
-            if inv_total_idf and midf_arr is not None:
-                base_lex *= 0.75 + inv_total_idf * midf_arr[doc]
+            if apply_idf_cov and midf_arr is not None:
+                base_lex *= 0.75 + 0.25 * (midf_arr[doc] / total_idf)
             sub_score = sub_get(doc, 0.0)
             nps = round(base_lex + sub_score, 4)
             nps_arr[doc] = nps
@@ -4089,8 +4151,8 @@ def _lexical_eval(root: Path, query: str, snapshot: _Snapshot | None = None) -> 
         assert lex_dict is not None and tbits_dict is not None and raw_dict is not None and nps_dict is not None
         for doc in matched_docs:
             base_lex = lex_dict[doc]
-            if inv_total_idf and midf_dict is not None:
-                base_lex *= 0.75 + inv_total_idf * midf_dict[doc]
+            if apply_idf_cov and midf_dict is not None:
+                base_lex *= 0.75 + 0.25 * (midf_dict[doc] / total_idf)
             sub_score = sub_get(doc, 0.0)
             nps = round(base_lex + sub_score, 4)
             nps_dict[doc] = nps

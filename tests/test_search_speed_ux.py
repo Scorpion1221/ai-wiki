@@ -2655,3 +2655,172 @@ def test_wide_query_bounded_topk_lexical_and_hybrid_exact_parity(
             vec_only = next((r for r in got_rows if r["path"] == "references/vector-only-semantic.md"), None)
             if vec_only is not None:
                 assert vec_only["retrieval"] == "vector" and vec_only["score"] is None
+
+
+def test_cjk_csr_delete_only_persist_guard_same_size_corruption_and_idf_cov_ulp_exactness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-27 (0.3.92 R1 fixes):
+    - R1-1: delete-only incremental pull (overlay=None, base_to_doc!=None) never persists unremapped base CSR.
+    - R1-2: _load_cjk_csr_cache rejects same-size corrupted payloads (doc>=n_docs, mask==0, e_off mismatch,
+      non-monotonic keys, empty p_off range) under both NumPy and pure-Python validation paths.
+    - R1-3: >=9-term IDF coverage raw float matches single-rounding 0.75 + 0.25 * (midf / total_idf) bit-for-bit.
+    """
+    import time as _time
+    from array import array as _arr
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(
+        time_ns=lambda: _time.time_ns() + 10**10,
+        monotonic_ns=_time.monotonic_ns,
+        monotonic=_time.monotonic,
+    )
+    monkeypatch.setattr(B, "time", clock)
+
+    cache_dir = tmp_path / ".embed-cache"
+    monkeypatch.setenv("AIWIKI_EMBED_CACHE", str(cache_dir))
+    monkeypatch.setenv("AIWIKI_EMBED_URL", "http://127.0.0.1:1/unused")
+    monkeypatch.setenv("AIWIKI_EMBED_MODEL", "test-model")
+    monkeypatch.setenv("AIWIKI_EMBED_KEY", "test-key")
+    B._vectors._stores.clear()
+    B.drop_snapshots()
+
+    _write_concept(tmp_path, "notes/a-keep.md", "保留甲", "保留甲 正文 支付", tags=["支付"])
+    _write_concept(tmp_path, "notes/b-drop.md", "删掉乙", "删掉乙 独有词 支付", tags=["支付"])
+    _write_concept(tmp_path, "notes/c-shift.md", "移位丙", "移位丙 尾词 支付", tags=["支付"])
+
+    snap0 = B._snapshot(tmp_path)
+    idx0 = B._derived(snap0, B._SearchIndex)
+    assert idx0._needs_cjk_persist is True and idx0._cjk_persisted is False
+
+    # R1-1: delete-only pull while previous._needs_cjk_persist=True and _cjk_persisted=False.
+    (tmp_path / "notes/b-drop.md").unlink()
+    snap_del = B._snapshot(tmp_path)
+    idx_del = B._derived(snap_del, B._SearchIndex)
+    assert idx_del._inv_overlay is None
+    assert idx_del._inv_base_to_doc is not None
+    assert idx_del._needs_cjk_persist is False
+    csr_path = B._cjk_csr_cache_path(tmp_path)
+    assert csr_path is not None
+    B._persist_cjk_csr_cache(tmp_path, idx_del)
+    assert not csr_path.exists(), "delete-only pull must NOT persist unremapped _inv_base.cjk"
+
+    # Fresh cold reload after delete must work cleanly and return exact hits for surviving shifted doc.
+    B.drop_snapshots()
+    snap_fresh = B._snapshot(tmp_path)
+    idx_fresh = B._derived(snap_fresh, B._SearchIndex)
+    assert idx_fresh.postings("独有")[0].tolist() == []
+    assert idx_fresh.postings("尾词")[0].tolist() == [1]
+
+    # R1-2: write valid sidecar cache, then tamper with exact-size payloads and verify both np and py reject them.
+    B._persist_cjk_csr_cache(tmp_path, idx_fresh)
+    assert csr_path.is_file()
+    valid_raw = csr_path.read_bytes()
+    entry_keys = [B._search_entry_key(B._raw_search_inputs(r[1], r[2], r[3])) for r in idx_fresh.records]
+    digest = B._cjk_csr_corpus_digest(entry_keys)
+    n_docs = len(idx_fresh.fields)
+    hdr_sz = B._CJK_CSR_HEADER.size
+    _m, _s, _d, _nd, n_keys, n_p, n_e, _e_tc_b = B._CJK_CSR_HEADER.unpack(valid_raw[:hdr_sz])
+    assert n_keys >= 2 and n_p >= 2 and n_e >= 2
+    off_keys = hdr_sz
+    off_po = off_keys + n_keys * 4
+    off_eo = off_po + (n_keys + 1) * 4
+    off_p = off_eo + (n_keys + 1) * 4
+    off_e = off_p + n_p * 4
+
+    def _corrupt_and_check(mutator) -> None:
+        buf = bytearray(valid_raw)
+        mutator(buf)
+        assert len(buf) == len(valid_raw)
+        bad_path = tmp_path / "bad-cjk.bin"
+        bad_path.write_bytes(bytes(buf))
+        assert B._load_cjk_csr_cache(bad_path, digest, n_docs) is None
+        orig_np = B._np
+        monkeypatch.setattr(B, "_np", None)
+        try:
+            assert B._load_cjk_csr_cache(bad_path, digest, n_docs) is None
+        finally:
+            monkeypatch.setattr(B, "_np", orig_np)
+
+    # (a) Out-of-range doc ID (doc == n_docs)
+    def _bad_doc(buf: bytearray) -> None:
+        ps = _arr("I")
+        ps.frombytes(buf[off_p:off_e])
+        ps[0] = (n_docs << 16) | (ps[0] & 0xFFFF)
+        buf[off_p:off_e] = ps.tobytes()
+
+    # (b) Zero field mask (mask == 0)
+    def _bad_mask(buf: bytearray) -> None:
+        ps = _arr("I")
+        ps.frombytes(buf[off_p:off_e])
+        ps[0] = (ps[0] & ~(63 << 10)) | 1
+        buf[off_p:off_e] = ps.tobytes()
+
+    # (c) e_off mismatch: change cnt_slot=1 single-field posting to cnt_slot=0 (consumes 1 extra, breaking total)
+    def _bad_eoff(buf: bytearray) -> None:
+        ps = _arr("I")
+        ps.frombytes(buf[off_p:off_e])
+        idx_single = next(i for i, v in enumerate(ps) if (v & 0x3FF) > 0)
+        ps[idx_single] &= ~0x3FF
+        buf[off_p:off_e] = ps.tobytes()
+
+    # (d) Non-monotonic keys (swap first two keys)
+    def _bad_keys(buf: bytearray) -> None:
+        ks = _arr("I")
+        ks.frombytes(buf[off_keys:off_po])
+        ks[0], ks[1] = ks[1], ks[0]
+        buf[off_keys:off_po] = ks.tobytes()
+
+    # (e) Empty key p_off range (set p_off[1] == p_off[0] == 0)
+    def _bad_poff(buf: bytearray) -> None:
+        po = _arr("I")
+        po.frombytes(buf[off_po:off_eo])
+        po[1] = 0
+        buf[off_po:off_eo] = po.tobytes()
+
+    # (f) Per-key e_off shift with identical total n_e (shifts an interior e_off[k] while keeping e_off[-1] == n_e)
+    def _bad_interior_eoff(buf: bytearray) -> None:
+        eo = _arr("I")
+        eo.frombytes(buf[off_eo:off_p])
+        # Find first interior key whose e_off can be incremented without breaking monotonicity or e_off[-1]
+        for ki in range(1, len(eo) - 1):
+            if eo[ki] < eo[ki + 1]:
+                eo[ki] += 1
+                break
+        buf[off_eo:off_p] = eo.tobytes()
+
+    for fn in (_bad_doc, _bad_mask, _bad_eoff, _bad_keys, _bad_poff, _bad_interior_eoff):
+        _corrupt_and_check(fn)
+
+    # R1-3: exact raw float bit-for-bit parity (0 ULP) on >=9-term IDF coverage query (dense & sparse).
+    terms10 = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "iota", "kappa", "lambda"]
+    for i in range(15):
+        words = [terms10[j] for j in range(10) if ((i + 1) * (j + 1)) % (j + 3) <= 1] or ["filler"]
+        _write_concept(tmp_path, f"notes/idf-{i:02d}.md", f"IDF Doc {i}", " ".join(words))
+    B.drop_snapshots()
+    snap_idf = B._snapshot(tmp_path)
+    idx_idf = B._derived(snap_idf, B._SearchIndex)
+    q10 = " ".join(terms10)
+    post_list = [(t, idx_idf.postings(t)) for t in terms10]
+    tot_idf = 0.0
+    for _, e in post_list:
+        tot_idf += e[3]
+    ref_lex: dict[int, float] = {}
+    ref_midf: dict[int, float] = {}
+    for _t, (docs, contribs, _masks, idf) in post_list:
+        for d, c in zip(docs, contribs, strict=True):
+            ref_lex[d] = ref_lex.get(d, 0.0) + c
+            ref_midf[d] = ref_midf.get(d, 0.0) + idf
+    expected_raw = {
+        idx_idf.records[d][1]: ref_lex[d] * (0.75 + 0.25 * (ref_midf[d] / tot_idf))
+        for d in ref_lex
+    }
+    # Confirm this corpus actually exhibits ULP divergence under two-rounding (0.25 / tot_idf) * midf.
+    assert any(
+        ref_lex[d] * (0.75 + 0.25 * (ref_midf[d] / tot_idf)) != ref_lex[d] * (0.75 + (0.25 / tot_idf) * ref_midf[d])
+        for d in ref_lex
+    )
+    for dense_thresh in (1, 10000):  # test both dense and sparse paths
+        monkeypatch.setattr(B, "_WIDE_DENSE_POSTINGS_MIN", dense_thresh)
+        got = {entry[5][0]: entry[1] for entry in B._lexical_scored(tmp_path, q10, snap_idf)}
+        assert got == expected_raw, f"ULP drift on dense_thresh={dense_thresh}"
