@@ -19,3 +19,12 @@ def _no_host_runs(monkeypatch, tmp_path_factory):
 
     state = tmp_path_factory.mktemp("state")
     monkeypatch.setattr(update, "_default_state_dir", lambda: state)
+
+
+@pytest.fixture(autouse=True)
+def _no_review_dwell_guard(monkeypatch):
+    """In-process tests call review next -> verdict immediately; loop-guard tests pin real thresholds."""
+    from aiwiki.cli import review
+
+    monkeypatch.setattr(review, "CONCEPT_MIN_DWELL_S", 0.0)
+    monkeypatch.setattr(review, "TRIAGE_MIN_DWELL_S", 0.0)

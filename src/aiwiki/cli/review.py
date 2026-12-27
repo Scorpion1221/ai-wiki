@@ -34,6 +34,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -84,6 +85,29 @@ _RELATED_SCHEMA = f"2-{sys.byteorder}-{array.array('I').itemsize}"
 _RELATED_RACY_NS = 2_000_000_000  # 2 s racy-clean guard, matching workspace._RACY_NS
 _RELATED_MAX_STALE_IDS = 500
 _MAX_FAULTS = 20
+# Automated-loop guard (2026-12-27 backtest across 38 runs / 3,147 model verdicts):
+# fastest genuine model dwell was 3.09s (concepts, n=2,710) and 2.09s (triage, n=437),
+# inter-verdict min was 4.13s (concepts) and 3.17s (triage); scripted auto-verdict loops
+# fire in ~0.1-0.6s. Normalized note templates repeated >= 3x in 0/71 normal runs vs 3/3 loop runs.
+CONCEPT_MIN_DWELL_S = 1.5
+TRIAGE_MIN_DWELL_S = 1.0
+NOTE_TEMPLATE_WARN_AT = 3
+_LOOP_GUARD_MAX_SAMPLES = 20
+_NOTE_TEMPLATE_RULES = (
+    (re.compile(r"https?://\S+"), "<URL>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]{1,9}-\d+(?:-\d+)?(?![A-Za-z0-9_])"), "<ISSUE>"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:[a-z0-9]+-)*batch-\d{4}-?\d{2}-?\d{2}(?:-[0-9a-f]{4,8}-\d+|-)?(?![A-Za-z0-9_])",
+                re.I), "<SRC>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{4}-\d{2}(?![A-Za-z0-9_])"), "<SRC>"),
+    (re.compile(r"(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?(?![A-Za-z0-9_])"),
+     "<DATE>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[!#]\d+(?![A-Za-z0-9_])"), "<REF>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{7,40}(?![A-Za-z0-9_])"), "<SHA>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9_-]*/[A-Za-z0-9_.-]+\.(?:md|source|json|ya?ml|py|ts|js)(?![A-Za-z0-9_])"),
+     "<PATH>"),
+    (re.compile(r"(?<![A-Za-z0-9_])\d+(?:[.,:]\d+)*%?(?:\s*(?:行|次|台|个|笔|人|条|天|组|单|小时|分钟|秒|美元|万|例|倍|页))?(?![A-Za-z0-9_])"),
+     "<NUM>"),
+)
 _RUNTIME_ERRORS = (OSError, sqlite3.Error, tarfile.TarError, EOFError, zlib.error)
 # Self-imposed model/session budget excuses are never unrecoverable service/runtime faults
 # (2026-12-13: 2/6 post-0.3.65 runs bypassed `review end` with fabricated budget-exhausted text).
@@ -409,7 +433,9 @@ def next_concept(state_dir: Path, bundle: str | None, path: str | None = None) -
     _clear_fault(state, keep_verbs=_pending_submit_faults(state))
     if entry["path"] not in state["taken"]:
         state["taken"].append(entry["path"])
-    state.setdefault("entries", {})[entry["path"]] = {"base": entry["base"], "reason": entry["reason"]}
+    state.setdefault("entries", {})[entry["path"]] = {
+        "base": entry["base"], "reason": entry["reason"], "taken_at": _clock_ts(),
+    }
     _save(state_dir, state)
     path = entry["path"]
     return OK, {
@@ -1042,11 +1068,223 @@ def evidence(state_dir: Path, bundle: str | None, path: str, config: Path) -> tu
                 rows.append({"source": rel, "part": part.get("ref"), "status": status, "detail": detail})
         index_path = _folder(state_dir, state["run"]) / _RELATED_INDEX
         related = _related(root, document, frozen, cited, index_path=index_path)
-    if _clear_fault(state, verbs=("evidence",)):
-        _save(state_dir, state)
+    entry = (state.get("entries") or {}).get(path)
+    dirty = _clear_fault(state, verbs=("evidence",))
+    if isinstance(entry, dict):
+        entry["evidence_at"] = _clock_ts()
+        dirty = True
+    if dirty:
+        try:
+            _save(state_dir, state)
+        except OSError:
+            _touch_review(state_dir, state["run"])
     else:
         _touch_review(state_dir, state["run"])
     return OK, {"path": path, "evidence": rows, "related": related}
+
+
+def _clock_ts() -> float:
+    """Sub-second UTC epoch seconds for automated-loop dwell timing."""
+    return time.time()
+
+
+def _float_ts(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _note_template(note: str) -> str:
+    """Normalize variable tokens (IDs, batches, dates, SHAs, numbers, paths) so repeated
+    script-generated verdict notes collapse to a single comparable template."""
+    text = (note or "").strip()
+    if not text:
+        return ""
+    for pattern, placeholder in _NOTE_TEMPLATE_RULES:
+        text = pattern.sub(placeholder, text)
+    return " ".join(text.split())
+
+
+def _loop_guard(state: dict) -> dict:
+    """Return or initialize the run's loop-guard state inside ``review.json``."""
+    raw = state.get("loop_guard")
+    guard = raw if isinstance(raw, dict) else {}
+    state["loop_guard"] = guard
+    for key in ("rapid_refusals", "concept_rapid_refusals", "triage_rapid_refusals", "templated_notes"):
+        val = guard.get(key)
+        guard[key] = val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+    if not isinstance(guard.get("last_verdict"), dict):
+        guard["last_verdict"] = {}
+    templates = guard.get("templates")
+    if not isinstance(templates, dict):
+        templates = {}
+        guard["templates"] = templates
+    for phase in ("concept", "triage"):
+        if not isinstance(templates.get(phase), dict):
+            templates[phase] = {}
+    warned = guard.get("warned_targets")
+    if not isinstance(warned, dict):
+        warned = {}
+        guard["warned_targets"] = warned
+    for phase in ("concept", "triage"):
+        if not isinstance(warned.get(phase), list):
+            warned[phase] = []
+    if not isinstance(guard.get("samples"), list):
+        guard["samples"] = []
+    return guard
+
+
+def _check_rapid_verdict(
+    state_dir: Path,
+    state: dict,
+    *,
+    phase: str,
+    target: str,
+    entry: dict,
+    min_dwell_s: float,
+) -> None:
+    """Refuse machine-speed verdicts immediately after ``next``/``evidence`` or a previous verdict
+    on another item (catches ``while``/``for`` auto-verdict scripts; ``--as-human``, legacy entries
+    without timestamps, and backward NTP clock skew fail open)."""
+    if state.get("human") or min_dwell_s <= 0:
+        return
+    now = maint._now()
+    now_ts = _clock_ts()
+    guard = _loop_guard(state)
+
+    trigger: str | None = None
+    elapsed_s: float | None = None
+
+    refs = [ts for ts in (_float_ts(entry.get("taken_at")), _float_ts(entry.get("evidence_at"))) if ts is not None]
+    if refs:
+        dwell_s = now_ts - max(refs)
+        if 0.0 <= dwell_s < min_dwell_s:
+            trigger, elapsed_s = "item_dwell", dwell_s
+
+    if trigger is None:
+        prev = guard["last_verdict"].get(phase)
+        if isinstance(prev, dict) and prev.get("target") != target:
+            prev_at = _float_ts(prev.get("at"))
+            if prev_at is not None:
+                gap_s = now_ts - prev_at
+                if 0.0 <= gap_s < min_dwell_s:
+                    trigger, elapsed_s = "inter_verdict", gap_s
+
+    if trigger is None or elapsed_s is None:
+        return
+
+    guard["rapid_refusals"] += 1
+    guard[f"{phase}_rapid_refusals"] += 1
+    guard["samples"] = (guard["samples"] + [{
+        "kind": "rapid_verdict_loop",
+        "phase": phase,
+        "trigger": trigger,
+        "target": target,
+        "elapsed_s": round(elapsed_s, 3),
+        "min_dwell_s": min_dwell_s,
+        "at": maint._iso(now),
+    }])[-_LOOP_GUARD_MAX_SAMPLES:]
+    with contextlib.suppress(OSError):
+        _save(state_dir, state)
+
+    ref_desc = "after next/evidence" if trigger == "item_dwell" else "after previous verdict"
+    raise MaintError(
+        f"refusing rapid {phase} verdict for {target} ({elapsed_s:.2f}s {ref_desc}; minimum {min_dwell_s:.1f}s): "
+        "automated verdict loops are forbidden; inspect each item's content and frozen evidence individually before "
+        "calling verdict",
+        USAGE,
+        detail={
+            "code": "rapid_verdict_loop",
+            "phase": phase,
+            "trigger": trigger,
+            "target": target,
+            "elapsed_s": round(elapsed_s, 3),
+            "min_dwell_s": min_dwell_s,
+        },
+    )
+
+
+def _record_verdict_telemetry(state: dict, *, phase: str, target: str, note: str) -> list[str]:
+    """Record accepted verdict timing and warn non-blockingly when >= ``NOTE_TEMPLATE_WARN_AT``
+    distinct items in the same phase share the same normalized note template."""
+    if state.get("human"):
+        return []
+    now = maint._now()
+    guard = _loop_guard(state)
+    guard["last_verdict"][phase] = {"target": target, "at": _clock_ts()}
+    tpl = _note_template(note)
+    if not tpl or NOTE_TEMPLATE_WARN_AT <= 0:
+        return []
+    phase_tpls = guard["templates"][phase]
+    phase_tpls[target] = tpl
+    matches = sum(1 for value in phase_tpls.values() if value == tpl)
+    if matches < NOTE_TEMPLATE_WARN_AT:
+        return []
+    warned = guard["warned_targets"][phase]
+    if target not in warned:
+        warned.append(target)
+        guard["templated_notes"] += 1
+        guard["samples"] = (guard["samples"] + [{
+            "kind": "repeated_note_template",
+            "phase": phase,
+            "target": target,
+            "count": matches,
+            "template": _clean_error(tpl, limit=120),
+            "at": maint._iso(now),
+        }])[-_LOOP_GUARD_MAX_SAMPLES:]
+    warning = (
+        f"repeated {phase} verdict note template ({matches}x in this run); inspect each item individually and write "
+        "item-specific evidence notes rather than running templated/scripted loops"
+    )
+    print(f"ai-wiki: warning: {warning}", file=sys.stderr)
+    return [warning]
+
+
+def _loop_guard_summary(state: dict) -> dict | None:
+    """Compact loop-guard summary for ``review end`` (omitted when clean)."""
+    raw = state.get("loop_guard")
+    if not isinstance(raw, dict):
+        return None
+    rapid = raw.get("rapid_refusals")
+    templated = raw.get("templated_notes")
+    rapid = rapid if isinstance(rapid, int) and not isinstance(rapid, bool) and rapid > 0 else 0
+    templated = templated if isinstance(templated, int) and not isinstance(templated, bool) and templated > 0 else 0
+    if rapid == 0 and templated == 0:
+        return None
+    concept_rapid = raw.get("concept_rapid_refusals")
+    triage_rapid = raw.get("triage_rapid_refusals")
+    repeated: list[dict] = []
+    templates = raw.get("templates")
+    if isinstance(templates, dict):
+        for phase in ("concept", "triage"):
+            phase_map = templates.get(phase)
+            if not isinstance(phase_map, dict):
+                continue
+            counts = collections.Counter(v for v in phase_map.values() if isinstance(v, str) and v)
+            for tpl, cnt in counts.items():
+                if cnt >= NOTE_TEMPLATE_WARN_AT:
+                    repeated.append({"phase": phase, "count": cnt, "template": _clean_error(tpl, limit=120)})
+    repeated.sort(key=lambda row: (-row["count"], row["phase"], row["template"]))
+    samples = raw.get("samples") if isinstance(raw.get("samples"), list) else []
+    concept_rapid = (
+        concept_rapid
+        if isinstance(concept_rapid, int) and not isinstance(concept_rapid, bool) and concept_rapid > 0
+        else 0
+    )
+    triage_rapid = (
+        triage_rapid
+        if isinstance(triage_rapid, int) and not isinstance(triage_rapid, bool) and triage_rapid > 0
+        else 0
+    )
+    return {
+        "rapid_refusals": rapid,
+        "concept_rapid_refusals": concept_rapid,
+        "triage_rapid_refusals": triage_rapid,
+        "templated_notes": templated,
+        "repeated_templates": repeated[:10],
+        "samples": samples[-_LOOP_GUARD_MAX_SAMPLES:],
+    }
 
 
 def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: str) -> tuple[int, dict]:
@@ -1068,13 +1306,19 @@ def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: st
                 raise MaintError(f"{path} is unchanged: edit it in the workspace to correct it, or pass verified or "
                                  "unverified", USAGE)
             record["content"] = current.decode("utf-8")
-            (root / path).write_bytes(base)
         elif current != base:
             raise MaintError(f"{path} holds an edit: pass corrected to propose it, or restore the file", USAGE)
+        _check_rapid_verdict(
+            state_dir, state, phase="concept", target=path, entry=entry, min_dwell_s=CONCEPT_MIN_DWELL_S,
+        )
+        if value == "corrected":
+            (root / path).write_bytes(base)
     state["pending"][path] = record
+    warnings = _record_verdict_telemetry(state, phase="concept", target=path, note=note)
     _clear_fault(state, verbs=("verdict",))
     _save(state_dir, state)
     return OK, {"path": path, "verdict": value, "pending": len(state["pending"]),
+                **({"warnings": warnings} if warnings else {}),
                 "next": f"ai-wiki -b {state['bundle']} review submit" if len(state["pending"]) >= BATCH else
                 f"ai-wiki -b {state['bundle']} review next --json"}
 
@@ -1292,7 +1536,10 @@ def triage_next(state_dir: Path, bundle: str | None) -> tuple[int, dict]:
     state.pop("triage_done", None)
     _clear_fault(state, keep_verbs=_pending_submit_faults(state))
     record["taken"].append(item)
-    record["entries"][item] = {"files": {file["name"]: file["path"] for file in files}}
+    record["entries"][item] = {
+        "files": {file["name"]: file["path"] for file in files},
+        "taken_at": _clock_ts(),
+    }
     _save(state_dir, state)
     return OK, {
         "item": item, "topic_key": entry["topic_key"], "origin": entry["origin"], "brief": entry.get("brief"),
@@ -1337,10 +1584,15 @@ def triage_verdict(state_dir: Path, bundle: str | None, item: str, value: str, n
                                    f" (it has {len(found)})" if found is not None else "")})
     if errors:
         raise MaintError("; ".join(f"{error['code']}: {error['message']}" for error in errors), USAGE)
+    _check_rapid_verdict(
+        state_dir, state, phase="triage", target=item, entry=entry, min_dwell_s=TRIAGE_MIN_DWELL_S,
+    )
     record["pending"][item] = {key: review[key] for key in ("verdict", "missed", "note")}
+    warnings = _record_verdict_telemetry(state, phase="triage", target=item, note=note)
     _clear_fault(state, verbs=("triage verdict",))
     _save(state_dir, state)
     return OK, {"item": item, "verdict": value, "missed": len(review["missed"]), "pending": len(record["pending"]),
+                **({"warnings": warnings} if warnings else {}),
                 "next": f"ai-wiki -b {state['bundle']} review triage next --json"}
 
 
@@ -1734,9 +1986,11 @@ def end(state_dir: Path, bundle: str | None, run: str, *, early_reason: str | No
         pruned = maint.prune_workspaces(state_dir, "reviews")
     except OSError:
         pruned = None
+    loop_guard = _loop_guard_summary(state)
     return OK, {"run": run, "bundle": state["bundle"], "shadow": state.get("mode") == "codex",
                 **({"early_reason": early_reason} if early_reason else {}),
                 **({"early_fault": early_fault} if (early_reason and early_fault) else {}),
+                **({"loop_guard": loop_guard} if loop_guard else {}),
                 "workspaces_pruned": pruned, "reviewed": len(state["submitted"]),
                 **{name: outcomes.count(name) for name in VERDICTS},
                 "downgraded": sorted({row["downgrade"] for row in state["submitted"] if row.get("downgrade")}),
@@ -1883,7 +2137,10 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
     except (MaintError, workspace.WorkspaceError, *_RUNTIME_ERRORS, ValueError) as exc:
         code = FAILED if isinstance(exc, (*_RUNTIME_ERRORS, ValueError)) else exc.code
         if a.json:
-            print(json.dumps({"error": str(exc), "detail": getattr(exc, "detail", None)}, ensure_ascii=False))
+            detail = getattr(exc, "detail", None)
+            if isinstance(detail, dict) and detail.get("code") == "rapid_verdict_loop":
+                print(f"ai-wiki: {exc}", file=sys.stderr)
+            print(json.dumps({"error": str(exc), "detail": detail}, ensure_ascii=False))
             return code
         verb = f"{a.action} {a.triage_action}" if a.action == "triage" else a.action
         cli._fail(str(exc), help_command=f"ai-wiki review {verb} --help", code=code)
