@@ -8,7 +8,7 @@ description: >-
   Use for scheduled or manual audit runs on a writer with AIWIKI_AUDIT=external; never for
   curation, and never on a correction your own run wrote.
 ---
-<!-- ai-wiki:version 0.3.90 -->
+<!-- ai-wiki:version 0.3.91 -->
 
 # AI Wiki Auditor
 
@@ -75,7 +75,7 @@ shell cannot write `~/.ai-wiki`; no lease was taken), `lease` (`holder` shows wh
 
 ## 3. The review loop
 
-Read `$WS/SCHEMA.md` once. Then repeat. **Never emit a plain-text progress summary without a tool call while the review or triage loop is still running**: an assistant message with no tool call ends the Multica run immediately, skipping `review end` and leaving the lease held. Never stop concepts or triage voluntarily before `review next` and `review triage next` exit `10` or `11` (or budget/deadline is spent); keep invoking tools until both loops finish and §4 `review end` + issue comment/status complete.
+Read `$WS/SCHEMA.md` once. Then repeat. **Never emit a plain-text progress summary without a tool call while the review or triage loop is still running**: an assistant message with no tool call ends the Multica run immediately, skipping `review end` and leaving the lease held. Never stop concepts or triage voluntarily before `review next` and `review triage next` exit `10` or `11` (or budget/deadline is spent); keep invoking tools until both loops finish and §4 `review end` + issue comment/status complete. **Never write or run an automated verdict loop**: no `while`/`for` loop, regex/keyword classifier, or batch script may call `review verdict` or `review triage verdict` on newly fetched items without returning each item's text and frozen evidence to you first (a helper script may only inspect/format the current item or record one verdict you already decided, then fetch/print the next item and exit). The CLI refuses machine-speed verdicts right after `next`/`evidence` (exit `2`, `rapid_verdict_loop`) and flags repeated note templates.
 
 ### 3.1 Take
 
@@ -183,7 +183,7 @@ Hold each to the evidence boundary:
 `corrected` takes your edit of `<path>` in `$WS` and puts the file back; `verified` and
 `unverified` refuse a file you edited (restore it first). Keep the note to two lines naming
 evidence parts (`S1`, a source file) and claims; it goes into the receipt, never into evidence.
-Give a concept about 10 minutes; out of time, record `unverified` with the reason.
+Every verdict and note must come from your own reading of the concept and its frozen evidence—never from a regex/template auto-verdict script. Give a concept about 10 minutes; out of time, record `unverified` with the reason.
 
 ### 3.5 Submit
 
@@ -220,7 +220,7 @@ for the maintainer.
 as a JSON list of `{"claim": "<one line>", "evidence": {"file": "<name>", "lines": [<first>,
 <last>]}, "target": "<concept path or new <type>/<name>.md>"}` (the lines, as `sed -n` counts
 them, at most 50, that state it; the writer quotes them) and record
-`ai-wiki -b "$bundle" review triage verdict <item> missed --note "<what>" --missed-file <file>`.
+`ai-wiki -b "$bundle" review triage verdict <item> missed --note "<what>" --missed-file <file>`. Judge every triage item individually after reading its frozen files—even short status-only skips; never loop `review triage next` → regex match → `review triage verdict` in a script.
 After 10 verdicts and at the end: `ai-wiki -b "$bundle" review triage submit --json`. Exit `6`: `dropped` names refused items/codes (`not_due`, `evidence`, `triage_off`…); the rest landed.
 Exit `8` (transient network/5xx after CLI retries; `transient_error`, `retryable: true`, `next`, `pending > 0`): pending verdicts stay saved; re-run `ai-wiki -b "$bundle" review triage submit --json` (writer dedupes); never abandon pending verdicts or pass `--early-reason` on a transient exit 8.
 
@@ -262,4 +262,4 @@ Mid-run unrecoverable service/runtime fault (CLI-recorded 5xx/timeout/401/403/I/
 - Never hand-POST, curl, poll jobs or retry outside §3.5 and §3.6; the CLI owns the writer calls.
 - Use only the injected `AIWIKI_TOKEN`: never print, copy or replace it. Never copy a secret
   from evidence into a note or a correction.
-- No subagents, child issues or background model processes.
+- No subagents, child issues, background model processes, or scripted automated verdict loops (`while`/`for`/regex auto-judgers calling `review verdict` or `review triage verdict`).
