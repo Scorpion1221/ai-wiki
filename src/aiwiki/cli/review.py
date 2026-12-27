@@ -1288,6 +1288,250 @@ def _loop_guard_summary(state: dict) -> dict | None:
     }
 
 
+_STDERR_REFUSAL_CODES = frozenset({
+    "rapid_verdict_loop",
+    "correction_would_downgrade",
+    "correction_invalid_okf",
+    "correction_secret_detected",
+})
+
+
+def _check_local_narrowing(root: Path, path: str, before: str, after: str) -> None:
+    """Pre-check a ``corrected`` workspace edit against writer narrowing rules before reverting ``$WS``.
+
+    Refuses edits that would fail YAML/secret validation or downgrade on the writer
+    (``D_NOVEL_TOKEN``, ``D_NEW_LINK``, ``D_GROWTH``, ``D_CAVEAT_REMOVED``, ``D_RESTORED``) with
+    exit ``USAGE`` (2) while keeping the edited file in ``$WS`` so the auditor can trim/fix and
+    retry immediately (or restore and record ``unverified``). Fails open on ``D_NOVEL_TOKEN`` when
+    ``sources/.hashes.yaml`` or a recorded cited source is unavailable locally.
+    """
+    if not before.strip():
+        return
+    from aiwiki.engine import bookkeeping
+    from aiwiki.engine.document import OKFDocumentError, has_symlink_component, load_yaml, parse_document
+    from aiwiki.runtime import audit as runtime_audit
+
+    try:
+        head = parse_document(before)
+    except OKFDocumentError:
+        return
+
+    found_secrets = secrets.scan(after)
+    if found_secrets:
+        rule, line = found_secrets[0]
+        raise MaintError(
+            f"{path}: correction matches secret rule {rule} at line {line}; remove the secret before recording "
+            "corrected (file left edited in workspace)",
+            USAGE,
+            detail={"code": "correction_secret_detected", "path": path, "rule": rule, "line": line},
+        )
+
+    load_err = changeset._load_error(path, after)
+    if load_err:
+        reason = _clean_error(str(load_err.get("message") or "invalid OKF YAML"), limit=200)
+        hint = _clean_error(str(load_err.get("hint") or ""), limit=120)
+        line = load_err.get("line")
+        loc = f" (line {line})" if isinstance(line, int) else ""
+        hint_sfx = f" ({hint})" if hint else ""
+        raise MaintError(
+            f"{path}: invalid OKF YAML{loc}: {reason}{hint_sfx}; fix frontmatter syntax/quoting and retry "
+            "review verdict corrected, or restore the file and record unverified",
+            USAGE,
+            detail={
+                "code": "correction_invalid_okf",
+                "path": path,
+                "reason": reason,
+                **({"line": line} if isinstance(line, int) else {}),
+                **({"hint": hint} if hint else {}),
+            },
+        )
+
+    try:
+        edit = parse_document(after)
+    except OKFDocumentError as exc:
+        reason = _clean_error(str(exc), limit=200)
+        raise MaintError(
+            f"{path}: invalid OKF document: {reason}; fix and retry review verdict corrected, "
+            "or restore the file and record unverified",
+            USAGE,
+            detail={"code": "correction_invalid_okf", "path": path, "reason": reason},
+        ) from None
+
+    frozen_keys = bookkeeping.SERVICE_KEYS["review"]
+
+    # 1. D_NOVEL_TOKEN (fast path: skip reading sources when every token already appears in `before`).
+    content_fm = {key: value for key, value in edit.frontmatter.items() if key not in frozen_keys}
+    edit_text = "\n".join([*runtime_audit._leaves(content_fm), edit.body])
+    tokens = {
+        (match.group(1) or match.group(0)).rstrip(".,;:/-")
+        for match in runtime_audit._TOKEN.finditer(edit_text)
+    } - {""}
+    missing_before = sorted(tok for tok in tokens if not runtime_audit._known(tok, before))
+    if missing_before:
+        known_parts = [before]
+        sources_complete = True
+        cited = runtime_audit._cited(path, head.frontmatter)
+        if cited:
+            ledger_path = root / "sources" / ".hashes.yaml"
+            if has_symlink_component(root, ledger_path) or not ledger_path.is_file():
+                sources_complete = False
+            else:
+                try:
+                    ledger = load_yaml(ledger_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, yaml.YAMLError):
+                    ledger = None
+                if not isinstance(ledger, dict):
+                    sources_complete = False
+                else:
+                    for rel in sorted(cited):
+                        recorded = ledger.get(rel)
+                        if recorded is None:
+                            continue  # unrecorded on writer too: excluded from writer's `known`
+                        src_file = root / rel
+                        if has_symlink_component(root, src_file) or not src_file.is_file():
+                            sources_complete = False
+                            break
+                        try:
+                            data = src_file.read_bytes()
+                        except OSError:
+                            sources_complete = False
+                            break
+                        if hashlib.sha256(data).hexdigest() != str(recorded):
+                            sources_complete = False
+                            break
+                        known_parts.append(data.decode("utf-8", errors="replace"))
+        if sources_complete and runtime_audit._is_hub(head.frontmatter):
+            for d_rel in runtime_audit._derived_concepts(root, path, head.frontmatter):
+                try:
+                    known_parts.append((root / d_rel).read_bytes().decode("utf-8", errors="replace"))
+                except OSError:
+                    sources_complete = False
+                    break
+        if sources_complete:
+            known = "\n".join(known_parts)
+            novel = [tok for tok in missing_before if not runtime_audit._known(tok, known)]
+            if novel:
+                shown = [_clean_error(tok, limit=60) for tok in novel[:8]]
+                raise MaintError(
+                    f"{path}: correction would be downgraded (D_NOVEL_TOKEN): token(s) {', '.join(shown)} are "
+                    "not in the concept or its cited frozen sources; remove them and retry review verdict "
+                    "corrected, or restore the file and record unverified",
+                    USAGE,
+                    detail={
+                        "code": "correction_would_downgrade",
+                        "downgrade": "D_NOVEL_TOKEN",
+                        "path": path,
+                        "novel_tokens": shown,
+                    },
+                )
+
+    # 2. D_NEW_LINK
+    new_links = sorted(runtime_audit._targets(edit) - runtime_audit._targets(head))
+    if new_links:
+        shown = [_clean_error(link, limit=80) for link in new_links[:5]]
+        raise MaintError(
+            f"{path}: correction would be downgraded (D_NEW_LINK): added link target(s) {', '.join(shown)} "
+            "not in original concept; remove them and retry review verdict corrected, or restore and record unverified",
+            USAGE,
+            detail={
+                "code": "correction_would_downgrade",
+                "downgrade": "D_NEW_LINK",
+                "path": path,
+                "new_links": shown,
+            },
+        )
+
+    # 3. D_GROWTH (exact body + non-frozen frontmatter key growth/widening)
+    widened: list[dict] = []
+    body_before, body_after = len(head.body.strip()), len(edit.body.strip())
+    if body_after > runtime_audit.MAX_GROWTH * body_before:
+        widened.append({
+            "field": "body",
+            "before_len": body_before,
+            "after_len": body_after,
+            "max_len": math.floor(runtime_audit.MAX_GROWTH * body_before),
+        })
+    for key in sorted((set(head.frontmatter) | set(edit.frontmatter)) - set(frozen_keys)):
+        old_v, new_v = head.frontmatter.get(key), edit.frontmatter.get(key)
+        if runtime_audit._widens(key, old_v, new_v):
+            if isinstance(old_v, str) and isinstance(new_v, str):
+                b_len, a_len = len(old_v.strip()), len(new_v.strip())
+                widened.append({
+                    "field": key,
+                    "before_len": b_len,
+                    "after_len": a_len,
+                    "max_len": math.floor(runtime_audit.MAX_GROWTH * b_len),
+                })
+            else:
+                widened.append({"field": key, "reason": "widened"})
+    if widened:
+        parts = [
+            f"{row['field']} grew from {row['before_len']} to {row['after_len']} chars (max {row['max_len']}, +20%)"
+            if "max_len" in row
+            else f"{row['field']} widened (added key/item, raised confidence, or modified caveat)"
+            for row in widened
+        ]
+        raise MaintError(
+            f"{path}: correction would be downgraded (D_GROWTH): {'; '.join(parts)}; trim redundant words to stay "
+            "within +20% and retry review verdict corrected, or restore the file and record unverified",
+            USAGE,
+            detail={
+                "code": "correction_would_downgrade",
+                "downgrade": "D_GROWTH",
+                "path": path,
+                "fields": widened,
+            },
+        )
+
+    # 4. D_CAVEAT_REMOVED
+    removed_hedge = runtime_audit._caveat_removed(head, edit, frozen_keys)
+    if removed_hedge is not None:
+        hedge_preview = _clean_error(removed_hedge, limit=120)
+        raise MaintError(
+            f"{path}: correction would be downgraded (D_CAVEAT_REMOVED): dropped or weakened hedge "
+            f"{hedge_preview!r}; keep the hedge or delete the claim it bounds and retry review verdict corrected, "
+            "or restore the file and record unverified",
+            USAGE,
+            detail={
+                "code": "correction_would_downgrade",
+                "downgrade": "D_CAVEAT_REMOVED",
+                "path": path,
+                "hedge": hedge_preview,
+            },
+        )
+
+    # 5. D_RESTORED (edit changed only writer-restored keys)
+    try:
+        kept = bookkeeping.apply_bookkeeping(
+            before, after, actor="process:ai-wiki-auditor", trusted_now=maint._now(),
+            stage="review", verdict="verified",
+        )[0]
+    except (bookkeeping.BookkeepingError, OKFDocumentError) as exc:
+        reason = _clean_error(str(exc), limit=200)
+        raise MaintError(
+            f"{path}: invalid OKF document: {reason}; fix and retry review verdict corrected, "
+            "or restore the file and record unverified",
+            USAGE,
+            detail={"code": "correction_invalid_okf", "path": path, "reason": reason},
+        ) from None
+    if bookkeeping.substantive_change(before, after, stage="changeset") and not bookkeeping.substantive_change(
+        before, kept, stage="review"
+    ):
+        restored_keys = sorted(k for k in frozen_keys if head.frontmatter.get(k) != edit.frontmatter.get(k))
+        names = ", ".join(restored_keys) if restored_keys else "writer-restored keys"
+        raise MaintError(
+            f"{path}: correction would be downgraded (D_RESTORED): edit only changed writer-restored key(s) "
+            f"({names}); restore the file and record unverified, or narrow description/body",
+            USAGE,
+            detail={
+                "code": "correction_would_downgrade",
+                "downgrade": "D_RESTORED",
+                "path": path,
+                "restored_keys": restored_keys,
+            },
+        )
+
+
 def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: str) -> tuple[int, dict]:
     """Record a verdict. ``corrected`` takes the workspace edit and puts the file back, so the
     workspace stays the published tree; ``verified`` and ``unverified`` refuse an edit."""
@@ -1313,6 +1557,7 @@ def verdict(state_dir: Path, bundle: str | None, path: str, value: str, note: st
             state_dir, state, phase="concept", target=path, entry=entry, min_dwell_s=CONCEPT_MIN_DWELL_S,
         )
         if value == "corrected":
+            _check_local_narrowing(root, path, base.decode("utf-8", errors="replace"), record["content"])
             (root / path).write_bytes(base)
     state["pending"][path] = record
     warnings = _record_verdict_telemetry(state, phase="concept", target=path, note=note)
@@ -2140,7 +2385,7 @@ def command(a: argparse.Namespace, selected: str | None) -> int:
         detail = getattr(exc, "detail", None)
         if (
             isinstance(detail, dict)
-            and detail.get("code") == "rapid_verdict_loop"
+            and detail.get("code") in _STDERR_REFUSAL_CODES
             and not maint._same_stream(sys.stdout, sys.stderr)
         ):
             print(f"ai-wiki: {exc}", file=sys.stderr)
