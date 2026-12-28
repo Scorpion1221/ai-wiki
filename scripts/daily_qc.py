@@ -51,6 +51,40 @@ CLOSED = ("curated", "skipped", "duplicate", "split", "needs_access", "needs_con
 GRADES = {"ok": "✅", "warn": "⚠️", "bad": "🔴"}
 TEMPLATE = {"ok": "green", "warn": "yellow", "bad": "red"}
 
+# Linear-time stdlib-only normalization rules for triage note template repetition (2026-12-28).
+_TRIAGE_NOTE_TEMPLATE_RULES = (
+    (re.compile(
+        r"\b(?:aiw_[a-z]_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{8,}"
+        r"|gh[pousr]_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,})\b"
+    ), "<SECRET>"),
+    (re.compile(r"\bBearer\s+\S+", re.I), "Bearer <SECRET>"),
+    (re.compile(r"https?://\S+"), "<URL>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]{1,9}-\d+(?:-\d+)?(?![A-Za-z0-9_])"), "<ISSUE>"),
+    (re.compile(r"(?<![A-Za-z0-9_-])(?:[a-z0-9_]+-)*batch-\d{4}-?\d{2}-?\d{2}(?:-[0-9a-f]{4,8}-\d+|-)?(?![A-Za-z0-9_])",
+                re.I), "<SRC>"),
+    (re.compile(r"(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?(?![A-Za-z0-9_])"),
+     "<DATE>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{4}-\d{2}(?![A-Za-z0-9_])"), "<SRC>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[!#]\d+(?![A-Za-z0-9_])"), "<REF>"),
+    (re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{7,40}(?![A-Za-z0-9_])"), "<SHA>"),
+    (re.compile(r"(?<![A-Za-z0-9_-])[a-z][a-z0-9_-]*/[A-Za-z0-9_.-]+\.(?:md|source|json|ya?ml|py|ts|js)(?![A-Za-z0-9_])"),
+     "<PATH>"),
+    (re.compile(r"(?<![A-Za-z0-9_])\d+(?:[.,:]\d+)*%?(?:\s*(?:行|次|台|个|笔|人|条|天|组|单|小时|分钟|秒|美元|万|例|倍|页))?(?![A-Za-z0-9_])"),
+     "<NUM>"),
+)
+
+
+def _normalize_triage_note(note: object) -> str:
+    """Normalize variable tokens so repeated templated triage notes collapse without storing raw text."""
+    if not isinstance(note, str):
+        return ""
+    text = note.strip()
+    if not text:
+        return ""
+    for pattern, placeholder in _TRIAGE_NOTE_TEMPLATE_RULES:
+        text = pattern.sub(placeholder, text)
+    return " ".join(text.split())
+
 
 class SourceError(RuntimeError):
     """A source could not be read: the report is incomplete, never silently healthy."""
@@ -317,7 +351,10 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
     item_by_id = {it["id"]: it for it in (items or []) if isinstance(it, dict) and isinstance(it.get("id"), str)}
     by_origin: dict[str, Counter] = {}
     by_outcome: dict[str, Counter] = {}
-    for r in reviews:
+    note_templates_window: set[str] = set()
+    note_templates_by_run: dict[str, Counter] = {}
+    note_total = 0
+    for idx, r in enumerate(reviews):
         item_id = r.get("item")
         it = item_by_id.get(item_id) if isinstance(item_id, str) else None
         origin = it.get("origin") if isinstance(it, dict) else None
@@ -327,6 +364,20 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
         closed_as = _triage_close_outcome(r, item_by_id)
         if closed_as:
             by_outcome.setdefault(closed_as, Counter())[r.get("verdict")] += 1
+        tmpl = _normalize_triage_note(r.get("note"))
+        if tmpl:
+            note_total += 1
+            note_templates_window.add(tmpl)
+            raw_run = r.get("run")
+            run_key = raw_run if isinstance(raw_run, str) and raw_run else f"__no_run__:{r.get('id') or idx}"
+            note_templates_by_run.setdefault(run_key, Counter())[tmpl] += 1
+    note_max_repeat = max(
+        (cnt for counts in note_templates_by_run.values() for cnt in counts.values()),
+        default=0,
+    )
+    note_repeat_items = sum(
+        cnt for counts in note_templates_by_run.values() for cnt in counts.values() if cnt >= 2
+    )
     return {
         "runs": sorted({job.get("run") for job in audits} | {r.get("run") for r in reviews} - {None}),
         "audit_changesets": len(audits), "audit_failed": sum(job.get("status") == "failed" for job in audits),
@@ -336,6 +387,10 @@ def auditor_facts(jobs: list[dict], triage: list[dict], start: datetime, end: da
         "triage_by_outcome": {k: dict(v) for k, v in sorted(by_outcome.items())},
         "triage_by_origin": {k: dict(v) for k, v in sorted(by_origin.items())},
         "triage_claims": sum(len(r.get("missed") or []) for r in reviews if r.get("verdict") == "missed"),
+        "triage_note_total": note_total,
+        "triage_note_unique": len(note_templates_window),
+        "triage_note_max_repeat": note_max_repeat,
+        "triage_note_repeat_items": note_repeat_items,
     }
 
 
@@ -457,6 +512,20 @@ def grade(facts: dict, args: argparse.Namespace) -> list[dict]:
         rows.append(row("审计", "triage 复核抽查", "ok",
                         f"{missed}/{judged}" + (f"（{miss}%{detail_suffix}）" if miss is not None else ""),
                         "仅参考（missed / 跳过+合并，拆 duplicate/skipped 与来源）"))
+        note_total = a.get("triage_note_total", 0)
+        max_rep = a.get("triage_note_max_repeat", 0)
+        rep_items = a.get("triage_note_repeat_items", 0)
+        note_uniq = a.get("triage_note_unique", 0)
+        rep_bar = max(2, args.max_triage_note_repeat) if args.max_triage_note_repeat > 0 else 0
+        rep_ok = (not note_total) or (rep_bar == 0) or (max_rep < rep_bar)
+        rep_pct = pct(rep_items, note_total)
+        rows.append(row(
+            "审计", "triage 注记重复",
+            "ok" if rep_ok else "warn",
+            (f"单轮最高 {max_rep}×（重复 {rep_items}/{note_total}，{rep_pct}% · 唯一模板 {note_uniq}）"
+             if note_total else "—"),
+            f"单轮同模板 < {rep_bar} 次" if rep_bar else "仅参考",
+        ))
     if facts.get("replay"):
         return rows
     if facts.get("auditor_running"):
@@ -606,6 +675,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="first reviews of a concept that ended verified or corrected")
     t.add_argument("--max-global-miss-pct", "--max-miss-pct", dest="max_global_miss_pct", type=float, default=10,
                    help="triage missed items as a share of all maintainer closes")
+    t.add_argument(
+        "--max-triage-note-repeat", type=int, default=3,
+        help="warn when a single auditor run repeats a normalized triage note template >= N times (0 disables)",
+    )
     t.add_argument("--max-ready", type=int, default=150, help="items ready at the end of the window")
     t.add_argument("--max-triage-backlog", type=int, default=60, help="skips and duplicates waiting for triage")
     t.add_argument("--max-unverified-pct", type=float, default=20, help="published concepts unverified")

@@ -717,7 +717,7 @@ def test_installed_maintainer_skill_and_prompt_docs_document_tail_wrapup_and_for
 
     agent_doc = (ROOT / "docs" / "prompts" / "production-agent-instructions.md").read_text(encoding="utf-8")
     assert "[WRAP UP]" in agent_doc and "<=10m" in agent_doc and "maint park" in agent_doc
-    assert "claude-opus-5-5-combos[1m]" in agent_doc
+    assert "claude-opus-5-6-combos[1m]" in agent_doc
     autopilot_doc = (ROOT / "docs" / "prompts" / "production-autopilot-prompt.md").read_text(encoding="utf-8")
     assert "[WRAP UP]" in autopilot_doc and "<=10m" in autopilot_doc and "maint park" in autopilot_doc
 
@@ -874,3 +874,37 @@ def test_installed_maint_and_auditor_skills_and_prompts_forbid_multica_issue_id_
     ext_doc = (ROOT / "docs" / "external-agents.md").read_text(encoding="utf-8")
     assert "the prompt's `$MULTICA_ISSUE_ID`" not in ext_doc
     assert "<issue-uuid>" in ext_doc and "$MULTICA_ISSUE_ID" in ext_doc
+
+
+def test_installed_maintainer_skill_and_prompts_align_zombie_stable_repo_split_and_live_auditor(
+    root, tmp_path: Path
+) -> None:
+    """2026-12-28 (0.3.94): backtest confirmed (1) Maintainer left 12 zombie stable features/experiments
+    instead of calling --deprecate/--retire, (2) repo triage overturn (12.0%) is 4.3x issue (2.8%) and
+    split children hit 13.3%-31.0%, and (3) docs/prompts lagged live Multica (642ace80 max=150, 1dcccd34
+    claude-opus-5-6-combos[1m], 8e0c0dce gpt-6.3-astra + anti-plain-text-exit rule)."""
+    rows = skills.install(tmp_path)
+    assert {row["status"] for row in rows} == {"installed"}
+
+    maint_md = (tmp_path / "ai-wiki-curating-maintainer" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(maint_md.splitlines()) <= 310
+
+    s32 = " ".join(maint_md.split("### 3.2", 1)[1].split("### 3.3", 1)[0].split())
+    assert "split" in s32 and "release-sync" in s32.lower(), "§3.2 must guard repo/split release-sync duplicate_of"
+    assert ".diff" in s32 and "status.md" in s32, "§3.2 must require reading frozen repo diffs/docs before skip"
+
+    s34 = " ".join(maint_md.split("### 3.4", 1)[1].split("## 4.", 1)[0].split())
+    assert "stable_superseded_check" in s34 and "--deprecate" in s34 and "--retire" in s34
+
+    aud_prompt = (PROMPT.parent / "auditor-autopilot-prompt.md").read_text(encoding="utf-8")
+    assert re.search(r"^max=150\b", aud_prompt, re.M), "auditor-autopilot-prompt.md must match live 642ace80 max=150"
+    for command in commands(aud_prompt):
+        verb, unknown = resolve(root, command)
+        assert not unknown, f"auditor-autopilot-prompt: {command!r} passes {unknown} that ai-wiki {verb} does not take"
+
+    prod_instr = (ROOT / "docs" / "prompts" / "production-agent-instructions.md").read_text(encoding="utf-8")
+    assert "claude-opus-5-6-combos[1m]" in prod_instr
+
+    aud_instr = (ROOT / "docs" / "prompts" / "auditor-agent-instructions.md").read_text(encoding="utf-8")
+    assert "gpt-6.3-astra" in aud_instr
+    assert "Never emit a plain-text progress summary or status update without a tool call" in aud_instr
