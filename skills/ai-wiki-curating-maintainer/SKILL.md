@@ -7,7 +7,7 @@ description: >-
   the writer's deterministic gate, and close with the deterministic `maint end` report. Use for
   scheduled or manual curating-maintainer runs; not for the legacy `ai-wiki maintain` ledger flow.
 ---
-<!-- ai-wiki:version 0.3.93 -->
+<!-- ai-wiki:version 0.3.94 -->
 
 # AI Wiki Curating Maintainer
 
@@ -88,10 +88,13 @@ knowledge is a Feature, Decision, Risk, Playbook, metric or data contract, or a 
   `no_durable_knowledge`, `insufficient_evidence`, `out_of_scope` or `duplicate_of:<path>`;
   `--note "<why>"` names the files read. Judge every frozen file, not the brief or commit titles.
   `duplicate_of` only when that concept already states every number, status, date, decision,
-  identifier and caveat of the evidence — for a multi-file `repo` batch, only when every frozen
-  file (including commit messages) is covered by that target concept; for an incremental `issue`
-  update, never mark `duplicate_of` merely because the target already cites that WAIO ID without
-  verifying every new boundary, ruling, QA limit or rollback caveat; otherwise update it. When
+  identifier and caveat of the evidence — for a multi-file `repo` batch or `split` item, only when
+  every frozen file (including commit messages) plus every `.diff`, script, config/allowlist, test
+  spec, `docs/`, `skills/` and `status.md` body is read in full and covered (never judge from titles,
+  filenames, or a generic release-sync/parent summary page; check every boundary against both the
+  target and any other affected concept); for an incremental `issue` update, never mark
+  `duplicate_of` merely because the target already cites that WAIO ID without verifying every new
+  boundary, ruling, QA limit or rollback caveat; otherwise update it. When
   the evidence adds durable knowledge it lacks (including any new boundary) and it already cites
   12 or more sources (`too_many_sources`) or its body is past 20000 characters (`body_too_long`),
   always write a dated sibling concept (`<topic>-<reading>-<date>`) linking it instead of marking
@@ -235,7 +238,7 @@ with a true reason; `path_forbidden`, `service_owned_path`, `delete_forbidden` d
 change; `too_large` shorten the concept or split the item; `notice_not_evidence` add evidence
 (§3.2) and cite it; `stale_after_needs_new_evidence` keep `stale_after` as it was, or add a Git file
 or an issue. `secret_detected` never echoes the value: remove it from your text; if the rule matched
-the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning. Non-blocking `validate` warnings (also check `concept new` `title_warning`; never strip `warnings` when checking `validate`): `evergreen_short_stale_after` (omit `stale_after` for 180d default or use `+180d` on evergreen types unless genuinely short-lived), `title_evidence_boundary` (add attribution/framing to new or retitled `title`, or fix an overstated existing `title` with `--allow-retype`), and `stale_description_check` (sync unchanged `description` to match the body's newer date/status/boundary) — review and fix before `propose`.
+the evidence itself, park `model_output` naming the rule. `service_owned_key_ignored`: a warning. Non-blocking `validate` warnings (also check `concept new` `title_warning`; never strip `warnings` when checking `validate`): `evergreen_short_stale_after` (omit `stale_after` for 180d default or use `+180d` on evergreen types unless genuinely short-lived), `title_evidence_boundary` (add attribution/framing to new or retitled `title`, or fix an overstated existing `title` with `--allow-retype`), `stale_description_check` (sync unchanged `description` to match the body's newer date/status/boundary), and `stable_superseded_check` (pass `--deprecate`/`--retire` instead of editing an obsolete `features/` or `experiments/` page in place as `stable`, unless `quotas.deprecations_remaining` is `0`) — review and fix before `propose`.
 
 ```sh
 ai-wiki -b "$bundle" maint park <item> --class model_output --detail "<codes, what failed>"

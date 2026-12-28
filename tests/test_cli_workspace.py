@@ -1321,3 +1321,368 @@ def test_validate_surfaces_stale_description_check_with_year_rollover_and_origin
         assert code7 == 0, (sample_line, cap7.out)
         sd7 = [w for w in json.loads(cap7.out)["warnings"] if w["code"] == "stale_description_check"]
         assert len(sd7) == 1 and expected_date in sd7[0]["message"], (sample_line, sd7)
+
+
+def test_validate_surfaces_stable_superseded_check_and_avoids_false_positives(
+    gate, ws, capsys, monkeypatch,
+) -> None:
+    """2026-12-28: Maintainer edited obsolete features/experiments in place as historical/rejected
+    instead of passing --deprecate/--retire (only 2 deprecations in 14d across 3,008 touches).
+    CLI validate emits non-blocking stable_superseded_check for features/ and experiments/ only,
+    suppresses on --deprecate/--retire/deprecated/rejected/other dirs, and avoids known FPs."""
+    import base64
+
+    from aiwiki.cli import maint
+    from aiwiki.cli import workspace as ws_cli
+
+    monkeypatch.setattr(maint, "_same_stream", lambda _a, _b: False)
+
+    # 1. Direct helper checks: true positives in features/ and experiments/
+    for rel, title, desc in (
+        (
+            "features/user-past-due-v1.md",
+            "past_due 订阅并入标准管理与挽留流程 v1（WAIO-9003，编排方自报）",
+            "历史版本，不是现行规则。据控制仓任务记录：12-22 停止，接替的方案 A 12-23 上生产。",
+        ),
+        (
+            "features/leave-guard-waio-8528.md",
+            "Humanizer 长文改写离开提醒：方案审批打回、未上线（WAIO-8528）",
+            "WAIO-8528 的离开确认方案已停止：成员记录审批打回，MR 关闭。",
+        ),
+        (
+            "features/prefix-truncate-waio-8294.md",
+            "Writing 长文档截取前段方案（WAIO-8294，2026-12-18 审批打回）",
+            "成员在工单写明审批打回、停止原方案。",
+        ),
+        (
+            "features/title-only-rejected-waio-8294.md",
+            "Writing 长文档截取前段方案（WAIO-8294，2026-12-18 审批打回）",
+            "据 WAIO-8294 记录：开发自测通过，相关工单已关闭。",
+        ),
+        (
+            "experiments/detector-v4-routing.md",
+            "Detector V4 多语言算法实验接入（2026-11-26）",
+            "历史记录：实验于 11-26 开流，后续版本已于 12-04 停用，默认路由改到 V5-Dual。",
+        ),
+        (
+            "experiments/korea-copy-ab.md",
+            "韩国 Writing 韩文文案实验（WAIO-9281）",
+            "**实验已停**：据发布 agent 自报，12-24 新韩文文案全量上线，实验停止。",
+        ),
+        (
+            "experiments/concise-thinking.md",
+            "白板 Tutor concise 组对照（WAIO-4233，所测 prompt 据报已停用）",
+            "历史记录。这份 prompt 随换模型实验停用。",
+        ),
+        (
+            "experiments/topup-v2.md",
+            "Writing 词包实验 v2 发布记录（WAIO-4737）",
+            "v2 已被后续版本接替，12-16 起在跑的是 v5。",
+        ),
+        (
+            "features/legacy-entry-en.md",
+            "Legacy checkout flow (historical version)",
+            "Superseded by decisions/new-checkout.md after 2026-12-20.",
+        ),
+        # R1-1: affirmative clauses after 未/无/非 domain modifiers must NOT be stripped
+        (
+            "features/unlogged-modal-waio-9901.md",
+            "未登录弹窗入口已下线（WAIO-9901）",
+            "据 WAIO-9901 记录：未登录弹窗入口已下线。",
+        ),
+        (
+            "features/rejected-unapproved-waio-9902.md",
+            "长文改写交互方案（WAIO-9902）",
+            "该方案未通过审批打回，MR 关闭。",
+        ),
+        (
+            "experiments/non-us-weekly-stopped-waio-9903.md",
+            "非美周价实验已停用（WAIO-9903）",
+            "非美周价实验已停用，全量切到统一价。",
+        ),
+        (
+            "experiments/zero-lift-stopped-waio-9904.md",
+            "解题引导实验（WAIO-9904）",
+            "因无收益本实验已停止。",
+        ),
+        (
+            "features/unlaunched-abandoned-waio-9905.md",
+            "离线导出提案（WAIO-9905）",
+            "因未上线方案已废弃。",
+        ),
+        # R1-2: balanced 【...】 prefixes and 已下线（...）
+        (
+            "features/bracketed-hist-record.md",
+            "旧入口说明",
+            "【历史记录】12-20 结束。",
+        ),
+        (
+            "features/bracketed-hist-version.md",
+            "【历史版本】v1 支付页",
+            "【历史版本】v1 逻辑。",
+        ),
+        (
+            "experiments/bracketed-offline.md",
+            "旧按钮实验",
+            "【已下线】12-20 下线。",
+        ),
+        (
+            "experiments/bracketed-stopped.md",
+            "旧挽留实验",
+            "【实验已停】已切全量。",
+        ),
+        (
+            "features/paren-offline.md",
+            "旧弹窗入口",
+            "已下线（见 v2 方案）。",
+        ),
+    ):
+        msg = ws_cli._stable_superseded_warning(rel, title, desc)
+        assert msg is not None, (rel, title, desc)
+        assert "--deprecate" in msg and "--retire" in msg, msg
+        assert "deprecations_remaining" in msg, msg
+
+    # R1-3: linear-time check on 20,000 leading spaces (must finish well under 0.2s, not O(N^2))
+    import time
+
+    t0 = time.monotonic()
+    assert ws_cli._stable_superseded_warning("features/spaces.md", "", " " * 20000 + "x") is None
+    assert time.monotonic() - t0 < 0.2
+
+    # R1-5: brand-new concept guidance points to decisions/ rather than impossible --deprecate on new file
+    new_msg = ws_cli._stable_superseded_warning(
+        "features/brand-new-rejected.md", "新提案：审批打回", "成员审批打回。", is_new=True,
+    )
+    assert new_msg is not None and "decisions/" in new_msg and "instead of editing in place" not in new_msg, new_msg
+
+    # 2. Direct helper checks: false-positive guards (other dirs, feature name, negations, side items, readouts)
+    for rel, title, desc in (
+        # Non-features/experiments dirs must never warn even with identical superseded wording
+        ("decisions/past-due-stop-loss.md", "历史版本：审批打回与方案已停止", "历史版本，不是现行规则。"),
+        ("risks/retired-home-hook.md", "曝光挂在已下线旧首页", "历史记录：旧首页已停用。"),
+        ("metrics/past-due-readout.md", "past_due 实验（v1 已停）读数方案", "历史版本，已停用。"),
+        ("references/gptzero-4-3m.md", "4.3m 取代已停用的 4.2m", "历史记录：4.2m 已下线。"),
+        ("playbooks/customer-match.md", "定时查询已停用方案", "历史版本：已停用。"),
+        ("hubs/billing-hub.md", "历史版本导航", "历史记录：导航页。"),
+        # Product feature literally named "写作历史记录"
+        (
+            "experiments/writing-history-gray-readout.md",
+            "写作历史记录灰度实验读数方案（WAIO-7145）",
+            "据 WAIO-7145 自报：写作历史记录灰度实验进量约 10 小时，尚不能下结论。",
+        ),
+        # Mid-sentence subsection remark inside active page
+        (
+            "features/paywall-placements.md",
+            "商店页面（Paywall）展示位、主定价弹窗与 H5 预览",
+            "主站付费商店展示位演变。展示位清单（2026-03 至 09）和 2026-09 TEST QA 都是历史记录，不代表现在的生产。",
+        ),
+        # Negated clauses (including long clause between 不代表 and 实验已停止)
+        (
+            "experiments/plagiarism-archived.md",
+            "Plagiarism 付费墙归档 tg（Pages 文档，2026-11-23）",
+            "读取器与实验字段已删；代码合入不代表已部署或 GrowthBook 实验已停止。",
+        ),
+        (
+            "experiments/en-negation.md",
+            "Active experiment guard",
+            "Merged code does not mean stopped or superseded yet.",
+        ),
+        # Side-item remarks (retracted suggestion, removed old experiment, voided side MR)
+        (
+            "experiments/korea-drag-readout.md",
+            "Writing 关付费墙打折挽留 35 国满 14 天读数（WAIO-6754）",
+            "35 国改为 10/90。此前「先停韩国」的建议已撤回；是否换主指标等负责人定。",
+        ),
+        (
+            "experiments/ios-weekly-price-shop-h5.md",
+            "iOS 周包价格实验 shop-h5 第一次发版（WAIO-6969）",
+            "新卖点文案上线、旧非美周价实验已移除，新价格实验尚未开始。",
+        ),
+        (
+            "features/detector-score-fix.md",
+            "Writing 工作区 Detector 估算分修复方案（WAIO-9324）",
+            "待合并修复方案只按标红句扣减；dev-1 移植 MR !9438 已作废。",
+        ),
+        # Normal final readout reporting experiment conclusion
+        (
+            "experiments/web-illustrative-image-final-readout.md",
+            "TEST_Web_Illustrative_Image 最终读数（WAIO-2086，数分 agent 报告）",
+            "解题步骤配图实验跑 11 周未检出收益；该 agent 称 12-11 已下线、保留 C。",
+        ),
+        # R1-4: active successor pages mentioning old versions superseded by current one, and negated English/Chinese
+        (
+            "features/detector-v5.md",
+            "Detector V5-Dual 默认路由",
+            "当前默认路由为 V5-Dual；旧 V4 路由已被 V5-Dual 替代。",
+        ),
+        (
+            "experiments/topup-v5.md",
+            "Writing 词包实验 v5",
+            "12-16 起在跑 v5，旧版 v2 已被 v5 接替。",
+        ),
+        (
+            "features/not-yet-superseded-en.md",
+            "Active v1 billing flow",
+            "Not yet superseded by v2.",
+        ),
+        (
+            "features/has-not-been-superseded-en.md",
+            "Active v1 billing flow",
+            "Has not been superseded by v2.",
+        ),
+        (
+            "features/not-historical-en.md",
+            "Current checkout behavior",
+            "This is not a historical version.",
+        ),
+        (
+            "features/not-historical-zh.md",
+            "现行结账规则",
+            "并非历史版本，当前仍在生效。",
+        ),
+    ):
+        assert ws_cli._stable_superseded_warning(rel, title, desc) is None, (rel, title, desc)
+
+    # 3. End-to-end validate: emits stable_superseded_check in JSON, TOON, and distinct stderr (exit 0)
+    item_id = _seed_item_with_files(
+        gate, "issue:WAIO-9003",
+        origin={"kind": "issue", "identifier": "WAIO-9003"},
+        files=[{"name": "S1-waio-9003.md", "content_b64": base64.b64encode(b"WAIO-9003 stopped; use Plan A\n").decode(),
+                "origin": {"kind": "issue", "identifier": "WAIO-9003"}}],
+    )
+    frozen_src = sorted((ws / ws_cli.META / "base" / "sources").glob("*.md.source"))[0]
+    rel = "features/past-due-zombie-test.md"
+    base_text = (
+        "---\ntype: Feature\ntitle: past_due 标准管理入口 v1（WAIO-9003，编排方自报）\n"
+        "description: 据 WAIO-9003 编排方自报：v1 在生产按 50/50 放量。\ntags: [payments]\n"
+        "status: stable\nstale_after: 2027-03-18\n"
+        "generated: {by: process:ai-wiki-maintainer, at: 2026-12-18T00:00:00Z}\n"
+        f"sources:\n  - id: old-src\n    resource: /sources/{frozen_src.name}\n---\n# Summary\n\n"
+        "旧规则。[^old-src]\n\n[^old-src]: seed\n"
+    )
+    (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+    (ws / rel).write_text(base_text, encoding="utf-8")
+    (ws / ws_cli.META / "base" / rel).parent.mkdir(parents=True, exist_ok=True)
+    (ws / ws_cli.META / "base" / rel).write_text(base_text, encoding="utf-8")
+    st = ws_cli.load(ws)
+    st["hashes"][rel] = ws_cli._sha(base_text.encode("utf-8"))
+    (ws / ws_cli.META / "workspace.json").write_text(json.dumps(st, indent=1), encoding="utf-8")
+
+    zombie_edit = (
+        base_text
+        .replace(
+            "description: 据 WAIO-9003 编排方自报：v1 在生产按 50/50 放量。",
+            "description: 历史版本，不是现行规则。据 WAIO-9003 编排方自报：v1 已停，接替方案见方案 A。",
+        )
+        .replace("sources:\n", f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n", 1)
+        + f"\n已停用。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-9003\n"
+    )
+    (ws / rel).write_text(zombie_edit, encoding="utf-8")
+
+    capsys.readouterr()
+    code_json = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_json = capsys.readouterr()
+    assert code_json == 0, cap_json.out
+    verdict = json.loads(cap_json.out)
+    z_warns = [w for w in verdict["warnings"] if w["code"] == "stable_superseded_check"]
+    assert len(z_warns) == 1 and z_warns[0]["path"] == rel, verdict["warnings"]
+    assert f"[WARNING stable_superseded_check] {rel}:" in cap_json.err
+
+    capsys.readouterr()
+    code_toon = cli.main(["validate", "--dir", str(ws), "--item", item_id])
+    cap_toon = capsys.readouterr()
+    assert code_toon == 0, cap_toon.out
+    assert f'"stable_superseded_check","{rel}"' in cap_toon.out
+    assert f"[WARNING stable_superseded_check] {rel}:" in cap_toon.err
+
+    # 4. Passing --retire suppresses stable_superseded_check for that path.
+    (ws / rel).write_text(base_text, encoding="utf-8")
+    capsys.readouterr()
+    code_ret = cli.main([
+        "validate", "--dir", str(ws), "--item", item_id,
+        "--retire", f"{rel}:v1 stopped in WAIO-9003", "--json",
+    ])
+    cap_ret = capsys.readouterr()
+    assert code_ret == 0, cap_ret.out
+    assert not [w for w in json.loads(cap_ret.out)["warnings"] if w["code"] == "stable_superseded_check"]
+
+    # 5. Passing --deprecate (even with edits to successor) suppresses stable_superseded_check.
+    succ_rel = "decisions/past-due-plan-a.md"
+    (ws / "decisions").mkdir(exist_ok=True)
+    (ws / succ_rel).write_text(
+        f"---\ntype: Decision\ntitle: past_due 方案 A 决策（WAIO-9003）\n"
+        f"description: 据 WAIO-9003 报告：方案 A 替代历史版本 v1。\ntags: [payments]\n"
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+        f"方案 A。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-9003\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    code_dep = cli.main([
+        "validate", "--dir", str(ws), "--item", item_id,
+        "--deprecate", f"{rel}:{succ_rel}:superseded by Plan A", "--json",
+    ])
+    cap_dep = capsys.readouterr()
+    assert code_dep == 0, cap_dep.out
+    assert not [w for w in json.loads(cap_dep.out)["warnings"] if w["code"] == "stable_superseded_check"]
+
+    # 6. Rejected validation (unapproved retitle -> exit 6) suppresses stable_superseded_check.
+    (ws / succ_rel).unlink()
+    unapproved_retitle = zombie_edit.replace(
+        "title: past_due 标准管理入口 v1（WAIO-9003，编排方自报）",
+        "title: past_due 标准管理入口 v1：审批打回（WAIO-9003）",
+    )
+    (ws / rel).write_text(unapproved_retitle, encoding="utf-8")
+    capsys.readouterr()
+    code_rej = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_rej = capsys.readouterr()
+    assert code_rej == 6, cap_rej.out
+    assert not [w for w in (json.loads(cap_rej.out).get("warnings") or ()) if w["code"] == "stable_superseded_check"]
+    assert "[WARNING stable_superseded_check]" not in cap_rej.err
+
+    # 7. R1-5 end-to-end: brand-new rejected concept gets new-concept guidance (decisions/), and editing an
+    #    already-deprecated concept (omitting status in frontmatter) suppresses stable_superseded_check.
+    (ws / rel).write_text(base_text, encoding="utf-8")
+    new_rel = "features/new-rejected-proposal-waio-9003.md"
+    (ws / new_rel).write_text(
+        f"---\ntype: Feature\ntitle: 新交互方案（WAIO-9003，审批打回）\n"
+        f"description: WAIO-9003 成员审批打回、未上线。\ntags: [payments]\n"
+        f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n---\n# Summary\n\n"
+        f"审批打回记录。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-9003\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    code_new = cli.main(["validate", "--dir", str(ws), "--item", item_id, "--json"])
+    cap_new = capsys.readouterr()
+    assert code_new == 0, cap_new.out
+    new_warns = [w for w in json.loads(cap_new.out)["warnings"] if w["code"] == "stable_superseded_check"]
+    assert len(new_warns) == 1 and new_warns[0]["path"] == new_rel, new_warns
+    assert "decisions/" in new_warns[0]["message"], new_warns
+    assert "instead of editing in place" not in new_warns[0]["message"], new_warns
+    (ws / new_rel).unlink()
+
+    dep_rel = "features/already-deprecated-waio-9003.md"
+    dep_base = (
+        "---\ntype: Feature\ntitle: 已退役旧入口（WAIO-9003）\n"
+        "description: 历史版本，已停用。\ntags: [payments]\n"
+        "status: deprecated\nstale_after: 2027-03-18\n"
+        "generated: {by: process:ai-wiki-maintainer, at: 2026-12-18T00:00:00Z}\n"
+        f"sources:\n  - id: old-src\n    resource: /sources/{frozen_src.name}\n---\n# Summary\n\n"
+        "旧入口。[^old-src]\n\n[^old-src]: seed\n"
+    )
+    (ws / dep_rel).write_text(dep_base, encoding="utf-8")
+    (ws / ws_cli.META / "base" / dep_rel).write_text(dep_base, encoding="utf-8")
+    st_dep = ws_cli.load(ws)
+    st_dep["hashes"][dep_rel] = ws_cli._sha(dep_base.encode("utf-8"))
+    (ws / ws_cli.META / "workspace.json").write_text(json.dumps(st_dep, indent=1), encoding="utf-8")
+    dep_edit_no_status = (
+        dep_base
+        .replace("status: deprecated\n", "")
+        .replace("sources:\n", f"sources:\n  - id: {EVIDENCE_ID}\n    resource: evidence:packet\n", 1)
+        + f"\n补充说明。[^{EVIDENCE_ID}]\n\n[^{EVIDENCE_ID}]: WAIO-9003\n"
+    )
+    direct_dep_warns = ws_cli._cli_self_check_warnings(
+        ws,
+        {"files": [{"op": "put", "path": dep_rel, "base": st_dep["hashes"][dep_rel], "content": dep_edit_no_status}]},
+        ws_cli.Evidence(),
+    )
+    assert not [w for w in direct_dep_warns if w["code"] == "stable_superseded_check"], direct_dep_warns

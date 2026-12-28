@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "ai-wiki"
-version = "0.3.93"
+version = "0.3.94"
 source = { editable = "." }
 dependencies = [
     { name = "pyyaml" },

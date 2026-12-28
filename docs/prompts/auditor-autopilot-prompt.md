@@ -18,7 +18,7 @@
 ```sh
 bundle=solvely-wiki                        # 每条 ai-wiki 命令都带 -b "$bundle"
 run=<issue-uuid>                           # 从当前任务上下文直接读取本 issue 的显式 UUID，严禁使用未导出的 $MULTICA_ISSUE_ID
-max=100                                    # 每次最多审 100 个概念，每个 changeset 最多 5 条
+max=150                                    # 每次最多审 150 个概念，每个 changeset 最多 5 条
 triage_max=150                             # 之后最多复核 150 个 Maintainer 的 skip/duplicate（Skill §3.6）
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json" # 只读其中的 repos.root（Maintainer 每次运行写入），用来在本机重读 Git 证据
 ```
