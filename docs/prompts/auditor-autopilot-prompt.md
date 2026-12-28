@@ -23,7 +23,7 @@ triage_max=150                             # 之后最多复核 150 个 Maintain
 cfg="$HOME/.ai-wiki/maint-solvely-wiki.json" # 只读其中的 repos.root（Maintainer 每次运行写入），用来在本机重读 Git 证据
 ```
 
-- 日程（Asia/Shanghai，2026-11-06 起）：每轮 Maintainer 之后一次，共 6 轮（04:02、10:02、13:02、16:02、19:02、22:02 开单，按下面第 0 步等本轮 Maintainer 结束再审）。没审完的概念留在 backlog 里，下一轮接着审，不要补跑。
+- 日程（Asia/Shanghai，2026-11-06 起）：每轮 Maintainer 之后一次，共 6 轮（04:02、10:02、13:02、16:02、19:02、22:02 开单，按第 0 步等本轮 Maintainer 结束再审）。没审完的概念留在 backlog 里，下一轮接着审，不要补跑。
 - 凭据只用注入的 `AIWIKI_TOKEN`（principal `process:ai-wiki-auditor`，scope 恰好是 read 和 audit）。不要打印、复制或替换它，不要改 `~/.ai-wiki/config.json`。
 
 ## 审查要点（Skill §3 的本地补充）
