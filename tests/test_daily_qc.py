@@ -71,13 +71,15 @@ class Bundle:
                  reviews=[{"path": p, "verdict": v, "outcome": v} for p, v in zip(paths, verdicts, strict=True)])
 
     def triage(self, review_id: str, hours: float, verdict: str, claims: int = 0, item: str | None = None,
-               *, judged_status: str | None = None) -> None:
+               *, judged_status: str | None = None, note: str | None = None, run: str = AUDIT_RUN) -> None:
         rec: dict = {
             "id": f"tr_{review_id}", "verdict": verdict, "missed": [{"claim": "c"}] * claims, "principal": AUDITOR,
-            "run": AUDIT_RUN, "status": "done", "at": at(hours), **({"item": item} if item else {}),
+            "run": run, "status": "done", "at": at(hours), **({"item": item} if item else {}),
         }
         if judged_status is not None:
             rec["judged"] = {"status": judged_status, "by": MAINTAINER, "at": at(hours + 1), "run": RUN}
+        if note is not None:
+            rec["note"] = note
         (self.root / ".okf" / "triage" / f"tr_{review_id}.json").write_text(json.dumps(rec))
 
 
@@ -131,7 +133,7 @@ def test_a_full_run_meets_the_bar_and_the_misses_are_flagged(bundle: Bundle) -> 
     assert a["first_reviews"] == {"verified": 35, "corrected": 40, "unverified": 25} and a["re_reviews"] == {}
     assert grades(result) == {"运行时长": "ok", "处理条目": "ok", "首次过 gate": "ok", "跳过+合并占比": "ok",
                               "概念审查": "ok", "首审通过率": "ok", "重审通过率": "ok",
-                              "triage 全局漏判率": "warn", "triage 复核抽查": "ok"}
+                              "triage 全局漏判率": "warn", "triage 复核抽查": "ok", "triage 注记重复": "ok"}
     assert result["grade"] == "warn"  # a replay grades only the day's work, never the queue as it is now
     # Raising the global threshold lets the same day pass even though conditional miss rate is 90%.
     code2, ok_result = qc(bundle, "--now", iso(NOW), "--max-global-miss-pct", "15")
@@ -526,3 +528,86 @@ def test_a_re_review_is_graded_apart_from_first_reviews(bundle: Bundle) -> None:
     assert by["重审通过率"]["value"] == "20.0%（10 次重审）"  # verified + corrected, as first reviews
     assert grades(qc(bundle, "--now", iso(NOW), "--min-first-pass-pct", "80")[1])["首审通过率"] == "warn"
     assert grades(qc(bundle, "--now", iso(NOW), "--min-verified-pct", "80")[1])["首审通过率"] == "warn"  # old name
+
+
+def test_triage_note_repetition_diagnostic_normal_templated_cross_run_and_secret_redaction(
+    bundle: Bundle,
+) -> None:
+    """2026-12-28: 7/7 normal days had max single-run normalized triage note repeat == 1 (n=745),
+    while bulk/scripted runs hit 5x-12x. daily_qc flags single-run repetition >= threshold (default 3)
+    without changing exit codes, existing thresholds, or leaking raw note text or secrets."""
+    for i in range(60):
+        bundle.close("curated", 8.0 - i * 0.05)
+        bundle.changeset(f"c{i:011d}", 8.0 - i * 0.05)
+    bundle.audit("a00000000001", 3.0, ["verified"] * 60)
+
+    # 1. Normal unique triage notes -> max_repeat=1, grade ok.
+    unique_notes = [
+        "WAIO-1001 冻结评论仅含状态流转，无新产品边界。",
+        "solvely-web-client 仅调整按钮 padding，不影响契约。",
+        "测试账号本地自检日志，无线上行为变更。",
+        "目标概念已覆盖该支付错误码与重试窗口。",
+    ]
+    for idx, note in enumerate(unique_notes):
+        it = bundle.close("skipped", 5.0 - idx * 0.1, reason="no_durable_knowledge")
+        bundle.triage(f"u{idx:011x}", 2.0 - idx * 0.05, "upheld", item=it, judged_status="skipped", note=note)
+
+    code, res = qc(bundle, "--now", iso(NOW))
+    assert code == 0 and res["errors"] == []
+    a = res["facts"]["auditor"]
+    assert a["triage_note_total"] == 4
+    assert a["triage_note_unique"] == 4
+    assert a["triage_note_max_repeat"] == 1
+    assert a["triage_note_repeat_items"] == 0
+    by = {r["check"]: r for r in res["rows"]}
+    assert by["triage 注记重复"]["grade"] == "ok"
+    assert "最高 1×" in by["triage 注记重复"]["value"]
+    assert by["首审通过率"]["expect"] == "≥ 50%（通过 + 修正）"
+
+    # 2. Cross-run coincidences (2 in run A + 2 in run B) do NOT trip default single-run bar 3.
+    run_a, run_b = "01a2aaaa-0000-0000-0000-000000000001", "01a2bbbb-0000-0000-0000-000000000002"
+    for idx, (rid, wnum) in enumerate(((run_a, 2001), (run_a, 2002), (run_b, 2003), (run_b, 2004))):
+        it = bundle.close("skipped", 4.0 - idx * 0.05, reason="no_durable_knowledge")
+        bundle.triage(
+            f"x{idx:011x}", 1.8 - idx * 0.02, "upheld", item=it, judged_status="skipped", run=rid,
+            note=f"仅含 WAIO-{wnum} 状态流转记录，2026-12-2{idx + 1} 无新增结论。",
+        )
+    code2, res2 = qc(bundle, "--now", iso(NOW))
+    assert code2 == 0
+    assert res2["facts"]["auditor"]["triage_note_max_repeat"] == 2
+    assert grades(res2)["triage 注记重复"] == "ok"
+
+    # 3. Single-run templated notes varying only by issue/date/number/SHA/path/secret collapse -> warn (exit still 0).
+    secret_tok = "aiw_a_superSecretTokenValue987654321"
+    raw_marker = "SECRET_MARKER_DO_NOT_LEAK_XYZ"
+    templated = [
+        f"冻结快照 WAIO-3001 于 2026-12-26 提交 a1b2c3d 改 features/a.md 共 12 行，{raw_marker} token {secret_tok}",
+        f"冻结快照 SOLV-4002 于 2026-12-27 提交 d4e5f6a 改 features/b.md 共 34 行，{raw_marker} token {secret_tok}",
+        f"冻结快照 OPS-5003 于 2026-12-28 提交 9876543 改 features/c.md 共 56 行，{raw_marker} token {secret_tok}",
+    ]
+    for idx, note in enumerate(templated):
+        it = bundle.close("skipped", 3.0 - idx * 0.05, reason="no_durable_knowledge")
+        bundle.triage(
+            f"t{idx:011x}", 1.2 - idx * 0.02, "upheld", item=it, judged_status="skipped", run=run_a, note=note,
+        )
+    # Also inject a malformed non-string note receipt to verify graceful degradation.
+    (bundle.root / ".okf" / "triage" / "tr_badnote00001.json").write_text(json.dumps({
+        "id": "tr_badnote00001", "verdict": "upheld", "missed": [], "principal": AUDITOR,
+        "run": run_a, "status": "done", "at": at(1.0), "note": ["not-a-str"],
+    }))
+
+    code3, res3 = qc(bundle, "--now", iso(NOW))
+    assert code3 == 0 and res3["errors"] == []
+    a3 = res3["facts"]["auditor"]
+    assert a3["triage_note_max_repeat"] == 3
+    assert a3["triage_note_total"] == 11
+    assert a3["triage_note_repeat_items"] == 7  # 2 (run_a) + 2 (run_b) + 3 (run_a templated)
+    by3 = {r["check"]: r for r in res3["rows"]}
+    assert by3["triage 注记重复"]["grade"] == "warn"
+    assert res3["grade"] == "warn"
+    dumped = json.dumps(res3, ensure_ascii=False)
+    assert secret_tok not in dumped and raw_marker not in dumped
+
+    # Raising --max-triage-note-repeat tunes the bar without code changes.
+    code4, res4 = qc(bundle, "--now", iso(NOW), "--max-triage-note-repeat", "5")
+    assert code4 == 0 and grades(res4)["triage 注记重复"] == "ok"

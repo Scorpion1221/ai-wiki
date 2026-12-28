@@ -983,9 +983,43 @@ _ADVISORY_WARNING_CODES = frozenset({
     "evergreen_short_stale_after",
     "title_evidence_boundary",
     "stale_description_check",
+    "stable_superseded_check",
 })
+_SUPERSEDED_CHECK_DIRS = frozenset({"features", "experiments"})
 _NON_EXTERNAL_EVIDENCE_KINDS = frozenset({"bundle-source", "attention", "triage"})
 _STRUCTURAL_CONCEPT_NAMES = frozenset({"SCHEMA.md", "purpose.md", "index.md", "log.md"})
+
+# Linear-time patterns for pre-propose zombie-stable detection on features/ and experiments/ (2026-12-28 backtest).
+_SUPERSEDED_NEG_IGNORE_RE = re.compile(
+    r"(?:(?:并?不|并非)(?:代表|证明|说明|等于|意味)[^\n，。,；;：:]{0,30}"
+    r"|(?:未|尚未|暂未|仍未|还未|不要|不会|无|非)[^\n，。,；;：:、（）()]{0,12}?"
+    r"(?:停止|停用|下线|归档|撤回|替代|取代|接替|废止|废弃|打回|隐藏)"
+    r"|旧[^\n，。,；;：:、（）()]{0,14}?(?:实验|方案|版本|页面|入口|功能|接口|规则)已?(?:移除|下线|停用|删除|隐藏)"
+    r"|(?:建议|提议|说法|判断|结论|评论|警告|告警)已?撤回"
+    r"|\b(?:not|never|does\s+not|doesn't|did\s+not|didn't)\s+(?:mean\s+)?(?:stopped|retired|superseded|deprecated|archived)\b)",
+    re.I,
+)
+_DESC_LEADING_HIST_RE = re.compile(
+    r"^\s*(?:\*{1,2}|【|\[)?\s*(?:历史版本|历史记录)(?:[：:。，,、；;！!）)\]\*\s]|$)"
+    r"|^\s*(?:\*{1,2}|【|\[)?\s*(?:(?:本|该)?(?:实验|方案|功能|版本|页面|入口|规则))?"
+    r"(?:已停(?:用|止)?|已归档|已下线|已止损(?:隐藏)?|已废止|已废弃|已作废|审批打回)"
+    r"(?:[，,、；;：:\s]+(?:已停(?:用|止)?|已归档|已下线|只作历史(?:记录|版本)|不再使用|未上线|不是现行(?:规则|方案)?)){0,3}"
+    r"(?:[。！!；;：:，,\*\]]|\s*$)",
+    re.I,
+)
+_STRONG_SUPERSEDED_RE = re.compile(
+    r"(?:"
+    r"历史版本(?:[，,。；;：:）)\s]|$)|只作历史(?:记录|版本)|不是现行(?:规则|方案|配置|状态|版本)"
+    r"|审批打回|方案(?:已)?打回|方案已停止|已止损隐藏|已全量归档|已废止|已废弃"
+    r"|(?:(?:本|该|原|此|所测)(?:方案|功能|入口|特性|实验|规则|版本|策略|脚本|接口|开关|prompt|流程|页面|链路|模型)"
+    r"|(?:^|[（(，,；;：:\s])(?:方案|实验|prompt|入口|功能|版本))\s*"
+    r"(?:据报|于[^\n，。,；;：:]{0,14})?已(?:下线|停用|停止|退役|终止|弃用|止损隐藏)"
+    r"|(?:本页|该(?:方案|版本|实验|功能|规则|接口|设计|草案)|(?:原|早期|草案)?(?:规则|方案|版本|设计|读数|路由))?"
+    r"已被[^\n，。,；;：:]{0,30}?(?:替代|取代|接替)"
+    r"|\b(?:historical\s+version|superseded\s+by|retired\s+and\s+replaced)\b"
+    r")",
+    re.I,
+)
 
 # Linear-time patterns for pre-propose title/description evidence-boundary self-checks (2026-12-23 backtest).
 _TITLE_DEPLOY_IGNORE_RE = re.compile(
@@ -1178,8 +1212,35 @@ def _stale_description_warning(
     return None
 
 
+def _stable_superseded_warning(rel: str, title: str, description: str) -> str | None:
+    """Return a non-blocking warning when a non-deprecated features/ or experiments/ concept
+    self-declares superseded/rejected/historical status in title or description without
+    --deprecate or --retire."""
+    if not isinstance(rel, str) or "/" not in rel:
+        return None
+    if rel.split("/", 1)[0] not in _SUPERSEDED_CHECK_DIRS:
+        return None
+    t = title if isinstance(title, str) else ""
+    d = description if isinstance(description, str) else ""
+    if not t.strip() and not d.strip():
+        return None
+    matched = bool(_DESC_LEADING_HIST_RE.search(d))
+    if not matched:
+        cleaned_t = _SUPERSEDED_NEG_IGNORE_RE.sub(" ", t)
+        cleaned_d = _SUPERSEDED_NEG_IGNORE_RE.sub(" ", d)
+        matched = bool(_STRONG_SUPERSEDED_RE.search(cleaned_t) or _STRONG_SUPERSEDED_RE.search(cleaned_d))
+    if not matched:
+        return None
+    return (
+        f"title/description marks {rel} as historical, superseded, stopped, or rejected while keeping status stable — "
+        f"if frozen evidence confirms retirement/replacement, pass --deprecate {rel}:<superseded_by>:<reason> "
+        f"or --retire {rel}:<reason> instead of editing in place (omit if quotas.deprecations_remaining is 0)"
+    )
+
+
 def _cli_self_check_warnings(root: Path, request: dict, evidence: Evidence) -> list[dict]:
-    """Compute non-blocking CLI pre-propose warnings for title attribution and stale descriptions."""
+    """Compute non-blocking CLI pre-propose warnings for title attribution, stale descriptions,
+    and zombie-stable features/experiments."""
     files = request.get("files") or ()
     deprecated_paths = {
         entry.get("path") for entry in files if isinstance(entry, dict) and entry.get("op") == "deprecate"
@@ -1245,6 +1306,14 @@ def _cli_self_check_warnings(root: Path, request: dict, evidence: Evidence) -> l
             )
             if desc_msg:
                 warnings.append({"code": "stale_description_check", "path": rel, "message": desc_msg})
+        after_desc_val = after_doc.frontmatter.get("description")
+        superseded_msg = _stable_superseded_warning(
+            rel,
+            after_title if isinstance(after_title, str) else "",
+            after_desc_val if isinstance(after_desc_val, str) else "",
+        )
+        if superseded_msg:
+            warnings.append({"code": "stable_superseded_check", "path": rel, "message": superseded_msg})
     return warnings
 
 
