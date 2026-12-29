@@ -266,9 +266,10 @@ def _call(method: str, route: str, *, bundle: str | None, run: str | None = None
     """One request to the writer: its status and JSON object. A status outside ``ok`` raises."""
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     sent = {**({"X-AIWiki-Run": run} if run else {}), **(headers or {})}
+    retry_statuses = (cli._TRANSIENT_GET_STATUSES - set(ok)) if method == "GET" else ()
     try:
         status, _headers, raw = cli._http(method, route, bundle=bundle, params=params, data=data,
-                                          headers=sent or None, timeout=300)
+                                          headers=sent or None, timeout=300, retry_statuses=retry_statuses)
     except OSError as exc:
         raise MaintError(f"{method} {route}: the writer is unreachable ({exc})") from None
     try:
@@ -2268,7 +2269,8 @@ def _published_source(state: dict, rel: str, root: Path) -> bytes:
     import yaml
 
     def cat(path: str) -> tuple[int, str | None]:
-        status, _headers, body = cli._http("GET", "/cat", bundle=state["bundle"], params={"path": path})
+        status, _headers, body = cli._http("GET", "/cat", bundle=state["bundle"], params={"path": path},
+                                           retry_statuses=cli._TRANSIENT_GET_STATUSES)
         try:
             return status, json.loads(body)["content"] if status == 200 else None
         except (ValueError, KeyError, TypeError):
@@ -2613,7 +2615,8 @@ def export_manifest(bundle: str, path: Path) -> dict:
             if (entry.get("origin") or {}).get("kind") in changeset.NON_EVIDENCE:
                 continue
             status, _headers, data = cli._http(
-                "GET", f"/maint/items/{item['id']}/files/{quote(entry['name'], safe='')}", bundle=bundle)
+                "GET", f"/maint/items/{item['id']}/files/{quote(entry['name'], safe='')}", bundle=bundle,
+                retry_statuses=cli._TRANSIENT_GET_STATUSES)
             if status != 200 or hashlib.sha256(data).hexdigest() != entry["sha256"]:
                 raise MaintError(f"{item['id']}/{entry['name']} could not be fetched intact ({status})")
             files.append(changeset.EvidenceFile(f"{item['id']}/{entry['name']}", data, entry.get("origin") or {}))

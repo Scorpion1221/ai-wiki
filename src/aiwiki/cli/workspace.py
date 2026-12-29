@@ -276,7 +276,7 @@ def _locked(root: Path):
 
 def _actor() -> str | None:
     """The token's ``generated.by``; ``None`` for a member, whose changesets the writer refuses."""
-    status, _headers, body = cli._http("GET", "/whoami")
+    status, _headers, body = cli._http("GET", "/whoami", retry_statuses=cli._TRANSIENT_GET_STATUSES)
     if status != 200:
         raise _failed("GET /whoami", status, body)
     return _json(body).get("actor") or None
@@ -435,7 +435,8 @@ def _pull(root: Path, bundle: str, actor: str | None | object = _ASK) -> dict:
     intact = state is not None and base == state["hashes"]  # a damaged base is downloaded again
     headers = {"If-None-Match": f'"{state["base_revision"]}"'} if intact else {}
     params = {"since": state["base_revision"]} if intact else None
-    status, reply, body = cli._http("GET", "/workspace", bundle=bundle, params=params, headers=headers, timeout=300)
+    status, reply, body = cli._http("GET", "/workspace", bundle=bundle, params=params, headers=headers, timeout=300,
+                                    retry_statuses=cli._TRANSIENT_GET_STATUSES)
     incoming = None
     delta_parsed: tuple[list[str], list[str], dict[str, str]] | None = None
     if status == 304:
@@ -452,7 +453,8 @@ def _pull(root: Path, bundle: str, actor: str | None | object = _ASK) -> dict:
             if delta_parsed is None:
                 # Malformed/unexpected delta: fall back transparently to a full pull.
                 shutil.rmtree(incoming, ignore_errors=True)
-                status, reply, body = cli._http("GET", "/workspace", bundle=bundle, timeout=300)
+                status, reply, body = cli._http("GET", "/workspace", bundle=bundle, timeout=300,
+                                                retry_statuses=cli._TRANSIENT_GET_STATUSES)
                 if status != 200 or not reply.get("X-AIWiki-Revision"):
                     raise _failed("GET /workspace", status, body)
                 revision = reply["X-AIWiki-Revision"]
@@ -619,7 +621,8 @@ def _item_evidence(root: Path, bundle: str, item_id: str, *,
     sha, and the run that claimed it. ``item_out`` receives the item as the writer serves it."""
     if not changeset._WORK_ITEM.fullmatch(item_id):
         raise WorkspaceError(f"{item_id!r} is not a work item id (it_<id>)")
-    status, _headers, body = cli._http("GET", f"/maint/items/{item_id}", bundle=bundle)
+    status, _headers, body = cli._http("GET", f"/maint/items/{item_id}", bundle=bundle,
+                                       retry_statuses=cli._TRANSIENT_GET_STATUSES)
     if status != 200:
         raise _failed(f"GET /maint/items/{item_id}", status, body)
     item, files = _json(body), []
@@ -633,7 +636,7 @@ def _item_evidence(root: Path, bundle: str, item_id: str, *,
         data = cached.read_bytes() if cached.is_file() else b""
         if _sha(data) != sha:
             status, _headers, data = cli._http("GET", f"/maint/items/{item_id}/files/{quote(name, safe='')}",
-                                               bundle=bundle)
+                                               bundle=bundle, retry_statuses=cli._TRANSIENT_GET_STATUSES)
             if status != 200:
                 raise WorkspaceError(f"evidence {item_id}/{name} could not be fetched intact ({status})",
                                      PREFLIGHT if status in (401, 403) else 1, status=status)
@@ -1520,7 +1523,7 @@ def _changeset_options(a) -> dict:
 
 
 def _default_bundle() -> str:
-    status, _headers, body = cli._http("GET", "/health")
+    status, _headers, body = cli._http("GET", "/health", retry_statuses=cli._TRANSIENT_GET_STATUSES)
     name = _json(body).get("bundle") if status == 200 else None
     if not name:
         raise WorkspaceError("no bundle selected: pass -b <bundle> or run ai-wiki bundle use <name>")

@@ -53,7 +53,7 @@ class Server:
 
             def answer(self, method):
                 parts = urlsplit(self.path)
-                if method == "POST":
+                if method in ("POST", "PUT", "DELETE"):
                     self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 server.requests.append((method, parts.path, dict(parse_qsl(parts.query))))
                 server.auth.append(self.headers.get("Authorization"))
@@ -68,21 +68,34 @@ class Server:
                     self.connection.close()
                     self.close_connection = True
                     return
-                status, body = (action, {"detail": "unavailable"}) if isinstance(action, int) else (
-                    action if isinstance(action, tuple) else (200, action))
+                if isinstance(action, tuple) and len(action) == 3:
+                    status, body, extra_headers = action
+                else:
+                    extra_headers = {}
+                    status, body = (action, {"detail": "unavailable"}) if isinstance(action, int) else (
+                        action if isinstance(action, tuple) else (200, action))
                 page = isinstance(body, bytes)
                 data = body if page else json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html" if page else "application/json")
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if status != 304:
+                    self.wfile.write(data)
 
             def do_GET(self):
                 self.answer("GET")
 
             def do_POST(self):
                 self.answer("POST")
+
+            def do_PUT(self):
+                self.answer("PUT")
+
+            def do_DELETE(self):
+                self.answer("DELETE")
 
         class Quiet(ThreadingHTTPServer):
             daemon_threads = True
@@ -898,3 +911,231 @@ def test_cat_preview_leaves_other_shapes_alone(server, capsys, content, metadata
     code, out, _err = run(capsys, "cat", "x.md", "--max-chars", "120")
 
     assert code == 0 and out.startswith(content[:120]) and "entries; run" not in out
+
+
+# --- Writer-loop idempotent GET transient 5xx retry (0.3.95) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [502, (503, MUTATING), 504, *((status, CLOUDFLARE_HTML) for status in (520, 521, 522, 523, 530))],
+)
+def test_maint_call_retries_transient_get_5xx_and_recovers(server, capsys, failure) -> None:
+    from aiwiki.cli import maint
+
+    for route in ("/audit/backlog", "/audit/backlog/triage", "/maint/status",
+                  "/maint/items/it_abcdef123456", "/jobs/job123"):
+        server.requests.clear()
+        capsys.readouterr()
+        server.script[route] = [failure, failure, {"ok": True, "route": route}]
+
+        status, payload = maint._call("GET", route, bundle="kb")
+
+        err = capsys.readouterr().err
+        assert status == 200 and payload == {"ok": True, "route": route}
+        assert server.routes(route) == ["GET"] * 3
+        assert err.count("retrying in") == 2
+
+
+@pytest.mark.parametrize("status_code", [524, 500, 400, 401, 403, 404, 409, 422, 429])
+def test_maint_call_fails_fast_on_524_and_non_transient_get_statuses(server, capsys, status_code: int) -> None:
+    from aiwiki.cli import maint
+
+    server.script["/audit/backlog"] = [(status_code, CLOUDFLARE_HTML), {"items": []}]
+    capsys.readouterr()
+
+    with pytest.raises(maint.MaintError) as exc_info:
+        maint._call("GET", "/audit/backlog", bundle="kb")
+
+    assert exc_info.value.status == status_code
+    assert server.routes("/audit/backlog") == ["GET"]
+    assert "retrying" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("POST", "/maint/items/next"),
+        ("PUT", "/maint/cursors/repos"),
+        ("DELETE", "/maint/lease/maintainer"),
+    ],
+)
+def test_maint_call_never_retries_writes_on_transient_5xx(server, capsys, method: str, route: str) -> None:
+    from aiwiki.cli import maint
+
+    server.script[route] = [502, {"ok": True}]
+    capsys.readouterr()
+
+    with pytest.raises(maint.MaintError) as exc_info:
+        maint._call(method, route, bundle="kb", body={"k": "v"} if method != "DELETE" else None)
+
+    assert exc_info.value.status == 502
+    assert server.routes(route) == [method]
+    assert "retrying" not in capsys.readouterr().err
+
+
+def test_maint_call_persistent_502_exhausts_retry_window_and_preserves_status(server, capsys, monkeypatch) -> None:
+    from aiwiki.cli import maint
+
+    monkeypatch.setenv("AIWIKI_RETRY_S", "0.12")
+    server.script["/audit/backlog/triage"] = [502]
+    capsys.readouterr()
+    started = time.monotonic()
+
+    with pytest.raises(maint.MaintError) as exc_info:
+        maint._call("GET", "/audit/backlog/triage", bundle="kb")
+
+    assert time.monotonic() - started < 1.5
+    assert exc_info.value.status == 502
+    assert len(server.routes("/audit/backlog/triage")) >= 2
+    assert "retrying in" in capsys.readouterr().err
+
+
+def test_maint_call_does_not_retry_status_listed_in_ok(server, capsys) -> None:
+    from aiwiki.cli import maint
+
+    server.script["/maint/status"] = [503, {"ok": True}]
+    capsys.readouterr()
+
+    status, _payload = maint._call("GET", "/maint/status", bundle="kb", ok=(200, 503))
+
+    assert status == 503
+    assert server.routes("/maint/status") == ["GET"]
+    assert "retrying" not in capsys.readouterr().err
+
+
+def test_direct_cli_get_callers_retry_transient_5xx_and_fail_fast_on_524(server, capsys, tmp_path) -> None:
+    import hashlib
+
+    from aiwiki.cli import maint, review, workspace
+
+    # 1. workspace._actor (GET /whoami) & workspace._default_bundle (GET /health)
+    server.script["/whoami"] = [502, {"actor": "process:curator"}]
+    assert workspace._actor() == "process:curator"
+    assert server.routes("/whoami") == ["GET"] * 2
+
+    server.requests.clear()
+    server.script["/whoami"] = [524, {"actor": "process:curator"}]
+    with pytest.raises(workspace.WorkspaceError) as exc_524:
+        workspace._actor()
+    assert exc_524.value.status == 524 and server.routes("/whoami") == ["GET"]
+
+    server.script["/health"] = [530, {"bundle": "kb"}]
+    assert workspace._default_bundle() == "kb"
+    assert server.routes("/health") == ["GET"] * 2
+
+    # 2. workspace._item_evidence (reproduces 2026-12-28T20:17:07Z GET /maint/items/<id> 502)
+    blob = b"frozen evidence body\n"
+    blob_sha = hashlib.sha256(blob).hexdigest()
+    item_id = "it_87093addb685"
+    item_route = f"/maint/items/{item_id}"
+    file_route = f"/maint/items/{item_id}/files/note.md"
+    server.script[item_route] = [
+        502,
+        {"id": item_id, "current_run": "run-1", "files": [{"name": "note.md", "sha256": blob_sha, "origin": {}}]},
+    ]
+    server.script[file_route] = [530, blob]
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    files, cur_run = workspace._item_evidence(ws_root, "kb", item_id)
+    assert cur_run == "run-1" and len(files) == 1 and files[0].data == blob
+    assert server.routes(item_route) == ["GET"] * 2
+    assert server.routes(file_route) == ["GET"] * 2
+
+    server.requests.clear()
+    server.script[item_route] = [524, {"id": item_id, "files": []}]
+    with pytest.raises(workspace.WorkspaceError) as item_524:
+        workspace._item_evidence(ws_root, "kb", item_id)
+    assert item_524.value.status == 524 and server.routes(item_route) == ["GET"]
+
+    # 3. workspace.pull (GET /workspace conditional 304 after transient 502; 524 fails fast)
+    pull_ws = tmp_path / "pull-ws"
+    (pull_ws / ".ai-wiki" / "base").mkdir(parents=True)
+    (pull_ws / ".ai-wiki" / "workspace.json").write_text(
+        json.dumps({"bundle": "kb", "base_revision": "abc1234", "actor": "process:curator", "hashes": {}}),
+        encoding="utf-8",
+    )
+    server.requests.clear()
+    server.script["/workspace"] = [502, (304, b"", {"X-AIWiki-Revision": "abc1234"})]
+    pulled = workspace.pull(pull_ws, "kb")
+    assert pulled["up_to_date"] is True and server.routes("/workspace") == ["GET"] * 2
+
+    server.requests.clear()
+    server.script["/workspace"] = [524, (304, b"", {"X-AIWiki-Revision": "abc1234"})]
+    with pytest.raises(workspace.WorkspaceError) as pull_524:
+        workspace.pull(pull_ws, "kb")
+    assert pull_524.value.status == 524 and server.routes("/workspace") == ["GET"]
+
+    # 3b. workspace.pull malformed delta -> fallback full GET /workspace retries 502 and succeeds
+    import tarfile
+
+    bad_delta_buf = io.BytesIO()
+    with tarfile.open(fileobj=bad_delta_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("not-a-manifest.txt")
+        info.size = 3
+        tf.addfile(info, io.BytesIO(b"bad"))
+    good_full_buf = io.BytesIO()
+    with tarfile.open(fileobj=good_full_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("metrics/x.md")
+        content = b"# X\n"
+        info.size = len(content)
+        tf.addfile(info, io.BytesIO(content))
+    server.requests.clear()
+    server.script["/whoami"] = [{"actor": "process:curator"}]
+    server.script["/workspace"] = [
+        (200, bad_delta_buf.getvalue(), {
+            "X-AIWiki-Revision": "def5678",
+            "X-AIWiki-Workspace-Mode": "delta",
+            "X-AIWiki-Base-Revision": "abc1234",
+        }),
+        502,
+        (200, good_full_buf.getvalue(), {"X-AIWiki-Revision": "def5678"}),
+    ]
+    pulled_fb = workspace.pull(pull_ws, "kb")
+    assert pulled_fb["base_revision"] == "def5678" and server.routes("/workspace") == ["GET"] * 3
+
+    # 4. review._pull_triage (GET /maint/items/<id>/files/<name>) recovers instead of marking unfetched
+    server.requests.clear()
+    server.script[file_route] = [502, blob]
+    fetched, reason = review._pull_triage(
+        tmp_path / "state", "run-1", "kb",
+        {"item": item_id, "files": [{"name": "note.md", "sha256": blob_sha, "bytes": len(blob)}]},
+    )
+    assert reason is None and fetched is not None and len(fetched) == 1
+    assert server.routes(file_route) == ["GET"] * 2
+
+    # 5. maint._published_source (GET /cat) recovers from transient 502
+    src_text = "source line\n"
+    src_sha = hashlib.sha256(src_text.encode("utf-8")).hexdigest()
+    ledger = f"sources/a.md.source: {src_sha}\n"
+    server.requests.clear()
+    server.script["/cat"] = [
+        502,
+        {"path": "sources/a.md.source", "content": src_text},
+        503,
+        {"path": "sources/.hashes.yaml", "content": ledger},
+    ]
+    data = maint._published_source({"bundle": "kb"}, "sources/a.md.source", ws_root)
+    assert data == src_text.encode("utf-8") and server.routes("/cat") == ["GET"] * 4
+
+    # 6. maint.export_manifest (GET /maint/items + file fetch) recovers from transient 502
+    server.requests.clear()
+    server.script["/maint/items"] = [
+        502,
+        {"items": [{"id": item_id, "topic_key": "repo:x", "created_at": "2026-12-29T00:00:00Z",
+                    "files": [{"name": "note.md", "sha256": blob_sha, "origin": {"kind": "git"}}]}],
+         "truncated": False},
+        {"items": [], "truncated": False},
+        {"items": [], "truncated": False},
+        {"items": [], "truncated": False},
+    ]
+    server.script[file_route] = [502, blob]
+    manifest = tmp_path / "export.json"
+    exported = maint.export_manifest("kb", manifest)
+    assert exported["items"] == 1 and server.routes(file_route) == ["GET"] * 2
+    assert len(server.routes("/maint/items")) == 5
+
+    # 7. _TRANSIENT_GET_STATUSES excludes 524 while _RETRY_STATUSES keeps it
+    assert 524 in cli._RETRY_STATUSES
+    assert 524 not in cli._TRANSIENT_GET_STATUSES
+    assert cli._TRANSIENT_GET_STATUSES == frozenset({502, 503, 504, 520, 521, 522, 523, 530})
