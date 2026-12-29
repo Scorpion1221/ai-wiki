@@ -68,9 +68,14 @@ _TOP_K_MAX = 1000  # the server's top_k limit (service app.py: le=1000)
 # read error, or a refused, reset or dropped connection, backing off from _RETRY_BASE_S (doubling,
 # jittered) up to _RETRY_CAP_S; a retry may run for what is left of the window, a last one at least
 # _RETRY_FLOOR_S. A GET through _http (doctor, admin, maint, review, workspace) retries network
-# failures and any HTTP status explicitly passed in retry_statuses (doctor passes _RETRY_STATUSES);
+# failures and any HTTP status explicitly passed in retry_statuses (doctor passes _RETRY_STATUSES;
+# maint/review/workspace idempotent GETs pass _TRANSIENT_GET_STATUSES, which omits 524);
 # other callers read every status themselves.
 _RETRY_STATUSES = {502, 503, 504, 520, 521, 522, 523, 524, 530}
+# Fail-fast transient proxy/origin statuses without 524 (Cloudflare's 100 s origin timeout):
+# retrying 524 on heavy writer GETs (/audit/backlog, /maint/status, /workspace) would double a
+# 100 s stall to 200 s+ and pile load onto an already busy writer.
+_TRANSIENT_GET_STATUSES = frozenset(_RETRY_STATUSES - {524})
 _SECONDS_MAX = 86400  # $AIWIKI_TIMEOUT / $AIWIKI_RETRY_S: a day; far more overflows a socket timeout
 _RETRY_BASE_S = 0.5
 _RETRY_CAP_S = 4.0

@@ -1735,7 +1735,7 @@ def _pull_triage(state_dir: Path, run: str, bundle: str, entry: dict) -> tuple[l
         if not changeset._ITEM_FILE.fullmatch(f"{item}/{file['name']}"):
             return None, f"unusable file name {file['name']!r}"
         status, _headers, data = cli._http("GET", f"/maint/items/{item}/files/{quote(file['name'], safe='')}",
-                                           bundle=bundle)
+                                           bundle=bundle, retry_statuses=cli._TRANSIENT_GET_STATUSES)
         if status != 200 or hashlib.sha256(data).hexdigest() != file["sha256"]:
             return None, f"{file['name']} could not be fetched intact ({status})"
         (folder / file["name"]).parent.mkdir(parents=True, exist_ok=True)
