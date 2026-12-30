@@ -528,18 +528,16 @@ class Store:
         ``self._ensure_lock``) and reuse cached chunk SHAs for unchanged concepts, so pulls never
         stall concurrent ``_build``/``_compact``/``retry`` operations or ``rank``."""
         with self.lock:
-            if self.key is key:
+            if self.index is not None and self.key is key:
                 index = self.index
-                assert index is not None
                 if index.pending and not self.building and (restart or not self.gave_up):
                     self._start()
                 return index
 
         with self._ensure_lock:
             with self.lock:
-                if self.key is key:
+                if self.index is not None and self.key is key:
                     index = self.index
-                    assert index is not None
                     if index.pending and not self.building and (restart or not self.gave_up):
                         self._start()
                     return index

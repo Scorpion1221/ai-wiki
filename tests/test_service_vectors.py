@@ -1235,15 +1235,15 @@ def test_ensure_reuses_unchanged_concept_shas_incrementally(tmp_path, embedder, 
     assert sorted(calls) == ["Title A", "Title B", "Title C", "Title D"]
     assert idx1.owners.count("a.md") >= 2
 
-    # Pull 2: b.md body edited (at index 0), a.md unchanged at base > 0 with >=2 chunks
-    # (fresh str instances with equal content), c.md description edited, d.md deleted, e.md added.
+    # Pull 2: e.md added first (reordering unchanged multi-chunk a.md to a new base > 0),
+    # b.md body edited, c.md description edited, d.md deleted.
     calls.clear()
     store.gave_up = True  # with restart=False, keep builder paused so pending stays inspectable
     concepts2 = [
-        ("b.md", "Title B", "Desc B", "classroom tutor edited paragraph"),
-        ("a.md", "".join(["Title ", "A"]), "".join(["Desc ", "A"]), "".join([long_body])),
-        ("c.md", "Title C", "Desc C updated", "pricing table paragraph"),
         ("e.md", "Title E", "Desc E", "brand new concept"),
+        ("c.md", "Title C", "Desc C updated", "pricing table paragraph"),
+        ("a.md", "".join(["Title ", "A"]), "".join(["Desc ", "A"]), "".join([long_body])),
+        ("b.md", "Title B", "Desc B", "classroom tutor edited paragraph"),
     ]
     idx2 = store.ensure("snap2", concepts2, restart=False)
     assert sorted(calls) == ["Title B", "Title C", "Title E"], f"unchanged a.md should not re-chunk: {calls}"
@@ -1251,6 +1251,7 @@ def test_ensure_reuses_unchanged_concept_shas_incrementally(tmp_path, embedder, 
     # Verify chunk-for-chunk equivalence against a fresh store with identical cache.
     ref_store = V.Store(cfg, tmp_path / "kb-ref")
     ref_store.cache = dict(store.cache)
+    ref_store.gave_up = True
     ref_idx = ref_store.ensure("snap2-ref", concepts2, restart=False)
     assert idx2.owners == ref_idx.owners
     assert idx2.shas == ref_idx.shas
@@ -1430,7 +1431,8 @@ def test_ensure_reconciles_concurrent_build_compact_same_key_and_generators(tmp_
     idx_fb = store.ensure("snap4", [("fb.md", "FB", "d", "fallback body")], restart=False)
     assert swap_calls == 3 and idx_fb.owners == ["fb.md"] and 0 in idx_fb.pending
 
-    # Duplicate paths and empty concepts list produce exact indexes and clear _concept_shas cleanly.
+    # Duplicate paths (including across a subsequent incremental pull) and empty concepts list
+    # produce exact indexes and clear _concept_shas cleanly.
     monkeypatch.setattr(V, "chunks", real_chunks)
     dup_concepts = [
         ("dup.md", "First", "d1", "mobile first"),
@@ -1438,6 +1440,10 @@ def test_ensure_reconciles_concurrent_build_compact_same_key_and_generators(tmp_
     ]
     idx_dup = store.ensure("snap5", dup_concepts, restart=False)
     assert idx_dup.owners == ["dup.md", "dup.md"] and len(idx_dup.shas) == 2 and idx_dup.shas[0] != idx_dup.shas[1]
+    store.cache[idx_dup.shas[0]] = new_vec
+    store.cache[idx_dup.shas[1]] = new_vec
+    idx_dup2 = store.ensure("snap5b", dup_concepts, restart=False)
+    assert idx_dup2.owners == idx_dup.owners and idx_dup2.shas == idx_dup.shas and not idx_dup2.pending
     idx_empty = store.ensure("snap6", [], restart=False)
     assert idx_empty.owners == [] and idx_empty.shas == [] and store._concept_shas == {}
     assert V._same_input(1, True) is False and V._same_input("x", "".join(["x"])) is True
@@ -1482,7 +1488,8 @@ def test_rank_query_lock_lru_thread_safety_under_concurrent_ensure(tmp_path, emb
             q = queries[(worker_id + count) % len(queries)]
             res, why = store.rank(idx, q)
             assert why is None and len(res) == 3
-            assert len(store.queries) <= V.QUERY_CACHE
+            with store._query_lock:
+                assert len(store.queries) <= V.QUERY_CACHE
             count += 1
         return count
 
