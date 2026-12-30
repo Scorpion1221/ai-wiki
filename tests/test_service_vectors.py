@@ -1120,3 +1120,381 @@ def test_dated_series_info_normalizes_readout_dayn_first_day_and_durations_safel
     # Explicit ticket query bypasses de-crowding on the matching waio-7268 patrol snapshots
     ranked_ticket = V.fuse([pp4, pp3, pp2, launch], set(), [pp4, pp3, pp2, launch], "WAIO-7268 patrol")
     assert ranked_ticket[:3] == [pp4, pp3, pp2]
+
+
+def test_rank_does_not_block_on_ensure_or_store_lock(tmp_path, embedder, monkeypatch) -> None:
+    """2026-12-30: Store.rank() must use a dedicated query lock so cache-hit and cache-miss
+    searches never block on Store.ensure() or Store.lock during a pull, and Store.ensure()
+    must run chunks() outside Store.lock."""
+    cfg = V.Settings(embedder.url, "fixture-model", "fixture-key", DIMS, 3.0, tmp_path / "cache")
+    store = V.Store(cfg, tmp_path / "kb")
+    concepts1 = [
+        ("a.md", "Mobile Traffic", "mobile desc", "mobile traffic body"),
+        ("b.md", "Classroom Tutor", "classroom desc", "classroom tutor body"),
+    ]
+    idx1 = store.ensure("snap1", concepts1)
+    end = time.monotonic() + 5.0
+    while idx1.pending or store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    idx1.ready_matrix()
+
+    # Prime one cached query before testing contention.
+    cached_res, cached_why = store.rank(idx1, "mobile")
+    assert cached_why is None and cached_res[0] == "a.md"
+
+    # 1. While Store.lock is explicitly held, both cache-hit and cache-miss rank() must finish quickly.
+    with store.lock:
+        hit_done: list[tuple[list[str], str | None]] = []
+        miss_done: list[tuple[list[str], str | None]] = []
+
+        def _run_rank(query: str, out: list) -> None:
+            out.append(store.rank(idx1, query))
+
+        t_hit = threading.Thread(target=_run_rank, args=("mobile", hit_done), daemon=True)
+        t_miss = threading.Thread(target=_run_rank, args=("classroom", miss_done), daemon=True)
+        t_hit.start()
+        t_miss.start()
+        t_hit.join(timeout=1.5)
+        t_miss.join(timeout=1.5)
+        assert not t_hit.is_alive(), "cache-hit Store.rank() blocked on Store.lock"
+        assert not t_miss.is_alive(), "cache-miss Store.rank() blocked on Store.lock"
+        assert hit_done[0][1] is None and hit_done[0][0][0] == "a.md"
+        assert miss_done[0][1] is None and miss_done[0][0][0] == "b.md"
+
+    # 2. While Store.ensure() is blocked inside chunks(), Store.lock must NOT be held and rank() must not block.
+    in_chunks = threading.Event()
+    release_chunks = threading.Event()
+    lock_held_during_chunks: list[bool] = []
+    real_chunks = V.chunks
+
+    def slow_chunks(title: str, description: str, body: str) -> list[str]:
+        lock_held_during_chunks.append(store.lock.locked())
+        in_chunks.set()
+        release_chunks.wait(timeout=5.0)
+        return real_chunks(title, description, body)
+
+    monkeypatch.setattr(V, "chunks", slow_chunks)
+    concepts2 = [
+        ("a.md", "Mobile Traffic", "mobile desc", "mobile traffic body"),
+        ("c.md", "Pricing Plan", "pricing desc", "new pricing paragraph"),
+    ]
+    ensure_out: list[V._Index] = []
+    t_ensure = threading.Thread(
+        target=lambda: ensure_out.append(store.ensure("snap2", concepts2, restart=False)),
+        daemon=True,
+    )
+    t_ensure.start()
+    try:
+        assert in_chunks.wait(timeout=2.0), "Store.ensure() did not call chunks() for new concept"
+        assert lock_held_during_chunks == [False], "Store.ensure() held Store.lock while running chunks()"
+        assert not store.lock.locked(), "Store.lock remained held during Store.ensure() chunking"
+
+        rank_out: list[tuple[list[str], str | None]] = []
+        t_rank = threading.Thread(target=lambda: rank_out.append(store.rank(idx1, "mobile")), daemon=True)
+        t_rank.start()
+        t_rank.join(timeout=1.5)
+        assert not t_rank.is_alive(), "Store.rank() blocked while Store.ensure() was chunking"
+        assert rank_out[0][1] is None and rank_out[0][0][0] == "a.md"
+    finally:
+        release_chunks.set()
+        t_ensure.join(timeout=5.0)
+    assert not t_ensure.is_alive() and len(ensure_out) == 1
+    end = time.monotonic() + 5.0
+    while store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+
+
+def test_ensure_reuses_unchanged_concept_shas_incrementally(tmp_path, embedder, monkeypatch) -> None:
+    """Unchanged cached concepts skip chunks() and _sha() on subsequent pulls while changed,
+    added, or uncached concepts recompute and produce a chunk-for-chunk identical _Index."""
+    cfg = V.Settings(embedder.url, "fixture-model", "fixture-key", DIMS, 3.0, tmp_path / "cache")
+    store = V.Store(cfg, tmp_path / "kb")
+
+    calls: list[str] = []
+    real_chunks = V.chunks
+
+    def counted_chunks(title: str, description: str, body: str) -> list[str]:
+        calls.append(title)
+        return real_chunks(title, description, body)
+
+    monkeypatch.setattr(V, "chunks", counted_chunks)
+    long_body = ("mobile traffic detail " * 90) + "\n\n" + ("classroom tutor detail " * 90)
+    concepts1 = [
+        ("b.md", "Title B", "Desc B", "classroom tutor paragraph"),
+        ("a.md", "Title A", "Desc A", long_body),
+        ("c.md", "Title C", "Desc C", "pricing table paragraph"),
+        ("d.md", "Title D", "Desc D", "deleted concept paragraph"),
+    ]
+    idx1 = store.ensure("snap1", concepts1)
+    end = time.monotonic() + 5.0
+    while idx1.pending or store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    assert sorted(calls) == ["Title A", "Title B", "Title C", "Title D"]
+    assert idx1.owners.count("a.md") >= 2
+
+    # Pull 2: b.md body edited (at index 0), a.md unchanged at base > 0 with >=2 chunks
+    # (fresh str instances with equal content), c.md description edited, d.md deleted, e.md added.
+    calls.clear()
+    store.gave_up = True  # with restart=False, keep builder paused so pending stays inspectable
+    concepts2 = [
+        ("b.md", "Title B", "Desc B", "classroom tutor edited paragraph"),
+        ("a.md", "".join(["Title ", "A"]), "".join(["Desc ", "A"]), "".join([long_body])),
+        ("c.md", "Title C", "Desc C updated", "pricing table paragraph"),
+        ("e.md", "Title E", "Desc E", "brand new concept"),
+    ]
+    idx2 = store.ensure("snap2", concepts2, restart=False)
+    assert sorted(calls) == ["Title B", "Title C", "Title E"], f"unchanged a.md should not re-chunk: {calls}"
+
+    # Verify chunk-for-chunk equivalence against a fresh store with identical cache.
+    ref_store = V.Store(cfg, tmp_path / "kb-ref")
+    ref_store.cache = dict(store.cache)
+    ref_idx = ref_store.ensure("snap2-ref", concepts2, restart=False)
+    assert idx2.owners == ref_idx.owners
+    assert idx2.shas == ref_idx.shas
+    assert idx2.pending == ref_idx.pending
+    assert set(idx2.vectors) == set(ref_idx.vectors)
+    for i in idx2.vectors:
+        assert list(idx2.vectors[i]) == list(ref_idx.vectors[i])
+
+    # Deleted concept d.md must be dropped from incremental SHA cache (no memory leak).
+    assert "d.md" not in store._concept_shas
+    assert set(store._concept_shas) == {"a.md", "b.md", "c.md", "e.md"}
+
+    # Uncached concept (e.g. pending / evicted) must NOT skip chunks() so pending gets its chunk text.
+    calls.clear()
+    evicted_sha = idx2.shas[idx2.owners.index("a.md")]
+    store.cache = {k: v for k, v in store.cache.items() if k != evicted_sha}
+    idx3 = store.ensure("snap3", concepts2, restart=False)
+    assert "Title A" in calls, "unchanged concept whose SHA is missing from cache must recompute chunks()"
+    a_pos = idx3.owners.index("a.md")
+    expected_a = real_chunks("Title A", "Desc A", long_body)
+    assert a_pos in idx3.pending and idx3.pending[a_pos] == expected_a[0]
+    assert (a_pos + 1) in idx3.vectors and (a_pos + 1) not in idx3.pending
+
+    # Title-only change also invalidates reuse.
+    store.gave_up = False
+    idx_warm = store.ensure("snap4", [("a.md", "Title A", "Desc A", "mobile traffic paragraph")])
+    end = time.monotonic() + 5.0
+    while idx_warm.pending or store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    calls.clear()
+    store.gave_up = True
+    idx_title = store.ensure("snap5", [("a.md", "Title A2", "Desc A", "mobile traffic paragraph")], restart=False)
+    assert calls == ["Title A2"]
+    assert 0 in idx_title.pending
+
+
+def test_ensure_reconciles_concurrent_build_compact_same_key_and_generators(tmp_path, embedder, monkeypatch) -> None:
+    """Mid-ensure cache additions from _build() are absorbed on commit; mid-ensure _compact()
+    cache replacements trigger clean rebuild; concurrent same-key ensure() runs chunks() once;
+    and generator inputs are not consumed on fast-path key hit and survive compaction retry."""
+    cfg = V.Settings(embedder.url, "fixture-model", "fixture-key", DIMS, 3.0, tmp_path / "cache")
+    store = V.Store(cfg, tmp_path / "kb")
+
+    # Seed snap0 (a.md + old.md) and finish embedding so both SHAs are in store.cache.
+    concepts0 = [
+        ("a.md", "A", "da", "mobile alpha"),
+        ("old.md", "Old", "do", "pricing old"),
+    ]
+    idx0 = store.ensure("snap0", concepts0)
+    end = time.monotonic() + 5.0
+    while idx0.pending or store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    old_sha = idx0.shas[idx0.owners.index("old.md")]
+    assert old_sha in store.cache
+
+    # Fast-path same-key ensure() must not consume a generator argument.
+    consumed = []
+
+    def unused_gen():
+        consumed.append(True)
+        yield ("a.md", "A", "da", "mobile alpha")
+
+    assert store.ensure("snap0", unused_gen(), restart=False) is idx0
+    assert consumed == []
+
+    # Move to snap1 (drops old.md from index, but keep old_sha in store.cache until _compact(idx1) runs).
+    idx1 = store.ensure("snap1", [("a.md", "A", "da", "mobile alpha")], restart=False)
+    assert old_sha in store.cache and not idx1.pending
+
+    # Now start ensure(snap2) referencing old.md (from generator!) and new.md (not cached yet).
+    # Mid-ensure (while chunks() is paused outside self.lock):
+    #   1) simulate _compact(idx1) replacing store.cache (evicting old_sha!)
+    #   2) simulate _build() adding new_sha to store.cache on the retry pass!
+    new_text = V.chunks("New", "dn", "classroom new")[0]
+    new_sha = V._sha(new_text)
+    new_vec = V._unit(_vector(new_text))
+    assert new_vec is not None
+
+    real_chunks = V.chunks
+    hook_calls = 0
+
+    def _add_new_vec() -> None:
+        with store.lock:
+            store.cache[new_sha] = new_vec
+
+    def racing_chunks(title: str, description: str, body: str) -> list[str]:
+        nonlocal hook_calls
+        res = real_chunks(title, description, body)
+        if title == "New":
+            hook_calls += 1
+            if hook_calls == 1:
+                # Simulate _compact(idx1) swapping store.cache mid-ensure, dropping old_sha.
+                t_cmp = threading.Thread(target=store._compact, args=(idx1,), daemon=True)
+                t_cmp.start()
+                t_cmp.join(timeout=1.5)
+                assert not t_cmp.is_alive(), "store._compact() deadlocked because Store.ensure() held Store.lock"
+                assert old_sha not in store.cache
+            elif hook_calls == 2:
+                # On the compaction retry pass, simulate _build() finishing new_sha before commit.
+                t_add = threading.Thread(target=_add_new_vec, daemon=True)
+                t_add.start()
+                t_add.join(timeout=1.5)
+                assert not t_add.is_alive(), "cache update deadlocked because Store.ensure() held Store.lock"
+        return res
+
+    monkeypatch.setattr(V, "chunks", racing_chunks)
+
+    def gen_snap2():
+        yield ("a.md", "A", "da", "mobile alpha")
+        yield ("old.md", "Old", "do", "pricing old")
+        yield ("new.md", "New", "dn", "classroom new")
+
+    store.gave_up = True  # keep builder paused during restart=False assertions so compaction is scripted
+    idx2 = store.ensure("snap2", gen_snap2(), restart=False)
+    # Compaction evicted old_sha -> must now be pending (not silently missing from cache);
+    # mid-ensure _build() added new_sha -> must be absorbed into vectors (not pending)!
+    old_pos = idx2.owners.index("old.md")
+    new_pos = idx2.owners.index("new.md")
+    assert old_pos in idx2.pending and old_pos not in idx2.vectors
+    assert new_pos not in idx2.pending and new_pos in idx2.vectors
+    assert list(idx2.vectors[new_pos]) == list(new_vec)
+    assert hook_calls == 2
+
+    # Concurrent same-key ensure("snap3") from two threads should compute chunks() only once.
+    entered = threading.Event()
+    proceed = threading.Event()
+    snap3_chunk_calls: list[str] = []
+
+    def barrier_chunks(title: str, description: str, body: str) -> list[str]:
+        snap3_chunk_calls.append(title)
+        entered.set()
+        proceed.wait(timeout=5.0)
+        return real_chunks(title, description, body)
+
+    monkeypatch.setattr(V, "chunks", barrier_chunks)
+    concepts3 = [("solo.md", "Solo", "ds", "needle solo")]
+    out_a: list[V._Index] = []
+    out_b: list[V._Index] = []
+    ta = threading.Thread(target=lambda: out_a.append(store.ensure("snap3", concepts3, restart=False)), daemon=True)
+    tb = threading.Thread(target=lambda: out_b.append(store.ensure("snap3", concepts3, restart=False)), daemon=True)
+    ta.start()
+    assert entered.wait(timeout=2.0)
+    tb.start()
+    time.sleep(0.05)  # tb is queued behind _ensure_lock
+    proceed.set()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    assert out_a[0] is out_b[0]
+    assert snap3_chunk_calls == ["Solo"]
+    assert not store.building and not any(t.name == "embedding-builder" for t in threading.enumerate())
+
+    # Same-key fast path with restart=True restarts a gave_up builder; duplicate paths & empty concepts work.
+    assert store.gave_up and out_a[0].pending
+    assert store.ensure("snap3", [], restart=True) is out_a[0]
+    end = time.monotonic() + 5.0
+    while out_a[0].pending or store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    assert not out_a[0].pending and not store.gave_up
+
+    # Defensive fallback path: cache replaced on both lock-free attempts still commits cleanly.
+    monkeypatch.setattr(V, "chunks", real_chunks)
+    swap_calls = 0
+
+    def always_swap_chunks(title: str, description: str, body: str) -> list[str]:
+        nonlocal swap_calls
+        swap_calls += 1
+        if swap_calls <= 2:
+            with store.lock:
+                store.cache = dict(store.cache)
+        return real_chunks(title, description, body)
+
+    monkeypatch.setattr(V, "chunks", always_swap_chunks)
+    store.gave_up = True
+    idx_fb = store.ensure("snap4", [("fb.md", "FB", "d", "fallback body")], restart=False)
+    assert swap_calls == 3 and idx_fb.owners == ["fb.md"] and 0 in idx_fb.pending
+
+    # Duplicate paths and empty concepts list produce exact indexes and clear _concept_shas cleanly.
+    monkeypatch.setattr(V, "chunks", real_chunks)
+    dup_concepts = [
+        ("dup.md", "First", "d1", "mobile first"),
+        ("dup.md", "Second", "d2", "classroom second"),
+    ]
+    idx_dup = store.ensure("snap5", dup_concepts, restart=False)
+    assert idx_dup.owners == ["dup.md", "dup.md"] and len(idx_dup.shas) == 2 and idx_dup.shas[0] != idx_dup.shas[1]
+    idx_empty = store.ensure("snap6", [], restart=False)
+    assert idx_empty.owners == [] and idx_empty.shas == [] and store._concept_shas == {}
+    assert V._same_input(1, True) is False and V._same_input("x", "".join(["x"])) is True
+
+
+def test_rank_query_lock_lru_thread_safety_under_concurrent_ensure(tmp_path, embedder, monkeypatch) -> None:
+    """Concurrent rank() calls (hits + misses across QUERY_CACHE eviction) and ensure() updates
+    stay consistent without deadlocks or OrderedDict mutation races."""
+    import concurrent.futures as cf
+
+    monkeypatch.setattr(V, "QUERY_CACHE", 4)
+    cfg = V.Settings(embedder.url, "fixture-model", "fixture-key", DIMS, 3.0, tmp_path / "cache")
+    store = V.Store(cfg, tmp_path / "kb")
+    base = [
+        ("a.md", "Mobile", "d", "mobile traffic"),
+        ("b.md", "Classroom", "d", "classroom tutor"),
+        ("c.md", "Pricing", "d", "pricing price"),
+    ]
+    idx = store.ensure("s0", base)
+    end = time.monotonic() + 5.0
+    while idx.pending or store.building:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    idx.ready_matrix()
+
+    queries = ["mobile", "classroom", "pricing", "needle", "mobile traffic", "tutor price"]
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def updater() -> None:
+        try:
+            for k in range(1, 25):
+                store.ensure(f"s{k}", [*base, (f"d{k}.md", f"D{k}", "d", f"mobile update {k}")], restart=False)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def searcher(worker_id: int) -> int:
+        count = 0
+        while not stop.is_set() or count < 10:
+            q = queries[(worker_id + count) % len(queries)]
+            res, why = store.rank(idx, q)
+            assert why is None and len(res) == 3
+            assert len(store.queries) <= V.QUERY_CACHE
+            count += 1
+        return count
+
+    t_upd = threading.Thread(target=updater, daemon=True)
+    t_upd.start()
+    with cf.ThreadPoolExecutor(6) as ex:
+        counts = list(ex.map(searcher, range(6)))
+    t_upd.join(timeout=10.0)
+    end = time.monotonic() + 5.0
+    while store.building or any(t.name == "embedding-builder" for t in threading.enumerate()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    assert not errors, errors
+    assert all(c >= 10 for c in counts)
+    assert len(store.queries) <= V.QUERY_CACHE

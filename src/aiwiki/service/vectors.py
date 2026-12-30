@@ -158,6 +158,10 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _same_input(a: object, b: object) -> bool:
+    return a is b or (type(a) is type(b) and a == b)
+
+
 def _unit(vec) -> array | None:
     """A unit-length float32 copy of ``vec`` (2,656 chunks x 768 take 7.8 MiB, not the 62 of floats)."""
     try:
@@ -295,9 +299,12 @@ class Store:
         self.path = config.cache_dir / f"{stem}.vec"
         self.legacy_path = config.cache_dir / f"{stem}.jsonl"
         self.lock = threading.Lock()
+        self._ensure_lock = threading.Lock()  # serializes ensure() slow-path builds; order: _ensure_lock -> lock
+        self._query_lock = threading.Lock()  # guards self.queries only; disjoint from self.lock
         self.cache: dict[str, array] = {}
         self.index: _Index | None = None
         self.key: object = None  # the snapshot the index belongs to
+        self._concept_shas: dict[str, tuple[object, object, object, tuple[str, ...]]] = {}
         self.building = False
         self.disk_error: str | None = None
         self.paused_until = 0.0  # monotonic time until which query embedding is skipped
@@ -467,29 +474,105 @@ class Store:
             self.cache = keep
         self._write_bin_atomic(keep)
 
+    @staticmethod
+    def _build_index(
+        concepts: list[tuple[str, str, str, str]],
+        prev_shas: dict[str, tuple[object, object, object, tuple[str, ...]]],
+        cache_snap: dict[str, array],
+    ) -> tuple[_Index, dict[str, tuple[object, object, object, tuple[str, ...]]]]:
+        """Assemble an ``_Index`` from ``concepts`` against ``cache_snap``, reusing cached chunk
+        SHAs for unchanged concepts whose chunks are already present in ``cache_snap``."""
+        index = _Index()
+        owners = index.owners
+        shas_out = index.shas
+        vectors_out = index.vectors
+        pending_out = index.pending
+        new_concept_shas: dict[str, tuple[object, object, object, tuple[str, ...]]] = {}
+        cache_get = cache_snap.get
+        for path, title, description, body in concepts:
+            prev = prev_shas.get(path)
+            if (
+                prev is not None
+                and _same_input(prev[0], title)
+                and _same_input(prev[1], description)
+                and _same_input(prev[2], body)
+                and all(sha in cache_snap for sha in prev[3])
+            ):
+                shas = prev[3]
+                base = len(owners)
+                owners.extend([path] * len(shas))
+                shas_out.extend(shas)
+                for offset, sha in enumerate(shas):
+                    vectors_out[base + offset] = cache_snap[sha]
+            else:
+                texts = chunks(title, description, body)
+                shas = tuple(_sha(text) for text in texts)
+                base = len(owners)
+                owners.extend([path] * len(shas))
+                shas_out.extend(shas)
+                for offset, (text, sha) in enumerate(zip(texts, shas, strict=True)):
+                    vec = cache_get(sha)
+                    if vec is not None:
+                        vectors_out[base + offset] = vec
+                    else:
+                        pending_out[base + offset] = text
+            new_concept_shas[path] = (title, description, body, shas)
+        return index, new_concept_shas
+
     def ensure(self, key: object, concepts, restart: bool = True) -> _Index:
         """The index for snapshot ``key`` (its (path, title, description, body) concepts), starting
         the builder for whatever the cache lacks, unless it gave up and ``restart`` is false (decided
-        under the lock, so a builder giving up meanwhile stays given up). Never waits for an embedding."""
+        under the lock, so a builder giving up meanwhile stays given up). Never waits for an embedding.
+
+        Chunking, SHA-256 hashing and ``_Index`` assembly run outside ``self.lock`` (serialized by
+        ``self._ensure_lock``) and reuse cached chunk SHAs for unchanged concepts, so pulls never
+        stall concurrent ``_build``/``_compact``/``retry`` operations or ``rank``."""
         with self.lock:
-            if self.key is not key:
-                index = _Index()
-                for path, title, description, body in concepts:
-                    for text in chunks(title, description, body):
-                        i = len(index.owners)
-                        sha = _sha(text)
-                        index.owners.append(path)
-                        index.shas.append(sha)
-                        vec = self.cache.get(sha)
-                        if vec is not None:
-                            index.vectors[i] = vec
-                        else:
-                            index.pending[i] = text
+            if self.key is key:
+                index = self.index
+                assert index is not None
+                if index.pending and not self.building and (restart or not self.gave_up):
+                    self._start()
+                return index
+
+        with self._ensure_lock:
+            with self.lock:
+                if self.key is key:
+                    index = self.index
+                    assert index is not None
+                    if index.pending and not self.building and (restart or not self.gave_up):
+                        self._start()
+                    return index
+                cache_ref = self.cache
+                cache_snap = cache_ref.copy()
+                prev_shas = self._concept_shas
+
+            concepts_list = list(concepts)
+            for _attempt in range(2):
+                index, new_concept_shas = self._build_index(concepts_list, prev_shas, cache_snap)
+                with self.lock:
+                    if self.cache is cache_ref:
+                        for i in [i for i in index.pending if index.shas[i] in self.cache]:
+                            index.vectors[i] = self.cache[index.shas[i]]
+                            del index.pending[i]
+                        self.index, self.key = index, key
+                        self._concept_shas = new_concept_shas
+                        if index.pending and not self.building and (restart or not self.gave_up):
+                            self._start()
+                        return index
+                    # _compact() swapped self.cache mid-build: refresh snapshot and retry lock-free.
+                    cache_ref = self.cache
+                    cache_snap = cache_ref.copy()
+                    prev_shas = new_concept_shas
+
+            # Defensive fallback if self.cache was swapped again during retry (unreachable under single _compact).
+            with self.lock:
+                index, new_concept_shas = self._build_index(concepts_list, prev_shas, self.cache)
                 self.index, self.key = index, key
-            index = self.index
-            if index.pending and not self.building and (restart or not self.gave_up):
-                self._start()
-            return index
+                self._concept_shas = new_concept_shas
+                if index.pending and not self.building and (restart or not self.gave_up):
+                    self._start()
+                return index
 
     def retry(self) -> None:
         """Restart a builder that gave up on a failing endpoint, on the newest index: what ``ensure``
@@ -569,7 +652,7 @@ class Store:
         if not index.owners or index.pending:
             return [], f"chunk vectors are being built ({len(index.vectors)}/{len(index.owners)})"
         text = query_input(query)
-        with self.lock:
+        with self._query_lock:
             qv = self.queries.get(text)
             if qv is not None:
                 self.queries.move_to_end(text)
@@ -583,7 +666,7 @@ class Store:
                 self.paused_why, self.paused_until = str(exc), time.monotonic() + PAUSE_S
                 return [], f"query embedding failed: {exc}"
             if len(text) <= QUERY_KEY_MAX:
-                with self.lock:
+                with self._query_lock:
                     self.queries[text] = qv
                     self.queries.move_to_end(text)
                     while len(self.queries) > QUERY_CACHE:
