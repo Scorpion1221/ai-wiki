@@ -287,6 +287,12 @@ def test_slash_joined_secrets_trailing_period_idempotence_and_non_secret_prefix_
     assert count_u == 1 and redacted_u == "https://svc:<redacted:github_token>@git.internal/repo"
     assert secrets.scan(redacted_u) == []
 
+    aws_gapi = "aws_secret_access_key = AIza" + "Z" * 35 + "1"
+    assert secrets.scan(aws_gapi) == [("aws_secret_access_key", 1)]
+    redacted_a, count_a = secrets.redact(aws_gapi)
+    assert count_a == 1 and redacted_a == "<redacted:aws_secret_access_key>"
+    assert secrets.scan(redacted_a) == []
+
     # Non-secret *_KEY prefix fails via lookahead without consuming a slash-joined real *_KEY secret.
     for prefix in ("FEATURE_KEY=rollout_v2", "BILLING_FEATURE_KEY=rollout_v2"):
         joined = f"{prefix}/APP_SYNC_KEY={k2}"
@@ -316,9 +322,27 @@ def test_secret_rules_run_in_linear_time_on_adversarial_inputs() -> None:
         "a.secret." * 3500,
         "FEATURE_KEY_" * 2700,
         "A_FEATURE_KEY" * 2500,
+        "A_KEY=/" * 4680 + ".x",
+        "A_KEY=+" * 4680 + ".x",
+        "A_KEY==" * 4680 + ".x",
+        "A_KEY=a/" * 4096 + ".x",
+        "hmac_key=1/" * 2978 + ".",
+        "admin_key=1/" * 2730 + ".",
+        "signing_key=1/" * 2340 + ".",
+        "hmac_key=" * 3640,
+        "hmac_key=a/" * 2978,
+        "Authorization: Bearer " + "a/" * 16000 + ".x",
     ]
     for sample in adversarial:
         started = time.monotonic()
         assert secrets.scan(sample) == []
         assert secrets.redact(sample) == (sample, 0)
         assert time.monotonic() - started < 0.2
+
+    # Dense multi-secret 32 KB input must also stay well under the 200 ms budget.
+    dense = "a://b:ccc@d " * 2730
+    started = time.monotonic()
+    assert secrets.scan(dense) == [("url_credentials", 1)]
+    redacted_dense, count_dense = secrets.redact(dense)
+    assert count_dense == 2730 and secrets.scan(redacted_dense) == []
+    assert time.monotonic() - started < 0.2

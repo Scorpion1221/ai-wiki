@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable
 
@@ -67,6 +68,8 @@ def _is_high_entropy_literal(value: str, *, min_len: int, min_entropy: float) ->
 
 
 def _validate_custom_key(match: re.Match[str]) -> bool:
+    if match.group("dotted") is not None:
+        return False
     return _is_high_entropy_literal(match.group("value"), min_len=24, min_entropy=3.8)
 
 
@@ -118,25 +121,25 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"signing_?key|webhook_?key|encryption_?key|encrypt_?key|credential_?key|master_?key|"
         r"admin_?key|service_?key|hmac_?key)[A-Za-z0-9_-]*+)"
         r"[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
-        r"(?P<value>(?!" + _ENV_NAME + r"=)"
-        r"(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{12,})"
+        r"(?-i:(?P<value>(?!" + _ENV_NAME + r"=)"
+        r"(?=[A-Za-z+/_=-]*+[0-9])(?=[0-9+/_=-]*+[A-Za-z])[A-Za-z0-9+/_=-]{12,}+)"
         # A dotted value is a code expression (``process.env.X``, ``config.s2s.key``), never a literal.
-        r"(?![A-Za-z0-9+/_=.-])")),
+        r"(?![A-Za-z0-9+/_=.-]))")),
     # Custom uppercase environment-style ``*_KEY=<high-entropy literal>`` assignments whose stem is not one of
     # the named credential keywords above (e.g. ``APP_SYNC_KEY=…``). Non-secret key suffixes are excluded by
-    # lookahead before consuming the value; entropy, 3-class or 32+ hex shape, and public-prefix/placeholder
-    # exclusions are checked by ``_validate_custom_key``.
+    # lookahead before consuming the value; dotted continuations, entropy, 3-class or 32+ hex shape, and
+    # public-prefix/placeholder exclusions are checked by ``_validate_custom_key``.
     ("custom_key_assignment", re.compile(
         r"(?<![A-Za-z0-9_.-])[\"'`]?"
         r"(?!(?:[A-Z0-9_]*_)?" + _NON_SECRET_KEY_STEMS + r"_KEY[\"'`]?[ \t]*[:=])"
         r"[A-Z][A-Z0-9_]*_KEY"
         r"[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
-        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,})"
-        r"(?!(?:[A-Za-z0-9+/_=-]|\.[A-Za-z0-9_]))")),
+        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,}+)"
+        r"(?P<dotted>\.[A-Za-z0-9_])?")),
     # Explicit ``Authorization: Bearer <high-entropy literal>`` headers (never bare ``Bearer`` prose).
     ("authorization_bearer", re.compile(
         r"(?i)(?<![A-Za-z0-9_.-])[\"'`]?authorization[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
-        r"bearer[ \t]+(?P<value>[A-Za-z0-9+/_=-]{20,})"
+        r"bearer[ \t]+(?P<value>[A-Za-z0-9+/_=-]{20,}+)"
         r"(?!(?:[A-Za-z0-9+/_=-]|\.[A-Za-z0-9_]))")),
 )
 
@@ -166,16 +169,19 @@ def _select_matches(text: str) -> list[tuple[str, re.Match[str]]]:
         for match in pattern.finditer(text)
         if (validator := _VALIDATORS.get(name)) is None or validator(match)
     ]
-    accepted: list[tuple[int, int]] = []
+    starts: list[int] = []
+    ends: list[int] = []
     selected: list[tuple[str, re.Match[str]]] = []
     for is_fallback in (False, True):
         for name, match in found:
             if (name in _FALLBACK) is not is_fallback:
                 continue
-            span = _span(match)
-            if any(a < span[1] and span[0] < b for a, b in accepted):
+            start, end = _span(match)
+            idx = bisect_left(starts, start)
+            if (idx > 0 and ends[idx - 1] > start) or (idx < len(starts) and starts[idx] < end):
                 continue
-            accepted.append(span)
+            starts.insert(idx, start)
+            ends.insert(idx, end)
             selected.append((name, match))
     return selected
 
