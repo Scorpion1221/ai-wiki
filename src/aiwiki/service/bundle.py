@@ -29,6 +29,15 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+try:
+    import _sre as _re_sre
+    import re._casefix as _re_casefix
+    import re._parser as _re_parser
+except ImportError:  # pragma: no cover - non-CPython / future stdlib fallback
+    _re_sre = None  # type: ignore[assignment]
+    _re_casefix = None  # type: ignore[assignment]
+    _re_parser = None  # type: ignore[assignment]
+
 import yaml
 
 try:
@@ -374,8 +383,8 @@ def _scan(root: Path, fingerprint: tuple, began: int, settled: bool, previous: _
     basis = None
     if unchanged:
         basis = weakref.ref(previous)
-        if _SearchIndex not in previous.derived and previous.basis is not None:
-            basis = previous.basis  # a racy rescan nobody searched: the fields its own basis built still apply
+        if _SearchIndex not in previous.derived and _GrepIndex not in previous.derived and previous.basis is not None:
+            basis = previous.basis  # a racy rescan nobody indexed: the prior basis still applies
     return _Snapshot(root, fingerprint, okf_version, tuple(records), began, settled, scanned=scanned, basis=basis)
 
 
@@ -884,16 +893,737 @@ def list_dir(root: Path, subdir: str | None = None, recursive: bool = False,
     ]
 
 
+_GREP_B3 = 8192
+_GREP_B2 = 4096
+_GREP_B1 = 1024
+_GREP_M3 = _GREP_B3 - 1
+_GREP_M2 = _GREP_B2 - 1
+_GREP_M1 = _GREP_B1 - 1
+_GREP_HASH_M1 = 2654435761
+_GREP_HASH_M2 = 2246822519
+_GREP_COMPACT_DOCS = 64
+_GREP_MAX_EXACT = 32
+_GREP_MAX_LIT_LEN = 256
+_GREP_AST_BUDGET = 256
+_GREP_MAX_REPEAT_EXPAND = 8
+_GREP_MAX_RANGE_SPAN = 3
+_GREP_MAX_TRIGRAM_PROBES = 32
+
+_RP_LITERAL = getattr(_re_parser, "LITERAL", None)
+_RP_IN = getattr(_re_parser, "IN", None)
+_RP_NEGATE = getattr(_re_parser, "NEGATE", None)
+_RP_RANGE = getattr(_re_parser, "RANGE", None)
+_RP_SUBPATTERN = getattr(_re_parser, "SUBPATTERN", None)
+_RP_ATOMIC_GROUP = getattr(_re_parser, "ATOMIC_GROUP", None)
+_RP_BRANCH = getattr(_re_parser, "BRANCH", None)
+_RP_MAX_REPEAT = getattr(_re_parser, "MAX_REPEAT", None)
+_RP_MIN_REPEAT = getattr(_re_parser, "MIN_REPEAT", None)
+_RP_POSSESSIVE_REPEAT = getattr(_re_parser, "POSSESSIVE_REPEAT", None)
+_RP_ASSERT = getattr(_re_parser, "ASSERT", None)
+_RP_REPEATS = tuple(op for op in (_RP_MAX_REPEAT, _RP_MIN_REPEAT, _RP_POSSESSIVE_REPEAT) if op is not None)
+
+
+def _build_fold_table() -> tuple[dict[int, str], re.Pattern[str]]:
+    """Build a 1-to-1 canonical character map covering every Python ``re.IGNORECASE`` equivalence
+    class (including ``İ`` U+0130, ``ı`` U+0131, ``ſ`` U+017F, ``K`` U+212A, and Greek/Cyrillic
+    extra-case groups) so ``len(_fold_icase(s)) == len(s)`` and ``splitlines()`` aligns 1:1."""
+    tbl: dict[int, str]
+    cand_triggers: set[int] = set()
+    if _re_casefix is not None and _re_sre is not None:
+        parent: dict[int, int] = {}
+
+        def find(x: int) -> int:
+            while parent.get(x, x) != x:
+                parent[x] = parent.get(parent[x], parent[x])
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+
+        extra_cases = getattr(_re_casefix, "_EXTRA_CASES", {})
+        for base, extras in extra_cases.items():
+            cand_triggers.add(base)
+            for e in extras:
+                cand_triggers.add(e)
+                union(base, e)
+                union(base, _re_sre.unicode_tolower(e))
+        tbl = {x: chr(find(x)) for x in list(parent) if x != find(x)}
+        tbl[0x130] = chr(find(_re_sre.unicode_tolower(0x130)))  # İ -> i (avoids 2-char 'i\u0307')
+    else:  # pragma: no cover - fallback when private stdlib casefix is absent
+        tbl = {
+            0x130: "i", 0x131: "i", 0x17F: "s", 0x3BC: "\u00B5", 0x3B9: "\u0345",
+            0x1FBE: "\u0345", 0x1FD3: "\u0390", 0x1FE3: "\u03B0", 0x3D0: "\u03B2",
+            0x3F5: "\u03B5", 0x3D1: "\u03B8", 0x3F0: "\u03BA", 0x3D6: "\u03C0",
+            0x3F1: "\u03C1", 0x3C3: "\u03C2", 0x3D5: "\u03C6", 0x1C80: "\u0432",
+            0x1C81: "\u0434", 0x1C82: "\u043E", 0x1C83: "\u0441", 0x1C84: "\u0442",
+            0x1C85: "\u0442", 0x1C86: "\u044A", 0x1C87: "\u0463", 0x1C88: "\uA64B",
+            0xFB06: "\uFB05", 0x1E9B: "\u1E61",
+        }
+    cand_triggers.update(tbl.keys())
+    for cp in list(cand_triggers):
+        ch = chr(cp)
+        for variant in (ch.upper(), ch.title(), ch.lower()):
+            if len(variant) == 1:
+                cand_triggers.add(ord(variant))
+    triggers = sorted(
+        chr(cp)
+        for cp in cand_triggers
+        if chr(cp).lower() != chr(cp).translate(tbl).lower().translate(tbl)
+    )
+    pattern = re.compile("[" + "".join(re.escape(c) for c in triggers) + "]") if triggers else re.compile(r"(?!)")
+    return tbl, pattern
+
+
+_FOLD_TBL, _EXTRA_FOLD_RE = _build_fold_table()
+
+
+def _fold_icase(s: str) -> str:
+    """1-to-1 ``re.IGNORECASE`` canonical fold preserving length and ``splitlines()`` boundaries."""
+    if not s or s.isascii() or not _EXTRA_FOLD_RE.search(s):
+        return s.lower()
+    return s.translate(_FOLD_TBL).lower().translate(_FOLD_TBL)
+
+
+def _iter_bits(mask: int):
+    while mask:
+        low = mask & -mask
+        yield low.bit_length() - 1
+        mask ^= low
+
+
+# Conservative Boolean literal expressions extracted from a regex AST:
+#   None -> TRUE (fail-open: no literal filter)
+#   ("L", folded_literal) -> non-empty folded substring required on the matching line
+#   ("A", (expr, ...)) -> logical AND
+#   ("O", (expr, ...)) -> logical OR
+def _expr_and(items: list) -> object:
+    flat: list = []
+    seen: set = set()
+    for it in items:
+        if it is None:
+            continue
+        if it[0] == "A":
+            for sub in it[1]:
+                if sub not in seen:
+                    seen.add(sub)
+                    flat.append(sub)
+        elif it not in seen:
+            seen.add(it)
+            flat.append(it)
+    if not flat:
+        return None
+    if len(flat) == 1:
+        return flat[0]
+    return ("A", tuple(flat))
+
+
+def _expr_or(items: list) -> object:
+    flat: list = []
+    seen: set = set()
+    for it in items:
+        if it is None:
+            return None
+        if it[0] == "O":
+            for sub in it[1]:
+                if sub not in seen:
+                    seen.add(sub)
+                    flat.append(sub)
+        elif it not in seen:
+            seen.add(it)
+            flat.append(it)
+    if not flat:
+        return None
+    if len(flat) == 1:
+        return flat[0]
+    return ("O", tuple(flat))
+
+
+def _expr_from_exact(exact: tuple[str, ...] | None) -> object:
+    if exact is None:
+        return None
+    lits: list = []
+    for s in exact:
+        fs = _fold_icase(s)
+        if not fs:
+            return None
+        lits.append(("L", fs))
+    return _expr_or(lits)
+
+
+def _eval_regex_seq(
+    seq,
+    init_run: tuple[str, ...],
+    budget: list[int],
+) -> tuple[tuple[str, ...] | None, object]:
+    """Sound abstract interpreter over a ``re._parser`` AST sequence.
+
+    Invariant:
+      - If ``whole_exact`` is not None, every string matched by ``init_run + seq`` (after
+        ``_fold_icase``) is in ``whole_exact`` and ``required_expr`` is None.
+      - Otherwise ``required_expr`` is a sound necessary ``LiteralExpr`` for every line matching
+        ``init_run + seq`` (or None for TRUE).
+    """
+    whole = True
+    run: tuple[str, ...] | None = init_run
+    reqs: list = []
+
+    def break_run() -> None:
+        nonlocal whole, run
+        if run is not None:
+            e = _expr_from_exact(run)
+            if e is not None:
+                reqs.append(e)
+        whole = False
+        run = ("",)
+
+    for op, av in seq:
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return None, None
+        if op == _RP_LITERAL:
+            ch = chr(av)
+            if run is not None and all(len(s) < _GREP_MAX_LIT_LEN for s in run):
+                run = tuple(s + ch for s in run)
+            else:
+                break_run()
+                run = (ch,)
+        elif op == _RP_IN:
+            if av and av[0][0] != _RP_NEGATE:
+                chars: list[str] | None = []
+                for sop, sav in av:
+                    if sop == _RP_LITERAL:
+                        chars.append(chr(sav))
+                    elif sop == _RP_RANGE and (sav[1] - sav[0]) <= _GREP_MAX_RANGE_SPAN:
+                        for cp in range(sav[0], sav[1] + 1):
+                            chars.append(chr(cp))
+                    else:
+                        chars = None
+                        break
+                if chars:
+                    uniq = tuple(dict.fromkeys(_fold_icase(c) for c in chars))
+                    if (
+                        run is not None
+                        and len(run) * len(uniq) <= _GREP_MAX_EXACT
+                        and all(len(s) < _GREP_MAX_LIT_LEN for s in run)
+                    ):
+                        run = tuple(a + b for a in run for b in uniq)
+                        continue
+            break_run()
+        elif op == _RP_SUBPATTERN or (op == _RP_ATOMIC_GROUP and _RP_ATOMIC_GROUP is not None):
+            body = av[3] if op == _RP_SUBPATTERN else av
+            sub_ex, sub_req = _eval_regex_seq(body, run if run is not None else ("",), budget)
+            if budget[0] <= 0:
+                return None, None
+            if sub_ex is not None:
+                run = sub_ex
+            else:
+                if sub_req is not None:
+                    reqs.append(sub_req)
+                whole = False
+                run = ("",)
+        elif op == _RP_BRANCH:
+            branches = av[1]
+            if not branches:
+                break_run()
+                continue
+            cur_prefix = run if run is not None else ("",)
+            b_exact_all: list[str] | None = []
+            b_exprs: list = []
+            for br in branches:
+                be, breq = _eval_regex_seq(br, cur_prefix, budget)
+                if budget[0] <= 0:
+                    return None, None
+                if be is not None:
+                    b_exprs.append(_expr_from_exact(be))
+                    if b_exact_all is not None and len(b_exact_all) + len(be) <= _GREP_MAX_EXACT:
+                        b_exact_all.extend(be)
+                    else:
+                        b_exact_all = None
+                else:
+                    b_exprs.append(breq)
+                    b_exact_all = None
+            if b_exact_all is not None:
+                run = tuple(dict.fromkeys(b_exact_all))
+            else:
+                bo = _expr_or(b_exprs)
+                if bo is not None:
+                    reqs.append(bo)
+                whole = False
+                run = ("",)
+        elif op in _RP_REPEATS:
+            min_c, max_c, sub = av
+            if min_c == 0 and max_c == 1:
+                sub_ex, _sub_req = _eval_regex_seq(sub, ("",), budget)
+                if budget[0] <= 0:
+                    return None, None
+                if (
+                    run is not None
+                    and sub_ex is not None
+                    and len(run) * (len(sub_ex) + 1) <= _GREP_MAX_EXACT
+                    and all(len(a) + len(b) <= _GREP_MAX_LIT_LEN for a in run for b in sub_ex)
+                ):
+                    run = tuple(dict.fromkeys(run + tuple(a + b for a in run for b in sub_ex)))
+                else:
+                    break_run()
+            elif min_c >= 1:
+                sub_ex, sub_req = _eval_regex_seq(sub, ("",), budget)
+                if budget[0] <= 0:
+                    return None, None
+                if (
+                    min_c == max_c
+                    and min_c <= _GREP_MAX_REPEAT_EXPAND
+                    and sub_ex is not None
+                    and len(sub_ex) == 1
+                    and run is not None
+                    and all(len(a) + len(sub_ex[0]) * min_c <= _GREP_MAX_LIT_LEN for a in run)
+                ):
+                    rep = sub_ex[0] * min_c
+                    run = tuple(a + rep for a in run)
+                elif (
+                    sub_ex is not None
+                    and len(sub_ex) == 1
+                    and run is not None
+                    and all(
+                        len(a) + len(sub_ex[0]) * min(min_c, _GREP_MAX_REPEAT_EXPAND) <= _GREP_MAX_LIT_LEN
+                        for a in run
+                    )
+                ):
+                    rep = sub_ex[0] * min(min_c, _GREP_MAX_REPEAT_EXPAND)
+                    run = tuple(a + rep for a in run)
+                    break_run()
+                else:
+                    break_run()
+                    e = _expr_from_exact(sub_ex) if sub_ex is not None else sub_req
+                    if e is not None:
+                        reqs.append(e)
+            else:
+                break_run()
+        elif op == _RP_ASSERT:
+            break_run()
+            sub_ex, sub_req = _eval_regex_seq(av[1], ("",), budget)
+            if budget[0] <= 0:
+                return None, None
+            e = _expr_from_exact(sub_ex) if sub_ex is not None else sub_req
+            if e is not None:
+                reqs.append(e)
+        else:
+            break_run()
+
+    if whole and run is not None:
+        return run, None
+    if run is not None:
+        e = _expr_from_exact(run)
+        if e is not None:
+            reqs.append(e)
+    return None, _expr_and(reqs)
+
+
+def _compile_literal_expr(pattern: str, fixed: bool = False) -> object:
+    """Compile a sound necessary ``LiteralExpr`` for ``pattern`` (or ``None`` when unconstrained)."""
+    if fixed:
+        fs = _fold_icase(pattern)
+        return ("L", fs) if fs else None
+    if _re_parser is None:
+        return None
+    try:
+        parsed = _re_parser.parse(pattern, re.IGNORECASE)
+    except Exception:
+        return None
+    budget = [_GREP_AST_BUDGET]
+    whole_ex, req = _eval_regex_seq(parsed, ("",), budget)
+    if budget[0] <= 0:
+        return None
+    if whole_ex is not None:
+        return _expr_from_exact(whole_ex)
+    return req
+
+
+def _eval_expr_text(expr: object, folded: str) -> bool:
+    if expr is None:
+        return True
+    kind = expr[0]
+    if kind == "L":
+        return expr[1] in folded
+    if kind == "A":
+        return all(_eval_expr_text(sub, folded) for sub in expr[1])
+    if kind == "O":
+        return any(_eval_expr_text(sub, folded) for sub in expr[1])
+    return True
+
+
+@dataclass(frozen=True)
+class _GrepBitset:
+    """Immutable pure-data bit-sliced n-gram index over ``n_docs`` raw concept texts (frontmatter + body).
+
+    Holds zero references to ``_Snapshot`` or ``_GrepIndex`` so sharing across pulls never pins old snapshots.
+    """
+
+    n_docs: int
+    all_mask: int
+    cols3: tuple[int, ...]
+    cols2: tuple[int, ...]
+    cols1: tuple[int, ...]
+    extra_fold_mask: int
+
+    def mask_for_literal(self, folded_lit: str) -> int:
+        if self.n_docs == 0:
+            return 0
+        if not folded_lit:
+            return self.all_mask
+        ords = [ord(c) for c in folded_lit]
+        n = len(ords)
+        mask = self.all_mask
+        if n >= 3:
+            cols3 = self.cols3
+            m3 = _GREP_M3
+            limit = n - 2
+            step = 1 if limit <= _GREP_MAX_TRIGRAM_PROBES else max(1, limit // _GREP_MAX_TRIGRAM_PROBES)
+            for i in range(0, limit, step):
+                h = (
+                    (((ords[i] * _GREP_HASH_M1) & 0xFFFFFFFF) ^ ((ords[i + 1] * _GREP_HASH_M2) & 0xFFFFFFFF))
+                    ^ ords[i + 2]
+                ) & m3
+                mask &= cols3[h]
+                if not mask:
+                    return 0
+            if n <= 4:
+                cols2 = self.cols2
+                m2 = _GREP_M2
+                for i in range(n - 1):
+                    h = (((ords[i] * _GREP_HASH_M1) & 0xFFFFFFFF) ^ ords[i + 1]) & m2
+                    mask &= cols2[h]
+                    if not mask:
+                        return 0
+        elif n == 2:
+            h = (((ords[0] * _GREP_HASH_M1) & 0xFFFFFFFF) ^ ords[1]) & _GREP_M2
+            mask &= self.cols2[h]
+            if not mask:
+                return 0
+        cols1 = self.cols1
+        m1 = _GREP_M1
+        for cp in ords:
+            if cp >= 128:
+                mask &= cols1[((cp * _GREP_HASH_M1) & 0xFFFFFFFF) & m1]
+                if not mask:
+                    return 0
+        return mask
+
+    def eval_expr_mask(self, expr: object) -> int:
+        if self.n_docs == 0:
+            return 0
+        if expr is None:
+            return self.all_mask
+        kind = expr[0]
+        if kind == "L":
+            return self.mask_for_literal(expr[1])
+        if kind == "A":
+            m = self.all_mask
+            for sub in expr[1]:
+                m &= self.eval_expr_mask(sub)
+                if not m:
+                    return 0
+            return m
+        if kind == "O":
+            m = 0
+            for sub in expr[1]:
+                m |= self.eval_expr_mask(sub)
+                if m == self.all_mask:
+                    return m
+            return m
+        return self.all_mask
+
+
+def _empty_grep_bitset() -> _GrepBitset:
+    return _GrepBitset(0, 0, (), (), (), 0)
+
+
+def _build_grep_bitset_py(texts: list[str]) -> _GrepBitset:
+    """Exact pure-Python builder for ``_GrepBitset`` (bit-identical to ``_build_grep_bitset_np``)."""
+    n_docs = len(texts)
+    if not n_docs:
+        return _empty_grep_bitset()
+    cols3 = [0] * _GREP_B3
+    cols2 = [0] * _GREP_B2
+    cols1 = [0] * _GREP_B1
+    extra_mask = 0
+    m3, m2, m1 = _GREP_M3, _GREP_M2, _GREP_M1
+    hm1, hm2 = _GREP_HASH_M1, _GREP_HASH_M2
+    for doc, raw in enumerate(texts):
+        if not raw:
+            continue
+        bit = 1 << doc
+        if raw.isascii():
+            folded = raw.lower()
+            has_non_ascii = False
+        else:
+            if _EXTRA_FOLD_RE.search(raw):
+                extra_mask |= bit
+                folded = raw.translate(_FOLD_TBL).lower().translate(_FOLD_TBL)
+            else:
+                folded = raw.lower()
+            has_non_ascii = True
+        ords = [ord(c) for c in folded]
+        n = len(ords)
+        if n >= 3:
+            for i in range(n - 2):
+                h = ((((ords[i] * hm1) & 0xFFFFFFFF) ^ ((ords[i + 1] * hm2) & 0xFFFFFFFF)) ^ ords[i + 2]) & m3
+                cols3[h] |= bit
+        if n >= 2:
+            for i in range(n - 1):
+                h = (((ords[i] * hm1) & 0xFFFFFFFF) ^ ords[i + 1]) & m2
+                cols2[h] |= bit
+        if has_non_ascii:
+            for cp in ords:
+                if cp >= 128:
+                    cols1[((cp * hm1) & 0xFFFFFFFF) & m1] |= bit
+    return _GrepBitset(n_docs, (1 << n_docs) - 1, tuple(cols3), tuple(cols2), tuple(cols1), extra_mask)
+
+
+def _build_grep_bitset_np(texts: list[str]) -> _GrepBitset:
+    """Vectorized NumPy builder for ``_GrepBitset`` (cache-friendly ``(n_bytes, B)`` transpose)."""
+    n_docs = len(texts)
+    if not n_docs:
+        return _empty_grep_bitset()
+    assert _np is not None
+    n_bytes = (n_docs + 7) // 8
+    g3 = _np.zeros((n_bytes, _GREP_B3), dtype=_np.uint8)
+    g2 = _np.zeros((n_bytes, _GREP_B2), dtype=_np.uint8)
+    g1 = _np.zeros((n_bytes, _GREP_B1), dtype=_np.uint8)
+    extra_ba = bytearray(n_bytes)
+
+    hm1 = _np.uint32(_GREP_HASH_M1)
+    hm2 = _np.uint32(_GREP_HASH_M2)
+    m3_u = _np.uint32(_GREP_M3)
+    m2_u = _np.uint32(_GREP_M2)
+    m1_u = _np.uint32(_GREP_M1)
+    s3 = _np.zeros(_GREP_B3, dtype=_np.uint8)
+    s2 = _np.zeros(_GREP_B2, dtype=_np.uint8)
+    s1 = _np.zeros(_GREP_B1, dtype=_np.uint8)
+
+    with _np.errstate(over="ignore"):
+        for doc, raw in enumerate(texts):
+            if not raw:
+                continue
+            byte_off = doc >> 3
+            bit_val = _np.uint8(1 << (doc & 7))
+            if raw.isascii():
+                folded = raw.lower()
+                arr = _np.frombuffer(folded.encode("ascii"), dtype=_np.uint8).astype(_np.uint32)
+                has_non_ascii = False
+            else:
+                if _EXTRA_FOLD_RE.search(raw):
+                    extra_ba[byte_off] |= 1 << (doc & 7)
+                    folded = raw.translate(_FOLD_TBL).lower().translate(_FOLD_TBL)
+                else:
+                    folded = raw.lower()
+                buf16 = folded.encode("utf-16-le")
+                if len(buf16) == 2 * len(folded):
+                    arr = _np.frombuffer(buf16, dtype=_np.uint16).astype(_np.uint32)
+                else:
+                    arr = _np.frombuffer(folded.encode("utf-32-le"), dtype=_np.uint32)
+                has_non_ascii = True
+            n = arr.size
+            if n >= 3:
+                h3 = (((arr[:-2] * hm1) ^ (arr[1:-1] * hm2)) ^ arr[2:]) & m3_u
+                s3.fill(0)
+                s3[h3] = bit_val
+                g3[byte_off] |= s3
+            if n >= 2:
+                h2 = ((arr[:-1] * hm1) ^ arr[1:]) & m2_u
+                s2.fill(0)
+                s2[h2] = bit_val
+                g2[byte_off] |= s2
+            if has_non_ascii:
+                non_asc = arr[arr >= 128]
+                if non_asc.size:
+                    h1 = (non_asc * hm1) & m1_u
+                    s1.fill(0)
+                    s1[h1] = bit_val
+                    g1[byte_off] |= s1
+
+    g3t = _np.ascontiguousarray(g3.T)
+    del g3
+    cols3 = tuple(int.from_bytes(g3t[i].data, "little") for i in range(_GREP_B3))
+    del g3t
+    g2t = _np.ascontiguousarray(g2.T)
+    del g2
+    cols2 = tuple(int.from_bytes(g2t[i].data, "little") for i in range(_GREP_B2))
+    del g2t
+    g1t = _np.ascontiguousarray(g1.T)
+    del g1
+    cols1 = tuple(int.from_bytes(g1t[i].data, "little") for i in range(_GREP_B1))
+    del g1t
+    extra_mask = int.from_bytes(extra_ba, "little")
+    return _GrepBitset(n_docs, (1 << n_docs) - 1, cols3, cols2, cols1, extra_mask)
+
+
+def _build_grep_bitset(texts: list[str]) -> _GrepBitset:
+    if _np is not None and len(texts) >= 16:
+        return _build_grep_bitset_np(texts)
+    return _build_grep_bitset_py(texts)
+
+
+def _previous_grep_index(snapshot: _Snapshot) -> _GrepIndex | None:
+    """Walk at most two weak ``basis`` hops to locate a reusable ``_GrepIndex``."""
+    ref = snapshot.basis
+    for _ in range(2):
+        if ref is None:
+            return None
+        cand = ref()
+        if cand is None:
+            return None
+        found = cand.derived.get(_GrepIndex)
+        if found is not None:
+            return found
+        ref = cand.basis
+    return None
+
+
+class _GrepIndex:
+    """Per-snapshot bit-sliced n-gram prefilter for ``grep()`` with Base+Overlay pull reuse."""
+
+    def __init__(self, snapshot: _Snapshot) -> None:
+        self.records = snapshot.records
+        self.n_docs = len(self.records)
+        previous = _previous_grep_index(snapshot)
+
+        if previous is not None and previous.n_docs > 0 and self.n_docs > 0:
+            prev_by_id = {id(rec): i for i, rec in enumerate(previous.records)}
+            prev_by_rel = {rec[1]: (i, rec[4]) for i, rec in enumerate(previous.records)}
+            prev_to_new = array("i", [-1]) * previous.n_docs
+            changed_new: list[int] = []
+            for nd, rec in enumerate(self.records):
+                pi = prev_by_id.get(id(rec))
+                if pi is None:
+                    entry = prev_by_rel.get(rec[1])
+                    if entry is not None and entry[1] == rec[4]:
+                        pi = entry[0]
+                if pi is not None:
+                    prev_to_new[pi] = nd
+                else:
+                    changed_new.append(nd)
+
+            if (
+                not changed_new
+                and self.n_docs == previous.n_docs
+                and all(nd == pi for pi, nd in enumerate(prev_to_new))
+            ):
+                self._base: _GrepBitset = previous._base
+                self._base_to_doc: array | None = previous._base_to_doc
+                self._surviving_mask: int = previous._surviving_mask
+                self._no_shift: bool = previous._no_shift
+                self._overlay: _GrepBitset | None = previous._overlay
+                self._overlay_docs: tuple[int, ...] = previous._overlay_docs
+                self.extra_fold_mask: int = previous.extra_fold_mask
+                return
+
+            base_bs = previous._base
+            old_b2d = previous._base_to_doc
+            new_b2d = array("i", [-1]) * base_bs.n_docs
+            surviving_ba = bytearray((base_bs.n_docs + 7) // 8)
+            dead_base = 0
+            no_shift = self.n_docs == base_bs.n_docs
+            for bd in range(base_bs.n_docs):
+                pd = bd if old_b2d is None else old_b2d[bd]
+                nd = prev_to_new[pd] if pd >= 0 else -1
+                if nd >= 0:
+                    new_b2d[bd] = nd
+                    surviving_ba[bd >> 3] |= 1 << (bd & 7)
+                    if nd != bd:
+                        no_shift = False
+                else:
+                    dead_base += 1
+            surviving_ov = [prev_to_new[pd] for pd in previous._overlay_docs if prev_to_new[pd] >= 0]
+            ov_docs = tuple(sorted((*surviving_ov, *changed_new)))
+            if len(ov_docs) <= _GREP_COMPACT_DOCS and dead_base <= _GREP_COMPACT_DOCS:
+                self._base = base_bs
+                self._base_to_doc = new_b2d
+                self._surviving_mask = int.from_bytes(surviving_ba, "little")
+                self._no_shift = no_shift
+                self._overlay_docs = ov_docs
+                self._overlay = _build_grep_bitset([self.records[d][4] for d in ov_docs]) if ov_docs else None
+                # Recompute extra_fold_mask in current snapshot's doc index space
+                ef_mask = 0
+                base_ef = base_bs.extra_fold_mask & self._surviving_mask
+                if no_shift:
+                    ef_mask = base_ef
+                else:
+                    for bd in _iter_bits(base_ef):
+                        ef_mask |= 1 << new_b2d[bd]
+                if self._overlay is not None and self._overlay.extra_fold_mask:
+                    for od in _iter_bits(self._overlay.extra_fold_mask):
+                        ef_mask |= 1 << ov_docs[od]
+                self.extra_fold_mask = ef_mask
+                return
+
+        self._base = _build_grep_bitset([rec[4] for rec in self.records])
+        self._base_to_doc = None
+        self._surviving_mask = self._base.all_mask
+        self._no_shift = True
+        self._overlay = None
+        self._overlay_docs = ()
+        self.extra_fold_mask = self._base.extra_fold_mask
+
+    def candidate_docs(self, expr: object) -> list[int]:
+        if self.n_docs == 0:
+            return []
+        if expr is None:
+            return list(range(self.n_docs))
+        base_mask = self._base.eval_expr_mask(expr) & self._surviving_mask
+        if self._no_shift:
+            base_docs = list(_iter_bits(base_mask))
+        else:
+            b2d = self._base_to_doc
+            assert b2d is not None
+            base_docs = [b2d[bd] for bd in _iter_bits(base_mask)]
+        if self._overlay is None:
+            return base_docs
+        ov_mask = self._overlay.eval_expr_mask(expr)
+        if not ov_mask:
+            return base_docs
+        ov_docs = [self._overlay_docs[od] for od in _iter_bits(ov_mask)]
+        return _merge_sorted_by_doc(base_docs, ov_docs)
+
+
 def grep(root: Path, pattern: str, subdir: str | None = None, fixed: bool = False) -> list[dict]:
     # fixed=True → literal search (paths like `](../x.md)` are full of regex metachars).
     # Invalid regex raises re.error here; the caller (service) maps it to HTTP 400.
     rx = re.compile(re.escape(pattern) if fixed else pattern, re.IGNORECASE)
-    hits = []
-    for _path, rel, _frontmatter, _body, text in _concept_records(root):
-        if not _in_dir(rel, subdir) or (fixed and not rx.search(text)):  # a literal on a line is in its text
+    snapshot = _read_snapshot(root)
+    records = snapshot.records
+    if not records:
+        return []
+    expr = _compile_literal_expr(pattern, fixed=fixed)
+    hits: list[dict] = []
+    if expr is None:
+        for _path, rel, _frontmatter, _body, text in records:
+            if not _in_dir(rel, subdir):
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    hits.append({"path": rel, "line": n, "text": line.strip()})
+        return hits
+    gidx = _derived(snapshot, _GrepIndex)
+    extra_mask = gidx.extra_fold_mask
+    for doc in gidx.candidate_docs(expr):
+        _path, rel, _frontmatter, _body, text = records[doc]
+        if not _in_dir(rel, subdir):
             continue
-        for n, line in enumerate(text.splitlines(), 1):
-            if rx.search(line):
+        folded = (
+            text.translate(_FOLD_TBL).lower().translate(_FOLD_TBL)
+            if ((extra_mask >> doc) & 1)
+            else text.lower()
+        )
+        if not _eval_expr_text(expr, folded):
+            continue
+        for n, (line, fline) in enumerate(zip(text.splitlines(), folded.splitlines(), strict=True), 1):
+            if _eval_expr_text(expr, fline) and rx.search(line):
                 hits.append({"path": rel, "line": n, "text": line.strip()})
     return hits
 
@@ -3552,6 +4282,10 @@ def warm(root: Path) -> bool:
     search_index = _derived(snapshot, _SearchIndex)
     _derived(snapshot, _LinkGraph)
     _derived(snapshot, _Listing)
+    # Incremental pull: previous snapshot already has _GrepIndex (~22 ms Base+Overlay) -> build
+    # before handover so the first grep after a pull hits a hot index with zero wait.
+    if _previous_grep_index(snapshot) is not None:
+        _derived(snapshot, _GrepIndex)
     if vstore is not None and index is not None:
         if not index.pending:
             if index.owners:
@@ -3585,6 +4319,15 @@ def warm(root: Path) -> bool:
                 _persist_cjk_csr_cache(root, search_index, keys=shared_keys)
                 search_index._cjk_persisted = True
             search_index._keys = None
+    # Cold start (no prior _GrepIndex to reuse): build after handover so cold-start /health
+    # readiness and /search never wait for the full bitset build, then trim temporary buffers.
+    if _GrepIndex not in snapshot.derived and generation == _generation:
+        _derived(snapshot, _GrepIndex)
+        with _snapshot_guard:
+            cur_view = _prepared.get(root)
+            if cur_view is not None and cur_view.snapshot is snapshot:
+                cur_view.checked_at = time.monotonic()
+        _malloc.trim()
     return False
 
 
