@@ -11,7 +11,7 @@ import math
 import re
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 # A standalone Lark document word right before the key (``docx token``, never ``ai-wiki token``).
 _LARK_DOCUMENT = "(?:" + "|".join(
@@ -24,6 +24,8 @@ _PUBLIC_VALUE_PREFIXES = ("phc_", "pk_live_", "pk_test_", "sdk-", "sb_publishabl
 _HAS_LOWER = re.compile(r"[a-z]")
 _HAS_UPPER = re.compile(r"[A-Z]")
 _HAS_DIGIT = re.compile(r"[0-9]")
+_DOTTED_CONT = re.compile(r"\.[A-Za-z0-9_]")
+_KEY_TAIL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 # Pure 32+ hex literal; entropy >= 3.4 mathematically excludes digits-only (<=3.32) and a-f-only (<=2.58).
 _PURE_HEX_32 = re.compile(r"^(?:[0-9a-f]{32,}|[0-9A-F]{32,})$")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -67,8 +69,16 @@ def _is_high_entropy_literal(value: str, *, min_len: int, min_entropy: float) ->
     return bool(_PURE_HEX_32.match(value) and entropy >= 3.4)
 
 
+def _validate_credential_assignment(match: re.Match[str]) -> bool:
+    end = match.end("value")
+    if end < len(match.string) and match.string[end] == ".":
+        return False
+    value = match.group("value")
+    return bool(_HAS_DIGIT.search(value) and (_HAS_LOWER.search(value) or _HAS_UPPER.search(value)))
+
+
 def _validate_custom_key(match: re.Match[str]) -> bool:
-    if match.group("dotted") is not None:
+    if _DOTTED_CONT.match(match.string, match.end("value")):
         return False
     return _is_high_entropy_literal(match.group("value"), min_len=24, min_entropy=3.8)
 
@@ -121,10 +131,9 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"signing_?key|webhook_?key|encryption_?key|encrypt_?key|credential_?key|master_?key|"
         r"admin_?key|service_?key|hmac_?key)[A-Za-z0-9_-]*+)"
         r"[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
-        r"(?-i:(?P<value>(?!" + _ENV_NAME + r"=)"
-        r"(?=[A-Za-z+/_=-]*+[0-9])(?=[0-9+/_=-]*+[A-Za-z])[A-Za-z0-9+/_=-]{12,}+)"
-        # A dotted value is a code expression (``process.env.X``, ``config.s2s.key``), never a literal.
-        r"(?![A-Za-z0-9+/_=.-]))")),
+        # Mixed letter+digit shape and dotted-expression exclusion are checked by
+        # ``_validate_credential_assignment`` so uninterrupted runs scan in strict O(N).
+        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{12,}+)")),
     # Custom uppercase environment-style ``*_KEY=<high-entropy literal>`` assignments whose stem is not one of
     # the named credential keywords above (e.g. ``APP_SYNC_KEY=…``). Non-secret key suffixes are excluded by
     # lookahead before consuming the value; dotted continuations, entropy, 3-class or 32+ hex shape, and
@@ -134,8 +143,7 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?!(?:[A-Z0-9_]*_)?" + _NON_SECRET_KEY_STEMS + r"_KEY[\"'`]?[ \t]*[:=])"
         r"[A-Z][A-Z0-9_]*_KEY"
         r"[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
-        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,}+)"
-        r"(?P<dotted>\.[A-Za-z0-9_])?")),
+        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,}+)")),
     # Explicit ``Authorization: Bearer <high-entropy literal>`` headers (never bare ``Bearer`` prose).
     ("authorization_bearer", re.compile(
         r"(?i)(?<![A-Za-z0-9_.-])[\"'`]?authorization[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
@@ -145,6 +153,7 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 _VALIDATORS: dict[str, Callable[[re.Match[str]], bool]] = {
+    "credential_assignment": _validate_credential_assignment,
     "custom_key_assignment": _validate_custom_key,
     "authorization_bearer": _validate_authorization_bearer,
 }
@@ -157,6 +166,27 @@ def _span(match: re.Match[str]) -> tuple[int, int]:
     return match.span("value") if "value" in match.re.groupindex else match.span()
 
 
+def _iter_rule_matches(name: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    validator = _VALIDATORS.get(name)
+    if validator is None:
+        yield from pattern.finditer(text)
+        return
+    pos = 0
+    while (match := pattern.search(text, pos)) is not None:
+        if validator(match):
+            yield match
+            pos = match.end()
+        else:
+            # Resume at the trailing key-token suffix of the rejected value run so a slash-joined
+            # next key (e.g. ``/a.b.key = ...`` or ``/NEXT_KEY: ...``) is still scanned while
+            # keeping rejected value runs pairwise-disjoint (strict O(N) total time).
+            vstart, vend = match.span("value")
+            resume = vend
+            while resume > vstart and text[resume - 1] in _KEY_TAIL_CHARS:
+                resume -= 1
+            pos = max(resume, match.start() + 1)
+
+
 def _select_matches(text: str) -> list[tuple[str, re.Match[str]]]:
     """Return validated matches with pairwise-disjoint spans in RULES priority order.
 
@@ -166,8 +196,7 @@ def _select_matches(text: str) -> list[tuple[str, re.Match[str]]]:
     found = [
         (name, match)
         for name, pattern in RULES
-        for match in pattern.finditer(text)
-        if (validator := _VALIDATORS.get(name)) is None or validator(match)
+        for match in _iter_rule_matches(name, pattern, text)
     ]
     starts: list[int] = []
     ends: list[int] = []

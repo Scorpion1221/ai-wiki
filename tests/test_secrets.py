@@ -302,6 +302,17 @@ def test_slash_joined_secrets_trailing_period_idempotence_and_non_secret_prefix_
         assert redacted_j == f"{prefix}/APP_SYNC_KEY=<redacted:custom_key_assignment>"
         assert secrets.scan(redacted_j) == []
 
+    # Rejected value runs resume at the trailing key segment so slash-joined dotted/colon keys are still caught.
+    dotted_joined = "config.s2s.apiKey = aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC/a.b.signing_key = a1b2c3d4e5f6a7b8"
+    assert secrets.scan(dotted_joined) == [("credential_assignment", 1)]
+    redacted_d, count_d = secrets.redact(dotted_joined)
+    assert count_d == 1 and "a1b2c3d4e5f6a7b8" not in redacted_d and secrets.scan(redacted_d) == []
+
+    phc_joined = f"POSTHOG_KEY=phc_aB3dE6gH9jK2mN5pQ8rS1tU4/APP_SYNC_KEY: {k2}"
+    assert secrets.scan(phc_joined) == [("custom_key_assignment", 1)]
+    redacted_p, count_p = secrets.redact(phc_joined)
+    assert count_p == 1 and k2 not in redacted_p and secrets.scan(redacted_p) == []
+
 
 def test_secret_rules_run_in_linear_time_on_adversarial_inputs() -> None:
     import time
@@ -327,6 +338,8 @@ def test_secret_rules_run_in_linear_time_on_adversarial_inputs() -> None:
         "A_KEY==" * 4680 + ".x",
         "A_KEY=a/" * 4096 + ".x",
         "hmac_key=1/" * 2978 + ".",
+        "hmac_key=1/" * 11912 + ".",
+        "hmackey=" * 4095 + "1.",
         "admin_key=1/" * 2730 + ".",
         "signing_key=1/" * 2340 + ".",
         "hmac_key=" * 3640,
