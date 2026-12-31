@@ -480,11 +480,19 @@ def test_grep_edge_cases_empty_bundle_long_literal_wide_branch_and_unchanged_res
     # 2-hop _previous_derived symmetry: intermediate grep-only snapshot does not block _SearchIndex reuse
     si0 = B._derived(snap2, B._SearchIndex)
     assert si0 is not None
-    _write_concept(tmp_path, "topics/other.md", "Unrelated text v2", src_id="other")
+    p3 = _write_concept(tmp_path, "topics/other.md", "Unrelated text v2 step", src_id="other")
+    st3 = p3.stat()
+    os.utime(p3, ns=(st3.st_atime_ns, st3.st_mtime_ns + 2_000_000_000))
     snap3 = B._snapshot(tmp_path)
+    assert snap3 is not snap2
     B._derived(snap3, B._GrepIndex)
     assert B._SearchIndex not in snap3.derived
-    _write_concept(tmp_path, "topics/other.md", "Unrelated text v3", src_id="other")
+    p4 = _write_concept(tmp_path, "topics/other.md", "Unrelated text v3 distinct length", src_id="other")
+    st4 = p4.stat()
+    os.utime(p4, ns=(st4.st_atime_ns, st4.st_mtime_ns + 3_000_000_000))
     snap4 = B._snapshot(tmp_path)
+    assert snap4 is not snap3
     assert B._previous_derived(snap4, B._SearchIndex) is si0
     assert B._previous_derived(snap4, B._GrepIndex) is snap3.derived[B._GrepIndex]
+    si4 = B._derived(snap4, B._SearchIndex)
+    assert si4._inv_base is si0._inv_base
