@@ -7,7 +7,11 @@ the matched value is never returned, logged, or echoed.
 """
 from __future__ import annotations
 
+import math
 import re
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Callable
 
 # A standalone Lark document word right before the key (``docx token``, never ``ai-wiki token``).
 _LARK_DOCUMENT = "(?:" + "|".join(
@@ -15,6 +19,63 @@ _LARK_DOCUMENT = "(?:" + "|".join(
 ) + ")"
 # An environment name in capitals with at least one underscore (``CS_IDENTITY_REQUEUE_MAX``).
 _ENV_NAME = r"(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)"
+# Browser-shipped publishable keys and public client identifiers, never private credentials.
+_PUBLIC_VALUE_PREFIXES = ("phc_", "pk_live_", "pk_test_", "sdk-", "sb_publishable_")
+_HAS_LOWER = re.compile(r"[a-z]")
+_HAS_UPPER = re.compile(r"[A-Z]")
+_HAS_DIGIT = re.compile(r"[0-9]")
+# Pure 32+ hex literal; entropy >= 3.4 mathematically excludes digits-only (<=3.32) and a-f-only (<=2.58).
+_PURE_HEX_32 = re.compile(r"^(?:[0-9a-f]{32,}|[0-9A-F]{32,})$")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UNIX_PATH = re.compile(r"^/(?:home|Users|var|etc|opt|tmp|usr|srv|mnt|app|dev|proc|sys|root|bin|lib|Volumes)/")
+# Synthetic fixture / placeholder token prefixes (case-insensitive word, followed by separator, camelCase, or end).
+_PLACEHOLDER_PREFIX = re.compile(
+    r"^(?i:test|fake|dummy|mock|invalid|sample|example|placeholder|changeme|redacted|your|replace|demo)"
+    r"(?:[_-]|[A-Z]|$)"
+)
+# Unambiguously non-credential uppercase *_KEY stems (UI/storage/feature/experiment/public/digest keys).
+_NON_SECRET_KEY_STEMS = (
+    r"(?:FEATURE|I18N|STORAGE|SNAPSHOT|TRACKING|THEME|OWNER|COUNT|SAMPLE|CACHE|"
+    r"EXPERIMENT|VARIATION|IDEMPOTENCY|PUBLIC|PUBLISHABLE|SITE|"
+    r"HASH|DIGEST|FINGERPRINT|SHA\d*|ID|IDS|NAME|REF|LABEL|TITLE|LOCALE|LANG|LANGUAGE|"
+    r"SORT|FILTER|COLUMN|FIELD)"
+)
+
+
+def _shannon_entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    length = len(value)
+    counts = Counter(value)
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
+def _is_high_entropy_literal(value: str, *, min_len: int, min_entropy: float) -> bool:
+    if value.startswith(_PUBLIC_VALUE_PREFIXES) or _UUID.match(value) or _UNIX_PATH.match(value):
+        return False
+    if _PLACEHOLDER_PREFIX.match(value):
+        return False
+    entropy = _shannon_entropy(value)
+    if (
+        len(value) >= min_len
+        and _HAS_LOWER.search(value)
+        and _HAS_UPPER.search(value)
+        and _HAS_DIGIT.search(value)
+        and entropy >= min_entropy
+    ):
+        return True
+    return bool(_PURE_HEX_32.match(value) and entropy >= 3.4)
+
+
+def _validate_custom_key(match: re.Match[str]) -> bool:
+    if match.group("dotted") is not None:
+        return False
+    return _is_high_entropy_literal(match.group("value"), min_len=24, min_entropy=3.8)
+
+
+def _validate_authorization_bearer(match: re.Match[str]) -> bool:
+    return _is_high_entropy_literal(match.group("value"), min_len=20, min_entropy=3.7)
+
 
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The whole block when it is complete, so redaction removes the key material too.
@@ -55,31 +116,81 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?!" + _LARK_DOCUMENT + r"token[ \t]*[:=][ \t]*[A-Za-z0-9]{27}(?![A-Za-z0-9+/_=.-]))"
         r"(?!(?:[A-Za-z0-9_.-]*[_.-])?(?:adjust[_-]?)?app[_-]?token[\"']?[ \t]*[:=][ \t]*[\"']?"
         r"(?-i:[a-z0-9]{12})(?![A-Za-z0-9+/_=.-]))"
-        r"[A-Za-z0-9_.-]*(?:secret|token|api_?key|password|passwd|private_?key|access_?key|auth_?key)"
-        r"[A-Za-z0-9_-]*[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
-        r"(?P<value>(?!" + _ENV_NAME + r"=)"
-        r"(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{12,})"
+        r"(?>[A-Za-z0-9_-]*+\.)*+"
+        r"(?>[A-Za-z0-9_-]*?(?:secret|token|api_?key|password|passwd|private_?key|access_?key|auth_?key|"
+        r"signing_?key|webhook_?key|encryption_?key|encrypt_?key|credential_?key|master_?key|"
+        r"admin_?key|service_?key|hmac_?key)[A-Za-z0-9_-]*+)"
+        r"[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
+        r"(?-i:(?P<value>(?!" + _ENV_NAME + r"=)"
+        r"(?=[A-Za-z+/_=-]*+[0-9])(?=[0-9+/_=-]*+[A-Za-z])[A-Za-z0-9+/_=-]{12,}+)"
         # A dotted value is a code expression (``process.env.X``, ``config.s2s.key``), never a literal.
-        r"(?![A-Za-z0-9+/_=.-])")),
+        r"(?![A-Za-z0-9+/_=.-]))")),
+    # Custom uppercase environment-style ``*_KEY=<high-entropy literal>`` assignments whose stem is not one of
+    # the named credential keywords above (e.g. ``APP_SYNC_KEY=…``). Non-secret key suffixes are excluded by
+    # lookahead before consuming the value; dotted continuations, entropy, 3-class or 32+ hex shape, and
+    # public-prefix/placeholder exclusions are checked by ``_validate_custom_key``.
+    ("custom_key_assignment", re.compile(
+        r"(?<![A-Za-z0-9_.-])[\"'`]?"
+        r"(?!(?:[A-Z0-9_]*_)?" + _NON_SECRET_KEY_STEMS + r"_KEY[\"'`]?[ \t]*[:=])"
+        r"[A-Z][A-Z0-9_]*_KEY"
+        r"[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
+        r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,}+)"
+        r"(?P<dotted>\.[A-Za-z0-9_])?")),
+    # Explicit ``Authorization: Bearer <high-entropy literal>`` headers (never bare ``Bearer`` prose).
+    ("authorization_bearer", re.compile(
+        r"(?i)(?<![A-Za-z0-9_.-])[\"'`]?authorization[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
+        r"bearer[ \t]+(?P<value>[A-Za-z0-9+/_=-]{20,}+)"
+        r"(?!(?:[A-Za-z0-9+/_=-]|\.[A-Za-z0-9_]))")),
 )
 
 
-# Catch-all rules: a value a specific rule already names is reported (and redacted) once, by that rule.
-_FALLBACK = frozenset({"credential_assignment"})
+_VALIDATORS: dict[str, Callable[[re.Match[str]], bool]] = {
+    "custom_key_assignment": _validate_custom_key,
+    "authorization_bearer": _validate_authorization_bearer,
+}
+
+# Catch-all rules: a value a specific rule (or an earlier fallback rule) already names is reported once.
+_FALLBACK = frozenset({"credential_assignment", "custom_key_assignment", "authorization_bearer"})
 
 
 def _span(match: re.Match[str]) -> tuple[int, int]:
     return match.span("value") if "value" in match.re.groupindex else match.span()
 
 
+def _select_matches(text: str) -> list[tuple[str, re.Match[str]]]:
+    """Return validated matches with pairwise-disjoint spans in RULES priority order.
+
+    Specific (non-fallback) rules are accepted first in RULES order, followed by fallback rules,
+    so ``scan()`` and ``redact()`` choose the exact same disjoint spans.
+    """
+    found = [
+        (name, match)
+        for name, pattern in RULES
+        for match in pattern.finditer(text)
+        if (validator := _VALIDATORS.get(name)) is None or validator(match)
+    ]
+    starts: list[int] = []
+    ends: list[int] = []
+    selected: list[tuple[str, re.Match[str]]] = []
+    for is_fallback in (False, True):
+        for name, match in found:
+            if (name in _FALLBACK) is not is_fallback:
+                continue
+            start, end = _span(match)
+            idx = bisect_left(starts, start)
+            if (idx > 0 and ends[idx - 1] > start) or (idx < len(starts) and starts[idx] < end):
+                continue
+            starts.insert(idx, start)
+            ends.insert(idx, end)
+            selected.append((name, match))
+    return selected
+
+
 def scan(text: str) -> list[tuple[str, int]]:
     """Return sorted ``(rule, 1-based line)`` pairs, one per line where a match starts."""
-    found = [(name, match) for name, pattern in RULES for match in pattern.finditer(text)]
-    specific = [_span(match) for name, match in found if name not in _FALLBACK]
     findings = {
         (name, text.count("\n", 0, match.start()) + 1)
-        for name, match in found
-        if name not in _FALLBACK or not any(a < _span(match)[1] and _span(match)[0] < b for a, b in specific)
+        for name, match in _select_matches(text)
     }
     return sorted(findings, key=lambda finding: (finding[1], finding[0]))
 
@@ -87,15 +198,21 @@ def scan(text: str) -> list[tuple[str, int]]:
 def redact(text: str) -> tuple[str, int]:
     """Replace every rule match with ``<redacted:rule>``; return the text and the count."""
     count = 0
-    for name, pattern in RULES:
-        marker = f"<redacted:{name}>"
-
-        def keep_key(match: re.Match[str], marker: str = marker) -> str:
-            if "value" not in match.re.groupindex:
-                return marker
-            start, end = match.start("value") - match.start(), match.end("value") - match.start()
-            return match.group(0)[:start] + marker + match.group(0)[end:]
-
-        text, replaced = pattern.subn(keep_key, text)
-        count += replaced
+    while selected := _select_matches(text):
+        replacements = sorted(
+            ((*_span(match), f"<redacted:{name}>") for name, match in selected),
+            key=lambda item: item[0],
+        )
+        chunks: list[str] = []
+        cursor = 0
+        for start, end, marker in replacements:
+            chunks.append(text[cursor:start])
+            chunks.append(marker)
+            cursor = end
+        chunks.append(text[cursor:])
+        updated = "".join(chunks)
+        if updated == text:
+            break
+        count += len(replacements)
+        text = updated
     return text, count
