@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import re
 import time
 import weakref
@@ -449,20 +450,41 @@ def test_grep_edge_cases_empty_bundle_long_literal_wide_branch_and_unchanged_res
     snap1 = B._snapshot(tmp_path)
     idx1 = B._derived(snap1, B._GrepIndex)
 
-    # Long literal (>256 chars) & wide alternation (>32 branches)
+    # Long literal (>256 chars): fixed=True tests strided trigram probing; compact repeat tests _GREP_MAX_LIT_LEN
+    assert B._compile_literal_expr(long_tok, fixed=True) == ("L", long_tok)
+    assert B.grep(tmp_path, long_tok, fixed=True) == _brute_grep(tmp_path, long_tok, fixed=True)
+    assert len(B.grep(tmp_path, long_tok, fixed=True)) == 1
     assert B.grep(tmp_path, long_tok) == _brute_grep(tmp_path, long_tok)
     assert len(B.grep(tmp_path, long_tok)) == 1
+    compact_long = "(?:" + "ab" * 20 + "){7}a"
+    assert B._compile_literal_expr(compact_long, fixed=False) is not None
+    assert B.grep(tmp_path, compact_long) == _brute_grep(tmp_path, compact_long)
+    assert len(B.grep(tmp_path, compact_long)) == 1
+
+    # Wide alternation (>32 branches)
     wide_pat = "|".join(f"branch_{i:02d}_hit" for i in range(40))
     assert B.grep(tmp_path, wide_pat) == _brute_grep(tmp_path, wide_pat)
     assert len(B.grep(tmp_path, wide_pat)) == 1
 
-    # Touch file mtime without changing text -> forces new _Snapshot whose _GrepIndex takes zero-change fast path
+    # Advance file mtime deterministically without changing text -> forces new _Snapshot hitting zero-change fast path
     p = tmp_path / "topics" / "other.md"
-    raw = p.read_bytes()
-    p.write_bytes(raw)
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     snap2 = B._snapshot(tmp_path)
     assert snap2 is not snap1
     idx2 = B._derived(snap2, B._GrepIndex)
     assert idx2._base is idx1._base
     assert idx2._overlay is idx1._overlay
     assert B.grep(tmp_path, wide_pat) == _brute_grep(tmp_path, wide_pat)
+
+    # 2-hop _previous_derived symmetry: intermediate grep-only snapshot does not block _SearchIndex reuse
+    si0 = B._derived(snap2, B._SearchIndex)
+    assert si0 is not None
+    _write_concept(tmp_path, "topics/other.md", "Unrelated text v2", src_id="other")
+    snap3 = B._snapshot(tmp_path)
+    B._derived(snap3, B._GrepIndex)
+    assert B._SearchIndex not in snap3.derived
+    _write_concept(tmp_path, "topics/other.md", "Unrelated text v3", src_id="other")
+    snap4 = B._snapshot(tmp_path)
+    assert B._previous_derived(snap4, B._SearchIndex) is si0
+    assert B._previous_derived(snap4, B._GrepIndex) is snap3.derived[B._GrepIndex]

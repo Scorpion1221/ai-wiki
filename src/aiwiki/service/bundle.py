@@ -1469,8 +1469,8 @@ def _build_grep_bitset(texts: list[str]) -> _GrepBitset:
     return _build_grep_bitset_py(texts)
 
 
-def _previous_grep_index(snapshot: _Snapshot) -> _GrepIndex | None:
-    """Walk at most two weak ``basis`` hops to locate a reusable ``_GrepIndex``."""
+def _previous_derived(snapshot: _Snapshot, builder):
+    """Walk at most two weak ``basis`` hops to locate a reusable derived index for ``builder``."""
     ref = snapshot.basis
     for _ in range(2):
         if ref is None:
@@ -1478,7 +1478,7 @@ def _previous_grep_index(snapshot: _Snapshot) -> _GrepIndex | None:
         cand = ref()
         if cand is None:
             return None
-        found = cand.derived.get(_GrepIndex)
+        found = cand.derived.get(builder)
         if found is not None:
             return found
         ref = cand.basis
@@ -1491,7 +1491,7 @@ class _GrepIndex:
     def __init__(self, snapshot: _Snapshot) -> None:
         self.records = snapshot.records
         self.n_docs = len(self.records)
-        previous = _previous_grep_index(snapshot)
+        previous = _previous_derived(snapshot, _GrepIndex)
 
         if previous is not None and previous.n_docs > 0 and self.n_docs > 0:
             prev_by_id = {id(rec): i for i, rec in enumerate(previous.records)}
@@ -2957,8 +2957,7 @@ class _SearchIndex:
     def __init__(self, snapshot: _Snapshot) -> None:
         self.records = snapshot.records
         self.path_to_doc: dict[str, int] = {rec[1]: i for i, rec in enumerate(self.records)}
-        basis = snapshot.basis() if snapshot.basis is not None else None
-        previous = basis.derived.get(_SearchIndex) if basis is not None else None
+        previous = _previous_derived(snapshot, _SearchIndex)
         # A record the scan carried over (the very tuple) has the same fields: only a pull's changed concepts
         # are normalized again, and the two indexes share the rest while reads still use the previous one.
         known = {id(record): i for i, record in enumerate(previous.records)} if previous is not None else {}
@@ -4284,7 +4283,7 @@ def warm(root: Path) -> bool:
     _derived(snapshot, _Listing)
     # Incremental pull: previous snapshot already has _GrepIndex (~22 ms Base+Overlay) -> build
     # before handover so the first grep after a pull hits a hot index with zero wait.
-    if _previous_grep_index(snapshot) is not None:
+    if _previous_derived(snapshot, _GrepIndex) is not None:
         _derived(snapshot, _GrepIndex)
     if vstore is not None and index is not None:
         if not index.pending:
