@@ -32,12 +32,12 @@ _PLACEHOLDER_PREFIX = re.compile(
     r"^(?i:test|fake|dummy|mock|invalid|sample|example|placeholder|changeme|redacted|your|replace|demo)"
     r"(?:[_-]|[A-Z]|$)"
 )
-# Unambiguously non-credential uppercase *_KEY suffixes (UI/storage/feature/experiment/public/digest keys).
-_NON_SECRET_KEY_SUFFIX = re.compile(
-    r"(?:^|_)(?:FEATURE|I18N|STORAGE|SNAPSHOT|TRACKING|THEME|OWNER|COUNT|SAMPLE|CACHE|"
+# Unambiguously non-credential uppercase *_KEY stems (UI/storage/feature/experiment/public/digest keys).
+_NON_SECRET_KEY_STEMS = (
+    r"(?:FEATURE|I18N|STORAGE|SNAPSHOT|TRACKING|THEME|OWNER|COUNT|SAMPLE|CACHE|"
     r"EXPERIMENT|VARIATION|IDEMPOTENCY|PUBLIC|PUBLISHABLE|SITE|"
     r"HASH|DIGEST|FINGERPRINT|SHA\d*|ID|IDS|NAME|REF|LABEL|TITLE|LOCALE|LANG|LANGUAGE|"
-    r"SORT|FILTER|COLUMN|FIELD)_KEY$"
+    r"SORT|FILTER|COLUMN|FIELD)"
 )
 
 
@@ -67,8 +67,6 @@ def _is_high_entropy_literal(value: str, *, min_len: int, min_entropy: float) ->
 
 
 def _validate_custom_key(match: re.Match[str]) -> bool:
-    if _NON_SECRET_KEY_SUFFIX.search(match.group("key")):
-        return False
     return _is_high_entropy_literal(match.group("value"), min_len=24, min_entropy=3.8)
 
 
@@ -115,20 +113,23 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?!" + _LARK_DOCUMENT + r"token[ \t]*[:=][ \t]*[A-Za-z0-9]{27}(?![A-Za-z0-9+/_=.-]))"
         r"(?!(?:[A-Za-z0-9_.-]*[_.-])?(?:adjust[_-]?)?app[_-]?token[\"']?[ \t]*[:=][ \t]*[\"']?"
         r"(?-i:[a-z0-9]{12})(?![A-Za-z0-9+/_=.-]))"
-        r"[A-Za-z0-9_.-]*(?:secret|token|api_?key|password|passwd|private_?key|access_?key|auth_?key|"
+        r"(?>[A-Za-z0-9_-]*+\.)*+"
+        r"(?>[A-Za-z0-9_-]*?(?:secret|token|api_?key|password|passwd|private_?key|access_?key|auth_?key|"
         r"signing_?key|webhook_?key|encryption_?key|encrypt_?key|credential_?key|master_?key|"
-        r"admin_?key|service_?key|hmac_?key)"
-        r"[A-Za-z0-9_-]*[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
+        r"admin_?key|service_?key|hmac_?key)[A-Za-z0-9_-]*+)"
+        r"[\"']?[ \t]*[:=][ \t]*[\"']?(?:" + _ENV_NAME + r"=)?"
         r"(?P<value>(?!" + _ENV_NAME + r"=)"
         r"(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{12,})"
         # A dotted value is a code expression (``process.env.X``, ``config.s2s.key``), never a literal.
         r"(?![A-Za-z0-9+/_=.-])")),
     # Custom uppercase environment-style ``*_KEY=<high-entropy literal>`` assignments whose stem is not one of
-    # the named credential keywords above (e.g. ``APP_SYNC_KEY=…``). Value entropy, 3-class or 32+ hex
-    # shape, public-prefix exclusions, and non-secret key suffixes are checked by ``_validate_custom_key``.
+    # the named credential keywords above (e.g. ``APP_SYNC_KEY=…``). Non-secret key suffixes are excluded by
+    # lookahead before consuming the value; entropy, 3-class or 32+ hex shape, and public-prefix/placeholder
+    # exclusions are checked by ``_validate_custom_key``.
     ("custom_key_assignment", re.compile(
         r"(?<![A-Za-z0-9_.-])[\"'`]?"
-        r"(?P<key>[A-Z][A-Z0-9_]*_KEY)"
+        r"(?!(?:[A-Z0-9_]*_)?" + _NON_SECRET_KEY_STEMS + r"_KEY[\"'`]?[ \t]*[:=])"
+        r"[A-Z][A-Z0-9_]*_KEY"
         r"[\"'`]?[ \t]*[:=][ \t]*[\"'`]?"
         r"(?P<value>(?!" + _ENV_NAME + r"=)[A-Za-z0-9+/_=-]{24,})"
         r"(?!(?:[A-Za-z0-9+/_=-]|\.[A-Za-z0-9_]))")),
@@ -153,48 +154,59 @@ def _span(match: re.Match[str]) -> tuple[int, int]:
     return match.span("value") if "value" in match.re.groupindex else match.span()
 
 
-def scan(text: str) -> list[tuple[str, int]]:
-    """Return sorted ``(rule, 1-based line)`` pairs, one per line where a match starts."""
+def _select_matches(text: str) -> list[tuple[str, re.Match[str]]]:
+    """Return validated matches with pairwise-disjoint spans in RULES priority order.
+
+    Specific (non-fallback) rules are accepted first in RULES order, followed by fallback rules,
+    so ``scan()`` and ``redact()`` choose the exact same disjoint spans.
+    """
     found = [
         (name, match)
         for name, pattern in RULES
         for match in pattern.finditer(text)
         if (validator := _VALIDATORS.get(name)) is None or validator(match)
     ]
-    accepted = [_span(match) for name, match in found if name not in _FALLBACK]
-    findings: set[tuple[str, int]] = set()
-    for name, match in found:
-        span = _span(match)
-        if name in _FALLBACK:
+    accepted: list[tuple[int, int]] = []
+    selected: list[tuple[str, re.Match[str]]] = []
+    for is_fallback in (False, True):
+        for name, match in found:
+            if (name in _FALLBACK) is not is_fallback:
+                continue
+            span = _span(match)
             if any(a < span[1] and span[0] < b for a, b in accepted):
                 continue
             accepted.append(span)
-        findings.add((name, text.count("\n", 0, match.start()) + 1))
+            selected.append((name, match))
+    return selected
+
+
+def scan(text: str) -> list[tuple[str, int]]:
+    """Return sorted ``(rule, 1-based line)`` pairs, one per line where a match starts."""
+    findings = {
+        (name, text.count("\n", 0, match.start()) + 1)
+        for name, match in _select_matches(text)
+    }
     return sorted(findings, key=lambda finding: (finding[1], finding[0]))
 
 
 def redact(text: str) -> tuple[str, int]:
     """Replace every rule match with ``<redacted:rule>``; return the text and the count."""
     count = 0
-    for name, pattern in RULES:
-        marker = f"<redacted:{name}>"
-        validator = _VALIDATORS.get(name)
-        replaced = 0
-
-        def keep_key(
-            match: re.Match[str],
-            marker: str = marker,
-            validator: Callable[[re.Match[str]], bool] | None = validator,
-        ) -> str:
-            nonlocal replaced
-            if validator is not None and not validator(match):
-                return match.group(0)
-            replaced += 1
-            if "value" not in match.re.groupindex:
-                return marker
-            start, end = match.start("value") - match.start(), match.end("value") - match.start()
-            return match.group(0)[:start] + marker + match.group(0)[end:]
-
-        text = pattern.sub(keep_key, text)
-        count += replaced
+    while selected := _select_matches(text):
+        replacements = sorted(
+            ((*_span(match), f"<redacted:{name}>") for name, match in selected),
+            key=lambda item: item[0],
+        )
+        chunks: list[str] = []
+        cursor = 0
+        for start, end, marker in replacements:
+            chunks.append(text[cursor:start])
+            chunks.append(marker)
+            cursor = end
+        chunks.append(text[cursor:])
+        updated = "".join(chunks)
+        if updated == text:
+            break
+        count += len(replacements)
+        text = updated
     return text, count

@@ -70,6 +70,9 @@ def test_prose_placeholders_and_templates_are_not_secrets() -> None:
     "ADMIN_" + "KEY: " + "b4N9mK2pQ7xR5wL1",
     "SERVICE_" + "KEY=" + "m3P8vR2tY6wZ9aB4",
     "HMAC_" + "KEY=" + "Xk9mP2qL8vR4tY7wZz1a",
+    # Dotted key prefixes still match when the final segment carries a credential stem.
+    "config.s2s.api" + "Key: " + "Zx81" * 6,
+    "a.b.signing_" + "key=" + "a1b2c3d4e5f6a7b8",
 ])
 def test_a_bare_value_under_a_credential_key_is_a_secret_and_the_key_stays(line: str) -> None:
     redacted, count = secrets.redact(line)
@@ -87,6 +90,7 @@ def test_a_bare_value_under_a_credential_key_is_a_secret_and_the_key_stays(line:
     "api_key 字段 is optional; set API_KEY=${API_KEY} in .env",
     "password: changeme",
     "JWT_SECRET=true",
+    "secret.foo: " + "Zx81" * 6,  # stem before a dot is not the final key segment
     # Public ids in their exact shape; frozen sources of the bundle held each of these lines.
     "> - PRD docx " + "token: " + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9",  # a Lark document
     "Wiki " + "token: " + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9",
@@ -117,6 +121,7 @@ def test_url_credentials_keep_scheme_and_host() -> None:
     "Set MY_GATEWAY_" + "KEY=" + "pQ7xR4wL8vN3bT6yZ1cF5hJ0k9M2.",
     '"INTERNAL_LEDGER_' + 'KEY": "' + "9f3a8b2c7d4e1f60a5b9c3d8e2f4a7b1" + '"',
     "UPPER_HEX_BRIDGE_" + "KEY=" + "9F3A8B2C7D4E1F60A5B9C3D8E2F4A7B1",
+    "MY_FEATURE_KEY_BRIDGE_" + "KEY=" + "pQ7xR4wL8vN3bT6yZ1cF5hJ0k9M2",
 ])
 def test_custom_uppercase_key_with_high_entropy_value_is_redacted(line: str) -> None:
     assert secrets.scan(line) == [("custom_key_assignment", 1)]
@@ -231,6 +236,67 @@ def test_fallback_deduplication_disjoint_multi_secret_and_validator_count() -> N
     assert secrets.scan(redacted_m) == []
 
 
+def test_slash_joined_secrets_trailing_period_idempotence_and_non_secret_prefix_recall() -> None:
+    k1 = "k9M2pQ7xR4wL"
+    k2 = "k9M2pQ7xR4wL8vN3bT6yZ1cF5hJ0"
+    b1 = "pQ7xR4wL8vN3bT6yZ1cF"
+
+    # Slash-joined secrets: earlier value span must not clobber the header/key prefix of a disjoint later secret.
+    for line, expected_rules, hidden_values in [
+        (
+            f"APP_SYNC_KEY={k1}/Authorization: Bearer {b1}",
+            [("authorization_bearer", 1), ("custom_key_assignment", 1)],
+            (k1, b1),
+        ),
+        (
+            f"API_KEY=foo12345/Authorization: Bearer {b1}",
+            [("authorization_bearer", 1), ("credential_assignment", 1)],
+            ("foo12345", b1),
+        ),
+        (
+            f"API_KEY=foo12345/APP_SYNC_KEY: {k2}",
+            [("credential_assignment", 1), ("custom_key_assignment", 1)],
+            ("foo12345", k2),
+        ),
+    ]:
+        assert secrets.scan(line) == expected_rules
+        redacted, count = secrets.redact(line)
+        assert count == 2
+        for secret in hidden_values:
+            assert secret not in redacted
+        assert secrets.scan(redacted) == []
+        assert secrets.redact(redacted) == (redacted, 0)
+
+    # Trailing-period idempotence: redacting custom_key_assignment before '.' must not leave a scan() hit.
+    for line, hidden_values in [
+        (f"dev/web Secret: v2/APP_SYNC_KEY={k2}.", (k2,)),
+        (f"api_key=abc123456789/APP_SYNC_KEY={k2}.", ("abc123456789", k2)),
+    ]:
+        redacted, count = secrets.redact(line)
+        assert count >= 1
+        for secret in hidden_values:
+            assert secret not in redacted
+        assert secrets.scan(redacted) == []
+        assert secrets.redact(redacted) == (redacted, 0)
+
+    # Overlapping specific rules stay pairwise-disjoint without corrupting surrounding text.
+    gh = "ghp_" + "A" * 36
+    url_gh = f"https://svc:{gh}@git.internal/repo"
+    assert secrets.scan(url_gh) == [("github_token", 1)]
+    redacted_u, count_u = secrets.redact(url_gh)
+    assert count_u == 1 and redacted_u == "https://svc:<redacted:github_token>@git.internal/repo"
+    assert secrets.scan(redacted_u) == []
+
+    # Non-secret *_KEY prefix fails via lookahead without consuming a slash-joined real *_KEY secret.
+    for prefix in ("FEATURE_KEY=rollout_v2", "BILLING_FEATURE_KEY=rollout_v2"):
+        joined = f"{prefix}/APP_SYNC_KEY={k2}"
+        assert secrets.scan(joined) == [("custom_key_assignment", 1)]
+        redacted_j, count_j = secrets.redact(joined)
+        assert count_j == 1
+        assert redacted_j == f"{prefix}/APP_SYNC_KEY=<redacted:custom_key_assignment>"
+        assert secrets.scan(redacted_j) == []
+
+
 def test_secret_rules_run_in_linear_time_on_adversarial_inputs() -> None:
     import time
 
@@ -240,6 +306,16 @@ def test_secret_rules_run_in_linear_time_on_adversarial_inputs() -> None:
         "A" * 32768 + "_KEY",
         "Authorization: Bearer " + "a" * 32768 + ".x",
         "a1B2" * 8000,
+        "hmac_key" * 4096,
+        "admin_key" * 3640,
+        "signing_key" * 2978,
+        "signing_key" * 2978 + "=abc",
+        "secret" * 5461,
+        "token" * 6553,
+        "a." * 16000,
+        "a.secret." * 3500,
+        "FEATURE_KEY_" * 2700,
+        "A_FEATURE_KEY" * 2500,
     ]
     for sample in adversarial:
         started = time.monotonic()
