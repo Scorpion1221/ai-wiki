@@ -870,6 +870,13 @@ class _Listing:
             self.counts.update("/".join(parts[:i]) for i in range(1, len(parts)))
         self._counts_lower: frozenset[str] = frozenset(k.lower() for k in self.counts)
         self.docs: tuple[str, ...] = self._collect_docs(snapshot)
+        dir_paths: set[str] = set(self.counts)
+        for rel in self.docs:
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                dir_paths.add("/".join(parts[:i]))
+        self._dir_paths: frozenset[str] = frozenset(dir_paths)
+        self._dir_paths_lower: frozenset[str] = frozenset(d.lower() for d in dir_paths)
         self._meta_lock = threading.Lock()
         self._meta_cache: dict[str, tuple] = {}
         previous = _previous_derived(snapshot, _Listing)
@@ -1158,6 +1165,8 @@ def _list_from_listing(
             return False
         if not show_all and (rel.startswith(".") or "/." in rel):
             return False
+        if (rel.startswith(".") or "/." in rel or rel[:8].lower() == "sources/") and _private(tuple(rel.split("/"))):
+            return False
         return True
 
     doc_items: list[tuple[list[str], str]] = (
@@ -1248,7 +1257,16 @@ def list_dir(
         if kind_set is not None:
             if kind_set == frozenset({"dir"}):
                 return []
-            if kind_set == frozenset({"concept"}) or (exclude_sources and kind_set <= frozenset({"concept", "doc"})):
+            base_rel = "/".join(base_parts)
+            is_case_alias = (
+                bool(base_rel)
+                and base_rel not in listing._dir_paths
+                and base_rel.lower() in listing._dir_paths_lower
+            )
+            if not is_case_alias and (
+                kind_set == frozenset({"concept"})
+                or (exclude_sources and kind_set <= frozenset({"concept", "doc"}))
+            ):
                 return _list_from_listing(listing, base_parts, show_all, kind_set, paths_only, today)
         out: list[dict] = []
         for rel, name, size in _visible_file_entries(root, base, base_parts, show_all, exclude_sources):
@@ -1267,8 +1285,9 @@ def list_dir(
         return True
 
     # A child is one name below ``base``: it traverses a symlink or resolves outside the root
-    # only where ``base`` does, or when it is a symlink itself.
-    if has_symlink_component(root, base) or not inside(base):
+    # only where ``base`` does, or when it is a symlink itself. ``safe_resolve`` already checked
+    # symlink components for non-empty ``subdir``.
+    if (not subdir and has_symlink_component(root, base)) or not inside(base):
         return []
 
     with os.scandir(base) as it:
@@ -1290,7 +1309,7 @@ def list_dir(
             if paths_only:
                 out.append({"path": rel + "/", "kind": "dir"})
             else:
-                out.append(_dir_entry(Path(child.path), rel, name, listing))
+                out.append(_dir_entry(root / rel, rel, name, listing))
         else:
             size = (
                 None

@@ -649,3 +649,75 @@ def test_cli_not_found_sends_lightweight_filtered_ls_and_handles_old_servers(
         "/ls",
         {"recursive": "true", "kind": "concept", "paths_only": "true"},
     )]
+
+
+# ---------------------------------------------------------------------------
+# 6. Review R1 regressions: case-variant private paths, case-variant subdir, unresolved root
+# ---------------------------------------------------------------------------
+
+
+def test_memory_fast_path_hides_case_variant_private_concepts(tmp_path: Path, settled) -> None:
+    """REV-R1-001: SOURCES/inbox/<non-intake> and .OKF/ concepts must never leak via _list_from_listing."""
+    root = _make_v02_bundle(tmp_path / "kb")
+    _write_concept(root, "features/pub.md", title="Pub")
+    _write_concept(root, "SOURCES/inbox/raw.md", title="SecretInbox")
+    _write_concept(root, "SOURCES/inbox/intake/ok.md", title="IntakeOk")
+    _write_concept(root, ".OKF/secret.md", title="SecretOkf")
+
+    for show_all in (False, True):
+        ref = [e for e in B.list_dir(root, recursive=True, show_all=show_all) if e["kind"] == "concept"]
+        got = B.list_dir(root, recursive=True, show_all=show_all, kinds=frozenset({"concept"}))
+        assert got == ref
+        paths = [e["path"] for e in got]
+        assert "SOURCES/inbox/raw.md" not in paths
+        assert ".OKF/secret.md" not in paths
+        assert "features/pub.md" in paths
+        assert "SOURCES/inbox/intake/ok.md" in paths
+
+        ref_cd = [
+            {"path": e["path"], "kind": e["kind"]}
+            for e in B.list_dir(root, recursive=True, show_all=show_all)
+            if e["kind"] in ("concept", "doc") and not e["path"].startswith("sources/")
+        ]
+        got_cd = B.list_dir(
+            root, recursive=True, show_all=show_all,
+            kinds=frozenset({"concept", "doc"}), paths_only=True, exclude_sources=True,
+        )
+        assert got_cd == ref_cd
+
+
+def test_recursive_filtered_ls_matches_unfiltered_on_case_alias_subdir(tmp_path: Path, settled) -> None:
+    """REV-R1-002: On case-insensitive filesystems, filtered recursive ls on 'TOPICS' matches unfiltered."""
+    root = _make_v02_bundle(tmp_path / "kb")
+    _write_concept(root, "topics/one.md", title="One")
+    (root / "topics" / "index.md").write_text("# Topics\n", encoding="utf-8")
+    if not (root / "TOPICS").exists():
+        pytest.skip("case-sensitive filesystem: TOPICS is not an alias for topics")
+
+    ref_all = B.list_dir(root, "TOPICS", recursive=True)
+    ref_c = [e for e in ref_all if e["kind"] == "concept"]
+    ref_cd = [{"path": e["path"], "kind": e["kind"]} for e in ref_all if e["kind"] in ("concept", "doc")]
+
+    assert B.list_dir(root, "TOPICS", recursive=True, kinds=frozenset({"concept"})) == ref_c
+    assert B.list_dir(
+        root, "TOPICS", recursive=True, kinds=frozenset({"concept", "doc"}), paths_only=True, exclude_sources=True
+    ) == ref_cd
+    assert [e["path"] for e in ref_c] == ["TOPICS/one.md"]
+
+
+def test_non_recursive_list_dir_matches_recursive_on_unresolved_root_parent(tmp_path: Path, settled) -> None:
+    """REV-R1-003: Non-recursive list_dir(root, subdir) works when an ancestor above root is a symlink."""
+    real_parent = tmp_path / "real_parent"
+    kb = _make_v02_bundle(real_parent / "kb")
+    _write_concept(kb, "topics/sub/one.md", title="One")
+    alias_parent = tmp_path / "alias_parent"
+    alias_parent.symlink_to(real_parent)
+    unresolved_root = alias_parent / "kb"
+
+    # unresolved_root itself is NOT a symlink (its parent is), mirroring /var/folders -> /private/var/folders
+    assert not os.path.islink(unresolved_root)
+    flat = B.list_dir(unresolved_root, "topics")
+    assert [e["path"] for e in flat] == ["topics/sub/"]
+    assert flat[0]["concepts"] == 1
+    rec = B.list_dir(unresolved_root, "topics", recursive=True)
+    assert [e["path"] for e in rec] == ["topics/sub/one.md"]
