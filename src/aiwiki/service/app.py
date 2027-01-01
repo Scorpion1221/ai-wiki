@@ -440,13 +440,21 @@ def health(bundle: str | None = None, authorization: str | None = Header(default
 
 @app.get("/ls")
 def ls(dir: str | None = None, recursive: bool = False, show_all: bool = False,
+       kind: str | None = None, paths_only: bool = False, exclude_sources: bool = False,
        bundle: str | None = None, authorization: str | None = Header(default=None)):
     principal = _auth(authorization, "read")
+    try:
+        kinds = B.parse_ls_kinds(kind)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     t0 = time.monotonic()
     with _read_window():
         name, BUNDLE = _resolve(bundle, principal)
         try:
-            items = B.list_dir(BUNDLE, dir, recursive=recursive, show_all=show_all)
+            items = B.list_dir(
+                BUNDLE, dir, recursive=recursive, show_all=show_all,
+                kinds=kinds, paths_only=paths_only, exclude_sources=exclude_sources,
+            )
         except ValueError:
             raise HTTPException(status_code=400, detail="path escapes bundle") from None
         read_log.record("ls", bundle=name, actor=principal.id, ms=(time.monotonic() - t0) * 1000,
