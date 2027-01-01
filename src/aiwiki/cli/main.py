@@ -769,8 +769,15 @@ def _not_found(refused: _Refused, verb: str, path: str, bundle: str | None) -> N
         _fail(str(refused), help_command="ai-wiki bundle list")
     name = posixpath.basename(path.rstrip("/"))
     name += "" if name.endswith(".md") else ".md"
+    ls_params = {
+        "recursive": "true",
+        "kind": "concept" if verb == "links" else "concept,doc",
+        "paths_only": "true",
+    }
+    if verb != "links":
+        ls_params["exclude_sources"] = "true"
     try:
-        status, _headers, body = _http("GET", "/ls", bundle=bundle, params={"recursive": "true"},
+        status, _headers, body = _http("GET", "/ls", bundle=bundle, params=ls_params,
                                        timeout=_seconds("AIWIKI_TIMEOUT", 30, positive=True), retry_s=0)
         items = json.loads(body).get("items") if status == 200 else None
     except (OSError, ValueError, AttributeError):

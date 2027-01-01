@@ -23,6 +23,7 @@ import unicodedata
 import weakref
 from array import array
 from collections import Counter, OrderedDict
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ try:
 except ImportError:  # pragma: no cover - CLI-only install without [service] extra
     _np = None  # type: ignore[assignment]
 
+from aiwiki.engine import document as _document
 from aiwiki.engine.document import (
     FRESHNESS_STALE,
     TRUST_HUMAN_REVIEWED,
@@ -63,6 +65,7 @@ from aiwiki.service import vectors as _vectors
 RESERVED = {"index.md", "log.md", "SCHEMA.md", "purpose.md"}
 SKIP_TOP = {"sources", ".okf"}
 PRIVATE_COMPONENTS = {".git"}
+VALID_LS_KINDS = frozenset({"concept", "doc", "dir", "file", "invalid"})
 _CJK = r"一-鿿"
 
 # A directory is a *bundle* (knowledge base) if it carries one of these markers. Used to
@@ -383,7 +386,12 @@ def _scan(root: Path, fingerprint: tuple, began: int, settled: bool, previous: _
     basis = None
     if unchanged:
         basis = weakref.ref(previous)
-        if _SearchIndex not in previous.derived and _GrepIndex not in previous.derived and previous.basis is not None:
+        if (
+            _SearchIndex not in previous.derived
+            and _GrepIndex not in previous.derived
+            and _Listing not in previous.derived
+            and previous.basis is not None
+        ):
             basis = previous.basis  # a racy rescan nobody indexed: the prior basis still applies
     return _Snapshot(root, fingerprint, okf_version, tuple(records), began, settled, scanned=scanned, basis=basis)
 
@@ -735,11 +743,121 @@ def _dir_descriptions(root: Path) -> dict:
     return dirs if isinstance(dirs, dict) else {}
 
 
+def _is_md_name(name: str) -> bool:
+    """Match ``Path(name).suffix == '.md'`` without constructing a ``Path``."""
+    return name.endswith(".md") and name != ".md"
+
+
+def parse_ls_kinds(raw: str | None) -> frozenset[str] | None:
+    """Parse comma-separated ``/ls`` kind filters, rejecting empty or unknown names."""
+    if raw is None:
+        return None
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("invalid kind: must name at least one of concept, dir, doc, file, invalid")
+    unknown = sorted(set(parts) - VALID_LS_KINDS)
+    if unknown:
+        raise ValueError(f"invalid kind: {', '.join(unknown)}")
+    return frozenset(parts)
+
+
+def _static_concept_meta(fm: dict) -> tuple:
+    """Date-independent concept metadata tuple (everything except live ``freshness``)."""
+    generated_by, generated_at = _document.generated_fields(fm)
+    verified_by, verified_at = _document.verified_fields(fm)
+    current_verified_by, current_verified_at = _document.current_verified_fields(fm)
+    declared = _document.declared_stale_date(fm)
+    deadline = declared if declared is not None else _document.stale_date(fm)
+    if declared is not None:
+        basis = _document.BASIS_DECLARED
+    elif deadline is not None:
+        basis = _document.BASIS_DEFAULT
+    else:
+        basis = _document.BASIS_NONE
+    return (
+        str(fm.get("status") or "stable"),
+        _document.trust_tier(fm),
+        generated_by,
+        generated_at,
+        tuple(verified_by),
+        verified_at,
+        bool(current_verified_by),
+        tuple(current_verified_by),
+        current_verified_at,
+        scalar_text(fm.get("stale_after")),
+        deadline.isoformat() if deadline else "",
+        basis,
+        deadline,
+        declared is not None,
+    )
+
+
+def _freshness_from_cached(deadline: date | None, has_declared: bool, today: date) -> str:
+    if deadline is None:
+        return _document.FRESHNESS_UNSPECIFIED
+    if today >= deadline:
+        return _document.FRESHNESS_STALE
+    return _document.FRESHNESS_FRESH if has_declared else _document.FRESHNESS_UNSPECIFIED
+
+
+def _materialize_metadata(cached: tuple, today: date) -> dict:
+    return {
+        "status": cached[0],
+        "trust": cached[1],
+        "freshness": _freshness_from_cached(cached[12], cached[13], today),
+        "generated_by": cached[2],
+        "generated_at": cached[3],
+        "verified_by": list(cached[4]),
+        "verified_at": cached[5],
+        "verification_current": cached[6],
+        "current_verified_by": list(cached[7]),
+        "current_verified_at": cached[8],
+        "last_verification_at": cached[5],
+        "stale_after": cached[9],
+        "stale_on": cached[10],
+        "freshness_basis": cached[11],
+    }
+
+
+def _materialize_concept_entry(rel: str, fm: dict, cached: tuple, today: date) -> dict:
+    return {
+        "kind": "concept",
+        "path": rel,
+        "title": fm.get("title"),
+        "type": fm.get("type"),
+        "tags": list(fm.get("tags") or []),
+        "description": fm.get("description"),
+        "status": cached[0],
+        "trust": cached[1],
+        "freshness": _freshness_from_cached(cached[12], cached[13], today),
+        "generated_by": cached[2],
+        "generated_at": cached[3],
+        "verified_by": list(cached[4]),
+        "verified_at": cached[5],
+        "verification_current": cached[6],
+        "current_verified_by": list(cached[7]),
+        "current_verified_at": cached[8],
+        "last_verification_at": cached[5],
+        "stale_after": cached[9],
+        "stale_on": cached[10],
+        "freshness_basis": cached[11],
+    }
+
+
+def _doc_entry(rel: str, name: str) -> dict:
+    return {
+        "kind": "doc",
+        "path": rel,
+        "name": name,
+        "description": _DOC_LABELS.get(name) or "rotated change log",
+    }
+
+
 class _Listing:
     """What ``ls`` and ``cat`` read from one snapshot: each concept's frontmatter by path, each
-    directory's concept count and index-meta.yaml's directory descriptions (the fingerprint
-    covers that file). A path the snapshot does not hold as a concept, such as an invalid file or
-    another spelling of a path on a case-insensitive filesystem, is still checked on the file."""
+    directory's concept count, structural docs from the snapshot fingerprint, and index-meta.yaml's
+    directory descriptions (the fingerprint covers that file). Concept metadata is cached lazily
+    as compact date-independent tuples and carried across pulls by frontmatter object identity."""
 
     def __init__(self, snapshot: _Snapshot) -> None:
         self.root = snapshot.root
@@ -750,14 +868,99 @@ class _Listing:
         for rel in self.concepts:
             parts = rel.split("/")
             self.counts.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        self._counts_lower: frozenset[str] = frozenset(k.lower() for k in self.counts)
+        self.docs: tuple[str, ...] = self._collect_docs(snapshot)
+        dir_paths: set[str] = set(self.counts)
+        for rel in self.docs:
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                dir_paths.add("/".join(parts[:i]))
+        self._dir_paths: frozenset[str] = frozenset(dir_paths)
+        self._dir_paths_lower: frozenset[str] = frozenset(d.lower() for d in dir_paths)
+        self._meta_lock = threading.Lock()
+        self._meta_cache: dict[str, tuple] = {}
+        previous = _previous_derived(snapshot, _Listing)
+        if previous is not None and previous.bundle_v02 == self.bundle_v02:
+            with previous._meta_lock:
+                prev_meta = dict(previous._meta_cache)
+            prev_concepts = previous.concepts
+            for rel, cached in prev_meta.items():
+                cur = self.concepts.get(rel)
+                if cur is not None:
+                    prev_doc = prev_concepts.get(rel)
+                    if prev_doc is not None and prev_doc[0] is cur[0]:
+                        self._meta_cache[rel] = cached
+
+    @staticmethod
+    def _collect_docs(snapshot: _Snapshot) -> tuple[str, ...]:
+        root = snapshot.root
+        if snapshot.fingerprint[0] is None or snapshot.fingerprint[0][0]:
+            return ()
+        docs: list[tuple[list[str], str]] = []
+        for entry in snapshot.fingerprint[1]:
+            rel, is_link = entry[0], entry[1]
+            if is_link:
+                continue
+            name = rel.rsplit("/", 1)[-1]
+            if name not in RESERVED:
+                continue
+            parts = rel.split("/")
+            if _private(tuple(parts)):
+                continue
+            try:
+                if not stat.S_ISREG(os.lstat(root / rel).st_mode):
+                    continue
+            except OSError:
+                continue
+            docs.append((parts, rel))
+        docs.sort(key=lambda item: item[0])
+        return tuple(rel for _parts, rel in docs)
 
     def document(self, p: Path, rel: str) -> tuple[dict, str, str] | None:
         """``_profile_document(root, p)`` for the path ``root / rel``."""
-        return self.concepts.get(rel) or _profile_document(self.root, p)
+        if not self.bundle_v02:
+            return None
+        doc = self.concepts.get(rel)
+        if doc is not None:
+            return doc
+        if rel.split("/", 1)[0] in SKIP_TOP:
+            return None
+        return _profile_document(self.root, p)
 
     def count(self, p: Path, rel: str) -> int:
         """``_count_concepts`` for the directory ``root / rel``."""
-        return self.counts.get(rel) or _count_concepts(self.root, p, bundle_v02=self.bundle_v02)
+        if not self.bundle_v02:
+            return 0
+        n = self.counts.get(rel)
+        if n:
+            return n
+        if rel.split("/", 1)[0] in SKIP_TOP:
+            return 0
+        if rel.lower() in self._counts_lower:
+            return _count_concepts(self.root, p, bundle_v02=True)
+        return 0
+
+    def _meta_for_concept(self, rel: str, fm: dict) -> tuple:
+        cached = self._meta_cache.get(rel)
+        if cached is not None:
+            return cached
+        computed = _static_concept_meta(fm)
+        with self._meta_lock:
+            return self._meta_cache.setdefault(rel, computed)
+
+    def concept_metadata(self, rel: str, today: date | None = None) -> dict | None:
+        doc = self.concepts.get(rel)
+        if doc is None:
+            return None
+        return _materialize_metadata(self._meta_for_concept(rel, doc[0]), today or _document.date.today())
+
+    def concept_entry(self, rel: str, today: date | None = None) -> dict | None:
+        doc = self.concepts.get(rel)
+        if doc is None:
+            return None
+        return _materialize_concept_entry(
+            rel, doc[0], self._meta_for_concept(rel, doc[0]), today or _document.date.today(),
+        )
 
 
 def _concept_entry(rel: str, fm: dict) -> dict:
@@ -786,72 +989,230 @@ def metadata_for_path(root: Path, path: Path, text: str | None = None) -> dict |
     if not listing.bundle_v02:
         return None
     rel = _candidate_rel(root, path)
-    document = listing.document(path, rel) if rel is not None else None
-    if document is not None and text is not None and document[2] != text:
+    if rel is None:
+        return None
+    cached_doc = listing.concepts.get(rel)
+    if cached_doc is not None and (text is None or cached_doc[2] == text):
+        return listing.concept_metadata(rel)
+    if cached_doc is not None:
         document = _profile_text(text)
+    else:
+        document = listing.document(path, rel)
+        if document is not None and text is not None and document[2] != text:
+            document = _profile_text(text)
     return concept_metadata(document[0]) if document is not None else None
+
+
+def _dir_entry(p: Path, rel: str, name: str, listing: _Listing) -> dict:
+    desc = copy.deepcopy(listing.descriptions.get(rel))  # any YAML value, and the snapshot's own
+    if not desc and name == "sources":
+        desc = "raw source snapshots (provenance)"
+    return {"kind": "dir", "path": rel + "/", "name": name,
+            "concepts": listing.count(p, rel), "description": desc}
+
+
+def _file_entry_from_stat(
+    root: Path,
+    rel: str,
+    name: str,
+    size: int | None,
+    listing: _Listing,
+    today: date,
+    *,
+    kinds: frozenset[str] | None = None,
+    paths_only: bool = False,
+) -> dict | None:
+    if _is_md_name(name):
+        if name in RESERVED:
+            if kinds is not None and "doc" not in kinds:
+                return None
+            return {"path": rel, "kind": "doc"} if paths_only else _doc_entry(rel, name)
+        if listing.bundle_v02 and rel in listing.concepts:
+            if kinds is not None and "concept" not in kinds:
+                return None
+            return {"path": rel, "kind": "concept"} if paths_only else listing.concept_entry(rel, today)
+        if not listing.bundle_v02 or rel.split("/", 1)[0] in SKIP_TOP:
+            if kinds is not None and "invalid" not in kinds:
+                return None
+            if paths_only:
+                return {"path": rel, "kind": "invalid"}
+            reason = "invalid strict OKF v0.2 concept" if listing.bundle_v02 else "bundle is not OKF v0.2"
+            return {"kind": "invalid", "path": rel, "name": name, "description": reason}
+        document = listing.document(root / rel, rel)
+        if document is None:
+            if kinds is not None and "invalid" not in kinds:
+                return None
+            if paths_only:
+                return {"path": rel, "kind": "invalid"}
+            return {"kind": "invalid", "path": rel, "name": name, "description": "invalid strict OKF v0.2 concept"}
+        if kinds is not None and "concept" not in kinds:
+            return None
+        return {"path": rel, "kind": "concept"} if paths_only else _concept_entry(rel, document[0])
+    if kinds is not None and "file" not in kinds:
+        return None
+    if paths_only:
+        return {"path": rel, "kind": "file"}
+    return {"kind": "file", "path": rel, "name": name, "bytes": (root / rel).stat().st_size if size is None else size}
 
 
 def _entry(root: Path, p: Path, listing: _Listing) -> dict:
     """Annotated listing entry for any path — dir / structural doc / concept / file."""
     rel = p.relative_to(root).as_posix()
     if p.is_dir():
-        desc = copy.deepcopy(listing.descriptions.get(rel))  # any YAML value, and the snapshot's own
-        if not desc and p.name == "sources":
-            desc = "raw source snapshots (provenance)"
-        return {"kind": "dir", "path": rel + "/", "name": p.name,
-                "concepts": listing.count(p, rel), "description": desc}
-    if p.suffix == ".md" and p.name in RESERVED:
-        return {"kind": "doc", "path": rel, "name": p.name,
-                "description": _DOC_LABELS.get(p.name) or "rotated change log"}
-    if p.suffix == ".md":
-        document = listing.document(p, rel) if listing.bundle_v02 else None
-        if document is None:
-            reason = "invalid strict OKF v0.2 concept" if listing.bundle_v02 else "bundle is not OKF v0.2"
-            return {"kind": "invalid", "path": rel, "name": p.name, "description": reason}
-        fm, _body, _text = document
-        return _concept_entry(rel, fm)
-    return {"kind": "file", "path": rel, "name": p.name, "bytes": p.stat().st_size}
+        return _dir_entry(p, rel, p.name, listing)
+    item = _file_entry_from_stat(root, rel, p.name, None, listing, _document.date.today())
+    assert item is not None
+    return item
+
+
+def _visible_file_entries(
+    root: Path,
+    base: Path,
+    base_parts: tuple[str, ...],
+    show_all: bool,
+    exclude_sources: bool = False,
+) -> list[tuple[str, str, int]]:
+    """Single-stat iterative sorted-child DFS returning ``(rel, name, st_size)`` in exact
+    component-wise path order, matching ``sorted(base.rglob("*"))`` for regular files reached
+    without symlinks outside private/hidden (and optionally ``sources/``) subtrees."""
+    def refused(parts: tuple[str, ...]) -> bool:
+        return (
+            _private(parts)
+            or (not show_all and any(part.startswith(".") for part in parts))
+            or (exclude_sources and bool(parts) and parts[0] == "sources")
+        )
+
+    if os.path.islink(root) or refused(base_parts):
+        return []
+    found: list[tuple[str, str, int]] = []
+    base_rel = "/".join(base_parts)
+
+    def _open_frame(dir_path: str, cur_rel: str, parts: tuple[str, ...]):
+        try:
+            with os.scandir(dir_path) as it:
+                children = list(it)
+        except OSError:
+            return None
+        children.sort(key=lambda c: c.name)
+        is_root = not parts
+        in_sources_inbox = len(parts) == 2 and parts[0].lower() == "sources" and parts[1].lower() == "inbox"
+        return (cur_rel, parts, is_root, in_sources_inbox, iter(children))
+
+    first_frame = _open_frame(os.fspath(base), base_rel, base_parts)
+    if first_frame is None:
+        return []
+    stack = [first_frame]
+    while stack:
+        cur_rel, parts, is_root, in_sources_inbox, child_iter = stack[-1]
+        for child in child_iter:
+            cname = child.name
+            if cname[0] == ".":
+                if not show_all:
+                    continue
+                clow = cname.lower()
+                if clow in PRIVATE_COMPONENTS or (is_root and clow == ".okf"):
+                    continue
+            if in_sources_inbox and cname.lower() != "intake":
+                continue
+            if is_root and exclude_sources and cname == "sources":
+                continue
+            try:
+                if child.is_symlink():
+                    continue
+                crel = f"{cur_rel}/{cname}" if cur_rel else cname
+                if child.is_dir(follow_symlinks=False):
+                    sub_frame = _open_frame(child.path, crel, (*parts, cname))
+                    if sub_frame is not None:
+                        stack.append(sub_frame)
+                        break
+                else:
+                    st = child.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        found.append((crel, cname, st.st_size))
+            except OSError:
+                continue
+        else:
+            stack.pop()
+    return found
 
 
 def _visible_files(root: Path, base: Path, show_all: bool) -> list[Path]:
-    """The files ``list_dir`` shows of ``sorted(base.rglob("*"))``: regular files a stat reaches,
-    reached without a symlink (rglob never descends one, and a link is never shown), outside
-    private and, unless ``show_all``, hidden paths. Both rules hold for everything under a
-    directory they refuse, so the walk skips such a tree instead of checking each file in it."""
-    def refused(parts: tuple[str, ...]) -> bool:
-        return _private(parts) or (not show_all and any(part.startswith(".") for part in parts))
-
-    if os.path.islink(root):
-        return []
+    """The files ``list_dir`` shows of ``sorted(base.rglob("*"))``."""
     base_parts = base.relative_to(root).parts
-    if refused(base_parts):
+    return [root / rel for rel, _name, _size in _visible_file_entries(root, base, base_parts, show_all)]
+
+
+def _list_from_listing(
+    listing: _Listing,
+    base_parts: tuple[str, ...],
+    show_all: bool,
+    kinds: frozenset[str],
+    paths_only: bool,
+    today: date,
+) -> list[dict]:
+    """Serve recursive concept (and non-sources doc) listings directly from ``_Listing`` without
+    walking disk, preserving component-wise path order, hidden/private filtering, and symlink checks."""
+    if os.path.islink(listing.root):
         return []
-    found = []
-    pending = [()]
-    while pending:
-        sub = pending.pop()
-        try:
-            with os.scandir(base.joinpath(*sub)) as listing:
-                children = list(listing)
-        except OSError:
-            continue
-        for child in children:
-            parts = (*sub, child.name)
-            try:
-                if child.is_symlink() or refused(base_parts + parts):
-                    continue
-                if child.is_dir(follow_symlinks=False):
-                    pending.append(parts)
-                elif stat.S_ISREG(child.stat(follow_symlinks=False).st_mode):
-                    found.append(parts)
-            except OSError:
+    if _private(base_parts) or (not show_all and any(part.startswith(".") for part in base_parts)):
+        return []
+    prefix = "/".join(base_parts) + "/" if base_parts else ""
+    want_concepts = "concept" in kinds
+    want_docs = "doc" in kinds
+
+    def visible(rel: str) -> bool:
+        if prefix and not rel.startswith(prefix):
+            return False
+        if not show_all and (rel.startswith(".") or "/." in rel):
+            return False
+        if (rel.startswith(".") or "/." in rel or rel[:8].lower() == "sources/") and _private(tuple(rel.split("/"))):
+            return False
+        return True
+
+    doc_items: list[tuple[list[str], str]] = (
+        [(rel.split("/"), rel) for rel in listing.docs if visible(rel)] if want_docs else []
+    )
+    out: list[dict] = []
+    di = 0
+    dn = len(doc_items)
+
+    def emit_doc(rel: str) -> None:
+        if paths_only:
+            out.append({"path": rel, "kind": "doc"})
+        else:
+            out.append(_doc_entry(rel, rel.rsplit("/", 1)[-1]))
+
+    if want_concepts:
+        for rel in listing.concepts:
+            if not visible(rel):
                 continue
-    return [base.joinpath(*parts) for parts in sorted(found)]
+            if di < dn:
+                rp = rel.split("/")
+                while di < dn and doc_items[di][0] < rp:
+                    emit_doc(doc_items[di][1])
+                    di += 1
+            if paths_only:
+                out.append({"path": rel, "kind": "concept"})
+            else:
+                entry = listing.concept_entry(rel, today)
+                if entry is not None:
+                    out.append(entry)
+    while di < dn:
+        emit_doc(doc_items[di][1])
+        di += 1
+    return out
 
 
-def list_dir(root: Path, subdir: str | None = None, recursive: bool = False,
-             show_all: bool = False) -> list[dict]:
+def list_dir(
+    root: Path,
+    subdir: str | None = None,
+    recursive: bool = False,
+    show_all: bool = False,
+    *,
+    kinds: Collection[str] | None = None,
+    paths_only: bool = False,
+    exclude_sources: bool = False,
+) -> list[dict]:
     """Faithful `ls` of a path inside the bundle: ALL entries at that level, name-sorted.
 
     Aligns with shell `ls`: lists every entry (dirs + files), hides dotfiles unless
@@ -862,17 +1223,59 @@ def list_dir(root: Path, subdir: str | None = None, recursive: bool = False,
     structural view; search/grep/health are the concept-semantic view (those still
     exclude sources/ and .okf/).
     """
+    kind_set: frozenset[str] | None = None
+    if kinds is not None:
+        kind_set = frozenset(kinds)
+        if not kind_set or not kind_set <= VALID_LS_KINDS:
+            unknown = sorted(kind_set - VALID_LS_KINDS)
+            detail = ", ".join(unknown) if unknown else "empty"
+            raise ValueError(f"invalid kind: {detail}")
     if subdir and Path(subdir).is_absolute():
         raise ValueError("absolute paths are not bundle-relative")
     base = root if not subdir else safe_resolve(root, subdir)
+    base_parts = () if not subdir else base.relative_to(root.resolve()).parts
     listing = _derived(_read_snapshot(root), _Listing)
+    today = _document.date.today()
+
+    if exclude_sources and base_parts and base_parts[0] == "sources":
+        return []
     if base.is_file():
-        return [_entry(root, base, listing)]
+        if base_parts:
+            item = _file_entry_from_stat(
+                root, "/".join(base_parts), base.name, None, listing, today,
+                kinds=kind_set, paths_only=paths_only,
+            )
+            return [item] if item is not None else []
+        item = _entry(root, base, listing)
+        if kind_set is not None and item["kind"] not in kind_set:
+            return []
+        return [{"path": item["path"], "kind": item["kind"]}] if paths_only else [item]
     if not base.is_dir():
         return []
 
     if recursive:
-        return [_entry(root, p, listing) for p in _visible_files(root, base, show_all)]
+        if kind_set is not None:
+            if kind_set == frozenset({"dir"}):
+                return []
+            base_rel = "/".join(base_parts)
+            is_case_alias = (
+                bool(base_rel)
+                and base_rel not in listing._dir_paths
+                and base_rel.lower() in listing._dir_paths_lower
+            )
+            if not is_case_alias and (
+                kind_set == frozenset({"concept"})
+                or (exclude_sources and kind_set <= frozenset({"concept", "doc"}))
+            ):
+                return _list_from_listing(listing, base_parts, show_all, kind_set, paths_only, today)
+        out: list[dict] = []
+        for rel, name, size in _visible_file_entries(root, base, base_parts, show_all, exclude_sources):
+            entry = _file_entry_from_stat(
+                root, rel, name, size, listing, today, kinds=kind_set, paths_only=paths_only,
+            )
+            if entry is not None:
+                out.append(entry)
+        return out
 
     def inside(path: Path) -> bool:
         try:
@@ -882,15 +1285,43 @@ def list_dir(root: Path, subdir: str | None = None, recursive: bool = False,
         return True
 
     # A child is one name below ``base``: it traverses a symlink or resolves outside the root
-    # only where ``base`` does, or when it is a symlink itself.
-    base_safe = not has_symlink_component(root, base) and inside(base)
-    return [
-        _entry(root, p, listing)
-        for p in sorted(base.iterdir())
-        if not _private(p.relative_to(root).parts)
-        and (show_all or not p.name.startswith("."))
-        and base_safe and not p.is_symlink()
-    ]
+    # only where ``base`` does, or when it is a symlink itself. ``safe_resolve`` already checked
+    # symlink components for non-empty ``subdir``.
+    if (not subdir and has_symlink_component(root, base)) or not inside(base):
+        return []
+
+    with os.scandir(base) as it:
+        children = sorted(it, key=lambda c: c.name)
+
+    base_rel = "/".join(base_parts)
+    out = []
+    for child in children:
+        name = child.name
+        if not show_all and name.startswith("."):
+            continue
+        parts = (*base_parts, name)
+        if _private(parts) or (exclude_sources and parts[0] == "sources") or child.is_symlink():
+            continue
+        rel = f"{base_rel}/{name}" if base_rel else name
+        if child.is_dir(follow_symlinks=False):
+            if kind_set is not None and "dir" not in kind_set:
+                continue
+            if paths_only:
+                out.append({"path": rel + "/", "kind": "dir"})
+            else:
+                out.append(_dir_entry(root / rel, rel, name, listing))
+        else:
+            size = (
+                None
+                if _is_md_name(name) or paths_only or (kind_set is not None and "file" not in kind_set)
+                else child.stat(follow_symlinks=False).st_size
+            )
+            entry = _file_entry_from_stat(
+                root, rel, name, size, listing, today, kinds=kind_set, paths_only=paths_only,
+            )
+            if entry is not None:
+                out.append(entry)
+    return out
 
 
 _GREP_B3 = 8192
