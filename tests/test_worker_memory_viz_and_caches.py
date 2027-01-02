@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
 from aiwiki.engine import render_viz as RV
 from aiwiki.runtime import audit, curate
@@ -32,21 +33,16 @@ def _make_concept(
     path = bundle / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     src = sources or [{"id": "s1", "resource": "/sources/s1.md.source", "date": date(2027, 1, 2)}]
-    src_lines = "\n".join(
-        "  - " + json.dumps(s, ensure_ascii=False, default=str)
-        for s in src
-    )
-    text = (
-        f"---\n"
-        f"type: Feature\n"
-        f"title: {json.dumps(title, ensure_ascii=False)}\n"
-        f"description: Test concept description.\n"
-        f"tags: [memory, viz]\n"
-        f"status: {status}\n"
-        f"generated: {{by: process:test, at: '2027-01-01T00:00:00Z'}}\n"
-        f"sources:\n{src_lines}\n"
-        f"---\n\n{body}\n"
-    )
+    fm = {
+        "type": "Feature",
+        "title": title,
+        "description": "Test concept description.",
+        "tags": ["memory", "viz"],
+        "status": status,
+        "generated": {"by": "process:test", "at": "2027-01-01T00:00:00Z"},
+        "sources": src,
+    }
+    text = "---\n" + yaml.safe_dump(fm, sort_keys=False, allow_unicode=True) + f"---\n\n{body}\n"
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -89,6 +85,10 @@ def test_generate_visualization_streams_byte_identical_and_atomic(tmp_path: Path
         body="# Beta\n\n" + ("段落内容 & <tag> > end 🚀\n" * 4000),
     )
 
+    # Verify YAML date scalar actually parsed as datetime.date so streaming encoder exercises _json_default.
+    parsed_concepts = RV._walk_concepts(bundle)
+    assert any(isinstance(s.get("date"), date) for c in parsed_concepts for s in c.sources)
+
     expected_html, expected_concepts, expected_edges = _reference_viz_html(bundle, bundle_name=tricky)
     expected_bytes = expected_html.encode("utf-8")
 
@@ -114,12 +114,13 @@ def test_generate_visualization_streams_byte_identical_and_atomic(tmp_path: Path
     assert not any(isinstance(arg, dict) and "nodes" in arg for arg in script_json_calls), (
         "generate_visualization should stream graph JSON instead of materializing _script_json(graph)"
     )
-    # No leftover temporary files; permissions use normal umask (owner-readable, not forced 0o600 if umask allows).
+    # No leftover temporary files; permissions follow the actual process umask (not forced 0o600).
     assert [p.name for p in output.parent.iterdir()] == ["viz.html"]
     mode = stat.S_IMODE(output.stat().st_mode)
     assert mode & 0o400
-    expected_mode = 0o666 & ~os.umask(umask := os.umask(0o022))
+    umask = os.umask(0o022)
     os.umask(umask)
+    expected_mode = 0o666 & ~umask
     assert mode == expected_mode
 
     # Atomic failure safety: if serialization fails mid-write, existing viz.html is preserved and no .tmp remains.
@@ -365,10 +366,17 @@ def test_maint_state_slims_terminal_items_and_hydrates_full_callers(tmp_path: Pa
     acq = M.acquire_lease(bundle, "maintainer", principal="process:ai-wiki-maintainer", run="run-2")
     assert nh_id in acq["build_retry"]
 
-    # Concurrency safety: if a slimmed item vanishes before hydration, list_items and backlog skip cleanly.
+    # Concurrency safety: if a slimmed item vanishes or is concurrently reopened to another status before hydration,
+    # list_items re-checks the status/origin filter and triage.backlog skips cleanly.
     curated_path = M._item_dir(bundle, curated_id) / "item.json"
     real_read_item = M._read_item
     monkeypatch.setattr(M, "_read_item", lambda b, iid: None if iid == curated_id else real_read_item(b, iid))
+    assert M.list_items(bundle, status="curated", limit=10)["items"] == []
+    monkeypatch.setattr(
+        M,
+        "_read_item",
+        lambda b, iid: {**real_read_item(b, iid), "status": "ready"} if iid == curated_id else real_read_item(b, iid),
+    )
     assert M.list_items(bundle, status="curated", limit=10)["items"] == []
     monkeypatch.setattr(M, "_read_item", lambda b, iid: None if iid == skipped_ev_id else real_read_item(b, iid))
     tb_race = T.backlog(bundle, epoch=epoch, limit=20)
@@ -626,6 +634,19 @@ def test_ingest_slims_terminal_jobs_and_hydrates_full_lookups(tmp_path: Path, mo
         encoding="utf-8",
     )
     assert ("features/a.md", "h1") in audit.answers(bundle, {"features/a.md"})
+
+    # Corrupt job JSON with an unhashable status value (e.g. list) must not crash _scan_job_entries/_slim_job
+    # or equality-based callers (changeset_jobs, reverted_by, _known_shas).
+    write_job("corrupt_unhashable_status", {
+        "id": "corrupt_unhashable_status",
+        "kind": "ingest",
+        "status": ["bad"],
+    })
+    rescanned = dict(I._scan_job_entries(bundle))
+    assert "corrupt_unhashable_status" in rescanned and not rescanned["corrupt_unhashable_status"].get("_slim")
+    assert I.reverted_by(bundle) == {"cs_old_reverted": "rev_done_001"}
+    assert len(I.changeset_jobs(bundle)) == 2
+    assert upload_sha in worker._known_shas(bundle)
 
     # _hydrate_job safely falls back without _slim if disk file vanishes/corrupts mid-lookup.
     real_read_job = I.read_job

@@ -1036,7 +1036,8 @@ def list_items(bundle: Path, *, status: str | None = None, origin: str | None = 
     for row in rows[:limit]:
         if row.get("_slim"):
             full = _read_item(bundle, row["id"])
-            if full is not None:
+            if (full is not None and (status is None or full["status"] == status)
+                    and (origin is None or full["origin"].get("kind") == origin)):
                 selected.append(full)
         else:
             selected.append(copy.deepcopy(row))

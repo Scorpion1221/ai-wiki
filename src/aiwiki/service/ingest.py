@@ -71,7 +71,7 @@ def _slim_job(job: dict) -> dict:
     Lookup helpers hydrate matched jobs from disk via ``_hydrate_job``.
     """
     status = job.get("status")
-    if status not in _SLIM_JOB_STATUSES or job.get("kind") == "intake":
+    if not isinstance(status, str) or status not in _SLIM_JOB_STATUSES or job.get("kind") == "intake":
         return job
     slim: dict = {"_slim": True}
     for key in _SLIM_JOB_KEEP:
