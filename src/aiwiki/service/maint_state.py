@@ -209,6 +209,38 @@ _ITEM_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = Ord
 _ITEM_CACHE_LOCK = threading.Lock()
 _ITEM_CACHE_MAX = 65536
 _RACY_NS = 2_000_000_000
+_SLIM_TERMINAL = TERMINAL - {"needs_human"}
+
+
+def _slim_item(item: dict) -> dict:
+    """Compact read-only projection for closed terminal items in ``_ITEM_CACHE``.
+
+    Non-terminal items (ready, in_progress, parked) and ``needs_human`` remain full; closed
+    terminal items retain only fields read by scan-based operations (dedupe, status counts,
+    triage eligibility, and list filtering). Callers returning full items hydrate from disk.
+    """
+    status = item["status"]
+    if status not in _SLIM_TERMINAL:
+        return item
+    slim: dict = {
+        "_slim": True,
+        "id": item["id"],
+        "status": status,
+        "item_key": item["item_key"],
+        "created_at": item["created_at"],
+        "origin": {"kind": item["origin"]["kind"]},
+        "versions": [{"item_key": vk} for v in item["versions"] if (vk := v.get("item_key")) is not None],
+    }
+    if isinstance(item.get("triage"), dict):
+        slim["triage"] = {}
+    if status in ("skipped", "duplicate"):
+        resolution = item.get("resolution")
+        if isinstance(resolution, dict):
+            slim["resolution"] = {key: resolution[key] for key in ("at", "run", "admin") if key in resolution}
+        slim["_has_evidence"] = any(
+            (file.get("origin") or {}).get("kind") not in NON_EVIDENCE for file in item["files"]
+        )
+    return slim
 
 
 def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -258,6 +290,7 @@ def _scan(bundle: Path) -> tuple[list[dict], list[str]]:
         if item is None:
             corrupt.append(item_id)
             continue
+        item = _slim_item(item)
         if cacheable:
             try:
                 after = _stat_key(os.stat(item_json))
@@ -494,7 +527,6 @@ def _begin_run(bundle: Path, now: datetime) -> dict:
     interrupted, unparked, build_retry = [], [], []
     current = build()
     for item in _items(bundle):
-        history = item["attempts"]["history"]
         if item["status"] == "in_progress":
             fresh = _load(bundle, item["id"])
             _fail_attempt(fresh, run=fresh.get("current_run"), cls="interrupted",
@@ -505,7 +537,7 @@ def _begin_run(bundle: Path, now: datetime) -> dict:
             fresh["status"] = "ready"
             unparked.append(fresh["id"])
         elif (item["status"] == "needs_human" and (item.get("resolution") or {}).get("reason") == "attempt_cap"
-              and current and history and history[-1].get("build") != current
+              and current and (history := item["attempts"]["history"]) and history[-1].get("build") != current
               and item.get("build_retry") != current):
             # A newer gate build may carry the fix: one extra attempt per build (the P0-A rule).
             fresh = _load(bundle, item["id"])
@@ -1000,7 +1032,16 @@ def list_items(bundle: Path, *, status: str | None = None, origin: str | None = 
     rows = [item for item in _items(bundle) if (status is None or item["status"] == status)
             and (origin is None or item["origin"].get("kind") == origin)]
     rows.sort(key=lambda item: (item["created_at"], item["id"]))
-    return {"items": [copy.deepcopy(i) for i in rows[:limit]], "shown": min(limit, len(rows)),
+    selected = []
+    for row in rows[:limit]:
+        if row.get("_slim"):
+            full = _read_item(bundle, row["id"])
+            if (full is not None and (status is None or full["status"] == status)
+                    and (origin is None or full["origin"].get("kind") == origin)):
+                selected.append(full)
+        else:
+            selected.append(copy.deepcopy(row))
+    return {"items": selected, "shown": len(selected),
             "total": len(rows), "truncated": len(rows) > limit}
 
 
