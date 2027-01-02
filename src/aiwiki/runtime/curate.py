@@ -832,6 +832,36 @@ def _viz_due(root: Path, now: datetime | None = None) -> bool:
     return age >= interval or age < 0  # a committer clock ahead of ours must not freeze the graph
 
 
+_VIZ_NAME_PREFIX = "window.BUNDLE_NAME = "
+_VIZ_NAME_LINE_LIMIT = 65536
+
+
+def _read_viz_bundle_name(path: Path) -> str | None:
+    """Read ``window.BUNDLE_NAME`` from ``viz.html`` in bounded O(1) memory, skipping giant payload lines."""
+    with path.open("r", encoding="utf-8") as handle:
+        skipping_long = False
+        while True:
+            chunk = handle.readline(_VIZ_NAME_LINE_LIMIT)
+            if not chunk:
+                return None
+            ended = chunk.endswith("\n")
+            if skipping_long:
+                if ended:
+                    skipping_long = False
+                continue
+            if not ended and len(chunk) >= _VIZ_NAME_LINE_LIMIT:
+                # Overlong line (e.g. multi-MiB window.BUNDLE = ...): discard remainder without buffering it.
+                skipping_long = True
+                continue
+            line = chunk.rstrip("\r\n")
+            if line.startswith(_VIZ_NAME_PREFIX) and line.endswith(";"):
+                try:
+                    parsed = json.loads(line.removeprefix(_VIZ_NAME_PREFIX)[:-1])
+                except (TypeError, ValueError):
+                    return None
+                return parsed if isinstance(parsed, str) else None
+
+
 def _refresh_visualization(root: Path, bundle: Path, *, force: bool = False) -> dict | None:
     """Refresh an opt-in, repo-root visualization before the curation commit, at most once per
     ``AIWIKI_VIZ_MIN_INTERVAL_S``; between redraws the commit leaves the file as it is. ``force``
@@ -842,15 +872,7 @@ def _refresh_visualization(root: Path, bundle: Path, *, force: bool = False) -> 
     if not (force or _viz_due(root)):
         return None
     output = root / "viz.html"
-    name = None
-    if output.is_file():
-        for line in output.read_text(encoding="utf-8").splitlines():
-            if line.startswith("window.BUNDLE_NAME = ") and line.endswith(";"):
-                try:
-                    name = json.loads(line.removeprefix("window.BUNDLE_NAME = ")[:-1])
-                except (TypeError, ValueError):
-                    pass
-                break
+    name = _read_viz_bundle_name(output) if output.is_file() else None
     stats = generate_visualization(bundle, output, bundle_name=name)
     return {"path": "viz.html", **stats}
 

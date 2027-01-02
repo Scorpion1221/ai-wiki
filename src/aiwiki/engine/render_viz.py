@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -235,6 +237,11 @@ def _build_graph(concepts: list[Concept], version: str = "") -> dict[str, Any]:
             "freshness_counts": freshness_counts}
 
 
+_STREAM_FLUSH_CHARS = 65536
+_TEMPLATE_MARKERS = ("/*__VIZ_CSS__*/", "/*__VIZ_JS__*/", "__BUNDLE_NAME__", "__BUNDLE_DATA__")
+_MARKER_RE = re.compile("|".join(re.escape(marker) for marker in _TEMPLATE_MARKERS))
+
+
 def generate_visualization(bundle_root: Path, out_path: Path,
                            bundle_name: str | None = None) -> dict[str, int]:
     """Walk a bundle and write a single self-contained HTML visualization."""
@@ -245,25 +252,62 @@ def generate_visualization(bundle_root: Path, out_path: Path,
 
     concepts = _walk_concepts(bundle_root)
     graph = _build_graph(concepts, bundle_okf_version(bundle_root))
+    concept_count = len(concepts)
+    edge_count = len(graph["edges"])
+    del concepts
+
     template = (_VIEWER_DIR / "viz.html").read_text(encoding="utf-8")
     css = (_VIEWER_DIR / "viz.css").read_text(encoding="utf-8")
     js = (_VIEWER_DIR / "viz.js").read_text(encoding="utf-8")
     name = bundle_name or bundle_root.resolve().name
+    name_json = _script_json(name)
+    encoder = json.JSONEncoder(ensure_ascii=False, default=_json_default)
 
-    replacements = {
-        "/*__VIZ_CSS__*/": css,
-        "/*__VIZ_JS__*/": js,
-        "__BUNDLE_NAME__": _script_json(name),
-        "__BUNDLE_DATA__": _script_json(graph),
-    }
-    # Substitute only markers from the trusted template. Sequential ``replace``
-    # calls can accidentally reinterpret marker-shaped text from bundle data.
-    marker_re = re.compile("|".join(re.escape(marker) for marker in replacements))
-    html = marker_re.sub(lambda match: replacements[match.group(0)], template)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html, encoding="utf-8")
-    return {"concepts": len(concepts), "edges": len(graph["edges"]),
-            "bytes": len(html.encode("utf-8"))}
+    temporary = out_path.with_name(f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    total_bytes = 0
+    try:
+        with temporary.open("wb") as handle:
+            def write_text(text: str) -> None:
+                nonlocal total_bytes
+                encoded = text.encode("utf-8")
+                handle.write(encoded)
+                total_bytes += len(encoded)
+
+            # Substitute only markers from the trusted template. Streaming avoids
+            # materializing multi-hundred-MiB UCS-4 strings for large bundles while
+            # never reinterpreting marker-shaped text from bundle data.
+            pos = 0
+            for match in _MARKER_RE.finditer(template):
+                if match.start() > pos:
+                    write_text(template[pos:match.start()])
+                token = match.group(0)
+                if token == "/*__VIZ_CSS__*/":
+                    write_text(css)
+                elif token == "/*__VIZ_JS__*/":
+                    write_text(js)
+                elif token == "__BUNDLE_NAME__":
+                    write_text(name_json)
+                elif token == "__BUNDLE_DATA__":
+                    chunks: list[str] = []
+                    buffered = 0
+                    for chunk in encoder.iterencode(graph):
+                        escaped = _escape_script_chunk(chunk)
+                        chunks.append(escaped)
+                        buffered += len(escaped)
+                        if buffered >= _STREAM_FLUSH_CHARS:
+                            write_text("".join(chunks))
+                            chunks.clear()
+                            buffered = 0
+                    if chunks:
+                        write_text("".join(chunks))
+                pos = match.end()
+            if pos < len(template):
+                write_text(template[pos:])
+        os.replace(temporary, out_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {"concepts": concept_count, "edges": edge_count, "bytes": total_bytes}
 
 
 def _json_default(value: Any) -> str:
@@ -274,6 +318,21 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"not JSON serializable: {type(value).__name__}")
 
 
+def _escape_script_chunk(text: str) -> str:
+    """Escape HTML script delimiters and JS line separators in one JSON text chunk."""
+    if "&" in text:
+        text = text.replace("&", "\\u0026")
+    if "<" in text:
+        text = text.replace("<", "\\u003c")
+    if ">" in text:
+        text = text.replace(">", "\\u003e")
+    if "\u2028" in text:
+        text = text.replace("\u2028", "\\u2028")
+    if "\u2029" in text:
+        text = text.replace("\u2029", "\\u2029")
+    return text
+
+
 def _script_json(value: Any) -> str:
     """Serialize JSON safely inside a classic HTML ``script`` element.
 
@@ -282,15 +341,7 @@ def _script_json(value: Any) -> str:
     delimiters plus JavaScript line separators keeps bundle-controlled content
     data-only without changing the decoded value.
     """
-    serialized = json.dumps(value, ensure_ascii=False, default=_json_default)
-    return (
-        serialized
-        .replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return _escape_script_chunk(json.dumps(value, ensure_ascii=False, default=_json_default))
 
 
 def main(argv: list[str] | None = None) -> int:

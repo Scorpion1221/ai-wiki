@@ -220,6 +220,12 @@ def _judged(known: list[dict]) -> set[tuple]:
             if receipt.get("status") == "done"}
 
 
+def _has_evidence(item: dict) -> bool:
+    if "_has_evidence" in item:
+        return bool(item["_has_evidence"])
+    return bool(evidence_files(item))
+
+
 def _due(item: dict, epoch: datetime, judged: set[tuple]) -> bool:
     resolution = item.get("resolution") or {}
     at = M._parse(resolution.get("at"))
@@ -228,7 +234,7 @@ def _due(item: dict, epoch: datetime, judged: set[tuple]) -> bool:
     # answers a missed review (``triage``) is the maintainer's to explain, never reviewed again.
     return (item["status"] in CLOSED and bool(resolution.get("run")) and not resolution.get("admin")
             and at is not None and at >= epoch and _decision(item) not in judged and not M._triage_reopened(item)
-            and bool(evidence_files(item)))
+            and _has_evidence(item))
 
 
 def _entry(item: dict) -> dict:
@@ -250,7 +256,12 @@ def backlog(bundle: Path, *, epoch: datetime | None, limit: int = 20) -> dict:
     judged = _judged(receipts(bundle))
     due = sorted((item for item in M._items(bundle) if _due(item, epoch, judged)),
                  key=lambda item: (item["resolution"]["at"], item["id"]))
-    return {"epoch": M._iso(epoch), "items": [_entry(item) for item in due[:limit]], "shown": min(limit, len(due)),
+    entries = []
+    for item in due[:limit]:
+        full = M._read_item(bundle, item["id"]) if item.get("_slim") else item
+        if full is not None and _due(full, epoch, judged):
+            entries.append(_entry(full))
+    return {"epoch": M._iso(epoch), "items": entries, "shown": len(entries),
             "total": len(due), "truncated": len(due) > limit}
 
 
