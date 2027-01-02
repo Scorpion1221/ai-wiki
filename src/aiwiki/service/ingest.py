@@ -49,6 +49,66 @@ _JOB_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = Orde
 _JOB_CACHE_LOCK = threading.Lock()
 _JOB_CACHE_MAX = 65536
 _RACY_NS = 2_000_000_000
+_SLIM_JOB_STATUSES = frozenset({"done", "failed", "rejected", "needs-conversion"})
+_SLIM_JOB_KEEP = (
+    "id", "kind", "mode", "status", "principal", "actor", "run",
+    "created", "started", "finished", "finished_ns", "commit", "noop",
+    "sha256", "changeset_sha256", "parent_job", "via", "submitter",
+    "deprecations", "reviews_requested",
+    "work_items", "concept_files", "deprecated_files", "content_hashes",
+    "reverted",
+)
+_SLIM_REVIEW_KEEP = ("path", "base", "content_hash", "outcome", "verdict", "downgrade", "run", "seed")
+
+
+def _slim_job(job: dict) -> dict:
+    """Compact read-only projection for terminal non-intake jobs kept in ``_JOB_CACHE``.
+
+    Live jobs (queued/running/inbox) and ``intake`` jobs stay full; terminal historical jobs keep
+    all fields read by scan-based callers (quotas, admin listings, audit backlog/refusals/answers,
+    attention, pending_audits, reverts, sha dedup) while dropping diagnostic payloads (git, closeout,
+    normalizations, changed_files, bookkeeping_preview, source_snapshot, evidence, service).
+    Lookup helpers hydrate matched jobs from disk via ``_hydrate_job``.
+    """
+    status = job.get("status")
+    if status not in _SLIM_JOB_STATUSES or job.get("kind") == "intake":
+        return job
+    slim: dict = {"_slim": True}
+    for key in _SLIM_JOB_KEEP:
+        if key in job:
+            slim[key] = job[key]
+    validation = job.get("validation")
+    if isinstance(validation, dict) and "status" in validation:
+        slim["validation"] = {"status": validation["status"]}
+    audit = job.get("audit")
+    if isinstance(audit, dict) and "reason" in audit:
+        slim["audit"] = {"reason": audit["reason"]}
+    reviews = job.get("reviews")
+    if status == "done" and isinstance(reviews, list):
+        projected = []
+        for entry in reviews:
+            if not isinstance(entry, dict):
+                projected.append(entry)
+                continue
+            row = {key: entry[key] for key in _SLIM_REVIEW_KEEP if key in entry}
+            if entry.get("outcome") == "unverified" and "note" in entry:
+                row["note"] = entry["note"]
+            projected.append(row)
+        slim["reviews"] = projected
+    return slim
+
+
+def _hydrate_job(bundle: Path, stem: str, job: dict) -> dict:
+    """Return a full unslimmed job dict from disk when ``job`` is a slim cache projection."""
+    if not job.get("_slim"):
+        return copy.deepcopy(job)
+    try:
+        full = read_job(bundle, stem)
+    except (OSError, ValueError):
+        full = None
+    if isinstance(full, dict):
+        return full
+    return copy.deepcopy({key: value for key, value in job.items() if key != "_slim"})
 
 
 def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -97,6 +157,7 @@ def _scan_job_entries(bundle: Path, *, sort_mtime_desc: bool = False) -> list[tu
             continue
         if not isinstance(job, dict):
             continue
+        job = _slim_job(job)
         if cacheable:
             try:
                 after = _stat_key(os.stat(path_str))
@@ -206,10 +267,10 @@ def find_job_by_sha(bundle: Path, sha: str) -> dict | None:
     A changeset job names its packet's sha too, but it is no receipt for an upload: it may
     be a noop that stored nothing, or be rejected later. So an upload only reuses ingests.
     """
-    for job in _scan_jobs(bundle, sort_mtime_desc=True):
+    for stem, job in _scan_job_entries(bundle, sort_mtime_desc=True):
         if (job.get("kind", "ingest") == "ingest" and job.get("mode") != "changeset" and job.get("sha256") == sha
                 and job.get("status") in _REUSABLE_JOB_STATUSES):
-            return copy.deepcopy(job)
+            return _hydrate_job(bundle, stem, job)
     return None
 
 
@@ -251,12 +312,15 @@ def find_audit_job(bundle: Path, parent_job: str) -> dict | None:
     must not permanently block a fresh retry; neither does a bounded number of done
     attempts whose verdict was missing or invalid.
     """
-    attempts = [
-        job for job in _scan_jobs(bundle, sort_mtime_desc=True)
+    entries = [
+        (stem, job) for stem, job in _scan_job_entries(bundle, sort_mtime_desc=True)
         if job.get("kind") == "audit" and job.get("parent_job") == parent_job
     ]
-    found = _reusable_audit(attempts)
-    return copy.deepcopy(found) if found is not None else None
+    found = _reusable_audit([job for _stem, job in entries])
+    if found is None:
+        return None
+    stem = next(s for s, j in entries if j is found)
+    return _hydrate_job(bundle, stem, found)
 
 
 def new_audit_job(bundle: Path, parent_job: str, concept_files: list[str]) -> dict:
@@ -338,11 +402,14 @@ def find_changeset_job(bundle: Path, principal: str, digest: str) -> dict | None
 
     One an admin reverted is not reused: its content is gone, so proposing it again is new work.
     """
-    matches = [job for job in changeset_jobs(bundle, principal)
-               if job.get("changeset_sha256") == digest and job.get("status") in _REUSABLE_CHANGESET_STATUSES]
+    matches = [
+        (stem, job) for stem, job in _scan_job_entries(bundle)
+        if job.get("mode") == "changeset" and principal in (None, job.get("principal"))
+        and job.get("changeset_sha256") == digest and job.get("status") in _REUSABLE_CHANGESET_STATUSES
+    ]
     reverted = reverted_by(bundle) if matches else {}
-    found = next((job for job in matches if job.get("id") not in reverted), None)
-    return copy.deepcopy(found) if found is not None else None
+    found = next(((stem, job) for stem, job in matches if job.get("id") not in reverted), None)
+    return _hydrate_job(bundle, found[0], found[1]) if found is not None else None
 
 
 def new_changeset_job(bundle: Path, record: dict, **fields) -> dict:
@@ -395,21 +462,22 @@ def read_job(bundle: Path, job_id: str) -> dict | None:
 
 def pending_audits(bundle: Path, *, older_than_hours: float = 24, limit: int = 20) -> dict:
     """Discover orphaned successful ingests, excluding active or completed audits."""
-    jobs = _scan_jobs(bundle)
+    entries = _scan_job_entries(bundle)
+    jobs = [job for _stem, job in entries]
     attempts: dict = {}
     for job in sorted(jobs, key=lambda j: (j.get("created", ""), j.get("id", "")), reverse=True):
         if job.get("kind") == "audit":
             attempts.setdefault(job.get("parent_job"), []).append(job)
     reviewed = {parent for parent, audits in attempts.items() if _reusable_audit(audits) is not None}
     reviewed |= set(_reverted(jobs))  # nothing of a reverted changeset is left to audit
-    failed_audits = {}
-    for job in sorted(jobs, key=lambda j: (j.get("created", ""), j.get("id", ""))):
+    failed_audits: dict[object, list[tuple[str, dict]]] = {}
+    for stem, job in sorted(entries, key=lambda pair: (pair[1].get("created", ""), pair[1].get("id", ""))):
         if job.get("kind") == "audit" and job.get("status") == "failed":
-            failed_audits.setdefault(job.get("parent_job"), []).append(job)
+            failed_audits.setdefault(job.get("parent_job"), []).append((stem, job))
     cutoff = datetime.now(UTC).timestamp() - older_than_hours * 3600
-    pending = []
+    pending: list[tuple[str, dict]] = []
     unscoped = 0
-    for job in jobs:
+    for stem, job in entries:
         if (job.get("kind", "ingest") != "ingest" or job.get("status") != "done"
                 or job.get("validation", {}).get("status") != "passed" or job.get("id") in reviewed):
             continue
@@ -421,9 +489,19 @@ def pending_audits(bundle: Path, *, older_than_hours: float = 24, limit: int = 2
             if not isinstance(job.get("concept_files"), list):
                 unscoped += 1  # legacy receipt: do not falsely declare a no-concept audit
                 continue
-            pending.append({**job, "failed_audit_attempts": failed_audits.get(job["id"], [])})
-    pending.sort(key=lambda j: (j.get("finished", j.get("created", "")), j["id"]))
-    return {"jobs": pending[:limit], "shown": min(limit, len(pending)),
+            pending.append((stem, job))
+    pending.sort(key=lambda pair: (pair[1].get("finished", pair[1].get("created", "")), pair[1]["id"]))
+    hydrated = [
+        {
+            **_hydrate_job(bundle, stem, job),
+            "failed_audit_attempts": [
+                _hydrate_job(bundle, fstem, fjob)
+                for fstem, fjob in failed_audits.get(job["id"], [])
+            ],
+        }
+        for stem, job in pending[:limit]
+    ]
+    return {"jobs": hydrated, "shown": min(limit, len(pending)),
             "total": len(pending), "truncated": len(pending) > limit, "unscoped": unscoped}
 
 
